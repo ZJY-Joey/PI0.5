@@ -1,0 +1,16 @@
+<mujocoinclude>
+  <!-- Mounted at the UR10e attachment site. Local +Z points toward the workpiece. -->
+  <body gravcomp="1" name="tool" pos="0 0.1 0" quat="-1 1 0 0" childclass="main">
+    <geom name="palm" type="box" pos="0 0 0.018" size="0.025 0.045 0.018" mass="0.45" rgba="0.17 0.21 0.23 1"/>
+    <camera name="wrist" pos="0 -0.075 0.012" xyaxes="1 0 0 0 -0.875 0.484" fovy="58"/>
+    <site name="peg_bottom_target" pos="0 0 0.138" size="0.001" group="4"/>
+    <body gravcomp="1" name="left_jaw" pos="0 .003 0">
+      <joint name="left_slide" type="slide" axis="0 1 0" range=".001 .040" damping="4"/>
+      <geom name="left_pad" class="pad"/>
+    </body>
+    <body gravcomp="1" name="right_jaw" pos="0 -.003 0">
+      <joint name="right_slide" type="slide" axis="0 -1 0" range=".001 .040" damping="4"/>
+      <geom name="right_pad" class="pad"/>
+    </body>
+  </body>
+</mujocoinclude>

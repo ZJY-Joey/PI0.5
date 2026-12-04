@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -eu
+repo=$(cd -- "$(dirname -- "$0")" && pwd -P)
+cd "$repo"
+export OPENPI_DATA_HOME="$(dirname "$repo")/cache/openpi"
+if [[ -z ${UV_PROJECT_ENVIRONMENT:-} ]]; then
+    if [[ $(hostname -s) == changan-System-Product-Name && -x "$HOME/code/PI0.5/.venv/bin/python" ]]; then
+        export UV_PROJECT_ENVIRONMENT="$HOME/code/PI0.5/.venv"
+    else
+        export UV_PROJECT_ENVIRONMENT="$HOME/.venvs/openpi"
+    fi
+fi
+# Prioritize this checkout over the editable installation from the original machine.
+export PYTHONPATH="$repo/src:$repo/packages/openpi-client/src${PYTHONPATH:+:$PYTHONPATH}"
+if [[ -z ${PI05_SIM_DEPS:-} && $(hostname -s) == changan-System-Product-Name && -d "$HOME/workspace/ur10e_pi05_slot/sim_deps" ]]; then
+    PI05_SIM_DEPS="$HOME/workspace/ur10e_pi05_slot/sim_deps"
+fi
+if [[ -d ${PI05_SIM_DEPS:-"$HOME/.venvs/openpi-sim-deps"} ]]; then
+    export PYTHONPATH="${PI05_SIM_DEPS:-$HOME/.venvs/openpi-sim-deps}:$PYTHONPATH"
+fi
+exec "$UV_PROJECT_ENVIRONMENT/bin/python" "$@"
