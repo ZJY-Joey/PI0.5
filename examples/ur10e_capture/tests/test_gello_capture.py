@@ -71,6 +71,14 @@ class GelloCaptureTests(unittest.TestCase):
         driver.send_gello_delta([two_counts_at_gain, 0, 0, 0, 0, 0], 1 / 30)
         np.testing.assert_allclose(control.servoJ.call_args.args[0][0], 0.3 + np.deg2rad(0.2))
         self.assertIn("GELLO joint speed limited", driver.last_target_limit_reasons)
+        # At the J1 tuning settings, a three-count increment at 1.5× can pass at 30 Hz.
+        driver.gello_commanded_joints = None
+        driver.gello_joint_speed_rad_s = np.deg2rad([12, 2, 2, 2, 2, 2])
+        driver.gello_joint_step_rad = np.deg2rad([0.40, 0.2, 0.2, 0.2, 0.2, 0.2])
+        three_counts_at_gain = 3 * RADIANS_PER_TICK * 1.5
+        driver.send_gello_delta([three_counts_at_gain, 0, 0, 0, 0, 0], 1 / 30)
+        np.testing.assert_allclose(control.servoJ.call_args.args[0][0], 0.3 + three_counts_at_gain)
+        self.assertEqual(driver.last_target_limit_reasons, ())
         control.servoJ.reset_mock()
         for unsafe in ([-0.45, 0.0, 0.5, 0.0, 0.0, 0.0], [-0.6, 0.0, 0.1, 0.0, 0.0, 0.0]):
             model.pose.return_value = np.asarray(unsafe)
