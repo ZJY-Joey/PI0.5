@@ -75,8 +75,11 @@ class GelloPublisher:
         if self.joint_start is None:
             self.joint_start = angles[i]
             caps = state.get("gello_joint_speed_deg_s")
+            gains = state.get("gello_joint_gains")
             if caps:
                 print(f"J{self.joint} 软件速度上限 {caps[i]:g}°/s", flush=True)
+            if gains:
+                print(f"J{self.joint} 关节增量倍率 {gains[i]:g}×", flush=True)
         velocity = math.degrees(velocities[i])
         self.joint_peak_deg_s = max(self.joint_peak_deg_s, abs(velocity))
         now = time.monotonic()

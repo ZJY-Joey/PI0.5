@@ -86,6 +86,10 @@ def main() -> None:
     rclpy, PoseStamped, Float32, Int64MultiArray, String, Trigger = _require_ros2()
     from rclpy.node import Node
 
+    gello_joint_gains = np.array([float(os.environ.get(f"GELLO_J{i}_GAIN", "1")) for i in range(1, 7)])
+    if not np.isfinite(gello_joint_gains).all() or np.any(gello_joint_gains <= 0):
+        raise ValueError("GELLO 六轴增量倍率必须为正的有限值")
+
     target = LatestTarget()
     lock = threading.Lock()
 
@@ -180,7 +184,7 @@ def main() -> None:
 
             self.gello_sample_seq = sequence
             if moving:
-                self.gello_delta = self.gello_signs * ticks * RADIANS_PER_TICK
+                self.gello_delta = self.gello_signs * gello_joint_gains * ticks * RADIANS_PER_TICK
                 self.gello_pending_delta = True
                 self.gello_period = sampled - self.gello_last_motion_sample
                 self.gello_last_motion_sample = sampled
@@ -740,6 +744,7 @@ def main() -> None:
                         if node.gello_delta is None
                         else node.gello_delta.tolist(),
                         "requested_gello_joints_rad": driver.gello_commanded_joints if gello else None,
+                        "gello_joint_gains": gello_joint_gains.tolist() if gello else None,
                         "gello_joint_speed_deg_s": np.rad2deg(driver.gello_joint_speed_rad_s).tolist()
                         if gello
                         else None,
