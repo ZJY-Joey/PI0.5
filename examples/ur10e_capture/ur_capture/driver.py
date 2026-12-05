@@ -15,6 +15,7 @@ class GelloDriver(BaseDriver):
         gello_joint_speed_deg_s=(2.0,) * 6,
         gello_joint_max_interval_s=(0.10,) * 6,
         gello_joint_max_lead_deg=(1.0,) * 6,
+        gello_joint_carry_deg=(0.0,) * 6,
         **kwargs,
     ):
         speeds = np.asarray(gello_joint_speed_deg_s, dtype=float)
@@ -23,12 +24,18 @@ class GelloDriver(BaseDriver):
         for name, values in (("速度上限", speeds), ("时间间隔上限", intervals), ("跟随偏差上限", leads)):
             if values.shape != (6,) or not np.isfinite(values).all() or np.any(values <= 0):
                 raise ValueError(f"GELLO 六轴{name}必须为正的有限值")
+        carry = np.asarray(gello_joint_carry_deg, dtype=float)
+        if carry.shape != (6,) or not np.isfinite(carry).all() or np.any(carry < 0):
+            raise ValueError("GELLO 六轴增量保留量必须为非负的有限值")
+        self.gello_joint_carry_rad = np.deg2rad(carry)
+        self.gello_remaining_delta = np.zeros(6)
         self.gello_joint_speed_rad_s = np.deg2rad(speeds)
         self.gello_joint_max_interval_s = intervals
         self.gello_joint_max_lead_rad = np.deg2rad(leads)
         super().__init__(*args, **kwargs)
 
     def stop_gello(self):
+        self.gello_remaining_delta.fill(0)
         try:
             self.stop_servo()
         finally:
@@ -40,6 +47,7 @@ class GelloDriver(BaseDriver):
 
         self._gello_kinematics = None
         self.gello_commanded_joints = None
+        self.gello_remaining_delta.fill(0)
         model = GelloKinematics.read(self.robot_ip)
         model.verify(actual_joints, self._rtde_receive.getActualTCPPose())
         self._gello_kinematics = model
@@ -61,6 +69,11 @@ class GelloDriver(BaseDriver):
         largest = np.max(np.abs(delta))
         if largest > np.deg2rad(15):
             raise RuntimeError("GELLO 单次增量超过 15°，请重新初始化")
+        # Retry a small clipped part only when the next input is still moving in
+        # the same direction. A pause or reversal cancels that outstanding motion.
+        if dt <= 0.10:
+            same_direction = delta * self.gello_remaining_delta > 0
+            delta = delta + np.where(same_direction, self.gello_remaining_delta, 0)
         # Cap elapsed time so that an idle period cannot buy a large first step.
         step_limits = self.gello_joint_speed_rad_s * np.minimum(dt, self.gello_joint_max_interval_s)
         scale = 1.0 / max(1.0, np.max(np.abs(delta) / step_limits))
@@ -105,6 +118,9 @@ class GelloDriver(BaseDriver):
             raise RuntimeError("UR servoJ rejected GELLO joint target")
         self._current_target_pose = pose
         self.gello_commanded_joints = joints
+        self.gello_remaining_delta = np.clip(
+            delta - limited_delta, -self.gello_joint_carry_rad, self.gello_joint_carry_rad
+        )
         self._last_target_limit_reasons = []
         if scale < 1:
             self._last_target_limit_reasons.append("GELLO joint speed limited")

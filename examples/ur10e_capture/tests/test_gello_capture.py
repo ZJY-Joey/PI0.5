@@ -79,3 +79,32 @@ class GelloCaptureTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             driver.send_gello_delta([0.1] * 6, 0.05)
         control.servoJ.assert_not_called()
+
+    def test_j1_carries_a_bounded_increment_only_during_continuous_motion(self):
+        driver = GelloDriver(
+            "unused",
+            gello_joint_speed_deg_s=(18, 2, 2, 2, 2, 2),
+            gello_joint_max_interval_s=(0.034, 0.10, 0.10, 0.10, 0.10, 0.10),
+            gello_joint_max_lead_deg=(2, 1, 1, 1, 1, 1),
+            gello_joint_carry_deg=(1, 0, 0, 0, 0, 0),
+        )
+        control = driver._rtde_control = MagicMock()
+        receiver = driver._rtde_receive = MagicMock()
+        driver.enable()
+        pose = np.array([-0.6, 0.0, 0.5, 0.0, 0.0, 0.0])
+        driver._current_target_pose = pose
+        driver._gello_kinematics = MagicMock()
+        driver._gello_kinematics.pose.return_value = pose
+
+        def send(degrees, dt):
+            receiver.getActualQ.return_value = driver.gello_commanded_joints or [0.0] * 6
+            driver.send_gello_delta(np.deg2rad([degrees, 0, 0, 0, 0, 0]), dt)
+            return np.rad2deg(control.servoJ.call_args.args[0][0])
+
+        self.assertAlmostEqual(send(0.9, 1 / 30), 0.6)
+        self.assertAlmostEqual(send(0.2, 1 / 30), 1.1)
+        self.assertAlmostEqual(send(5.0, 1 / 30), 1.7)
+        self.assertAlmostEqual(np.rad2deg(driver.gello_remaining_delta[0]), 1.0)
+        self.assertAlmostEqual(send(-0.2, 1 / 30), 1.5)
+        self.assertAlmostEqual(send(0.9, 1 / 30), 2.1)
+        self.assertAlmostEqual(send(0.1, 0.15), 2.2)

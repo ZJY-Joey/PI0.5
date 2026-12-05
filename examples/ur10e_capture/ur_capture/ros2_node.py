@@ -329,6 +329,7 @@ def main() -> None:
         gello_joint_max_lead_deg=[
             float(os.environ.get(f"GELLO_J{i}_MAX_LEAD_DEG", "1")) for i in range(1, 7)
         ],
+        gello_joint_carry_deg=[float(os.environ.get(f"GELLO_J{i}_CARRY_DEG", "0")) for i in range(1, 7)],
         check_safety_limits=not args.skip_robot_safety_check,
         max_tcp_x_m=args.max_tcp_x,
         max_downward_delta_m=(args.max_downward_delta if args.max_downward_delta > 0 else None),
