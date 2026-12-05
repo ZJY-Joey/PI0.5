@@ -50,12 +50,12 @@ class GelloCaptureTests(unittest.TestCase):
         driver.send_gello_delta([-0.001] * 6, 0.05)
         np.testing.assert_allclose(control.servoJ.call_args.args[0], [0.3 + np.deg2rad(0.1) - 0.001] * 6)
         driver.gello_commanded_joints = None
-        driver.gello_joint_speed_rad_s = np.deg2rad([18, 2, 2, 2, 2, 2])
+        driver.gello_joint_speed_rad_s = np.deg2rad([24, 2, 2, 2, 2, 2])
         driver.gello_joint_max_interval_s = np.asarray([0.034, 0.1, 0.1, 0.1, 0.1, 0.1])
-        driver.gello_joint_max_lead_rad = np.deg2rad([2, 1, 1, 1, 1, 1])
-        four_counts_at_gain = 4 * RADIANS_PER_TICK * 1.5
-        driver.send_gello_delta([four_counts_at_gain, 0, 0, 0, 0, 0], 1 / 30)
-        j1 = 0.3 + four_counts_at_gain
+        driver.gello_joint_max_lead_rad = np.deg2rad([3, 1, 1, 1, 1, 1])
+        six_counts_at_gain = 6 * RADIANS_PER_TICK * 1.5
+        driver.send_gello_delta([six_counts_at_gain, 0, 0, 0, 0, 0], 1 / 30)
+        j1 = 0.3 + six_counts_at_gain
         np.testing.assert_allclose(control.servoJ.call_args.args[0], [j1] + [0.3] * 5)
         self.assertEqual(driver.last_target_limit_reasons, ())
 
@@ -63,11 +63,11 @@ class GelloCaptureTests(unittest.TestCase):
         j2 = 0.3 + np.deg2rad(0.05)
         np.testing.assert_allclose(control.servoJ.call_args.args[0], [j1, j2] + [0.3] * 4)
         driver.send_gello_delta([0.1, 0, 0, 0, 0, 0], 2.0)
-        np.testing.assert_allclose(control.servoJ.call_args.args[0][0], j1 + np.deg2rad(18 * 0.034))
+        np.testing.assert_allclose(control.servoJ.call_args.args[0][0], j1 + np.deg2rad(24 * 0.034))
         self.assertIn("GELLO joint speed limited", driver.last_target_limit_reasons)
         for _ in range(4):
             driver.send_gello_delta([0.1, 0, 0, 0, 0, 0], 0.034)
-        np.testing.assert_allclose(control.servoJ.call_args.args[0][0], 0.3 + np.deg2rad(2))
+        np.testing.assert_allclose(control.servoJ.call_args.args[0][0], 0.3 + np.deg2rad(3))
         self.assertIn("GELLO joint tracking lead limited", driver.last_target_limit_reasons)
         control.servoJ.reset_mock()
         for unsafe in ([-0.45, 0.0, 0.5, 0.0, 0.0, 0.0], [-0.6, 0.0, 0.1, 0.0, 0.0, 0.0]):
