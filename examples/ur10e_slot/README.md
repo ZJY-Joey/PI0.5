@@ -55,7 +55,9 @@ examples/ur10e_slot/.venv/bin/python examples/ur10e_slot/test_pi05_slot.py \
 
 ## GELLO 实采工位回放
 
-`gello_workcell.xml` 按固定相机首帧重建了台面、八个黄色长方块和 4×4 槽盒。目标长方块复用 33 × 27 × 64 mm 打印模型。槽盒外形估算为 180 × 196 × 42.5 mm，目标是靠近相机一端的左侧格。台面、槽盒和目标的相对位置由录制画面和真机接近姿态估算，夹爪安装方向参照实拍，指垫几何、摩擦及开合映射均为近似。
+`gello_workcell.xml` 按固定相机首帧重建了台面、八个黄色长方块和 4×4 槽盒。目标长方块复用 33 × 27 × 64 mm 打印模型。槽盒外形估算为 180 × 196 × 42.5 mm，目标是靠近相机一端的左侧格。台面、槽盒和目标的相对位置由录制画面和真机接近姿态估算。
+
+回放挂载 MuJoCo Menagerie 的 Robotiq 2F-85 v4 模型，采用四连杆、联动腱执行器和分段指垫碰撞体。UR10e 法兰到模型基座的轴向安装偏移估算为 60 mm，安装方向参照实拍。夹爪模型和网格及其 BSD-2-Clause 许可位于 [robotiq_2f85](robotiq_2f85/)。
 
 在 OpenPI 根目录运行：
 
@@ -65,4 +67,4 @@ MUJOCO_GL=egl ./run-python examples/ur10e_slot/replay_gello_workcell.py \
   --output-dir ../results/ur10e_slot/gello_workcell_replay
 ```
 
-关节按录制的六轴角度和 RTDE 时间戳回放，夹爪使用实测 Robotiq `POS`，`PRE` 用于估算夹紧的预加载量。八个物块都是自由刚体，碰撞、摩擦和重力由 MuJoCo 按 1 ms 步长计算。输出包含双路实拍对照视频、接触报告，以及可在 MuJoCo viewer 加载的 `workcell_scene.xml`，初始姿态保存在 `capture_start` 关键帧。用 `--metrics-only` 可跳过视频编码。
+关节按录制的六轴角度和 RTDE 时间戳回放。模型的联动执行器按控制器读回的 Robotiq `PRE` 位置指令驱动，开合由仿真连杆和接触动力学产生。八个物块都是自由刚体，碰撞、摩擦和重力由 MuJoCo 按 1 ms 步长计算。输出包含双路实拍对照视频、接触报告，以及可在 MuJoCo viewer 加载的 `workcell_scene.xml`，初始姿态保存在 `capture_start` 关键帧。用 `--metrics-only` 可跳过视频编码。

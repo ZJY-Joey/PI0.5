@@ -10,11 +10,9 @@
     <map znear=".004"/>
   </visual>
   <default>
-    <!-- Keep the stock slide joints. Their pad position approximates the installed tool's extended fingers. -->
+    <!-- The arm include references this class. The replay replaces its placeholder tool. -->
     <default class="pad">
-      <geom contype="2" conaffinity="5" priority="1" solref=".005 1" type="box"
-            pos="0 0 .215" size=".014 .003 .022" mass=".055"
-            friction="1 .004 .0003" condim="6" rgba=".14 .16 .18 1"/>
+      <geom type="box" size=".012 .003 .022"/>
     </default>
     <default class="tray_wall">
       <geom type="box" friction=".50 .003 .0001" rgba=".16 .20 .22 1"/>
@@ -99,8 +97,4 @@
       <geom mesh="field_block_33" pos="-.0165 -.0135 -.032" mass=".028"/>
     </body>
   </worldbody>
-  <actuator>
-    <position name="left_finger" joint="left_slide" kp="2800" ctrlrange=".001 .04" forcerange="-18 18"/>
-    <position name="right_finger" joint="right_slide" kp="2800" ctrlrange=".001 .04" forcerange="-18 18"/>
-  </actuator>
 </mujoco>

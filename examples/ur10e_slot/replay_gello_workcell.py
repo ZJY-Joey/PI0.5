@@ -15,6 +15,9 @@ import mujoco
 import numpy as np
 
 SCENE = Path(__file__).with_name("gello_workcell.xml")
+GRIPPER_MODEL = SCENE.parent / "robotiq_2f85" / "2f85.xml"
+GRIPPER_ACTUATOR = "rf85_fingers_actuator"
+GRIPPER_MOUNT_OFFSET_M = 0.060
 ARM_JOINTS = ("shoulder_pan", "shoulder_lift", "elbow", "wrist_1", "wrist_2", "wrist_3")
 TARGET_HALF_SIZE_M = np.array([0.0165, 0.0135, 0.032])
 FPS = 30
@@ -44,44 +47,50 @@ def load_reference(episode, dt):
     q_time, unique_rows = np.unique((actual_ns - start_ns) / 1e9, return_index=True)
     q = np.column_stack([np.interp(sim_time, q_time, axis[unique_rows]) for axis in actual_q.T])
 
-    jaw_ns = np.asarray([sample["gripper_state_read_monotonic_ns"] for sample in telemetry], dtype=np.int64)
-    pre, pos = np.asarray(
-        [[sample["gripper_status"][key] for sample in telemetry] for key in ("PRE", "POS")],
-        dtype=float,
+    jaw_ns = np.asarray(
+        [sample["control.observed_action"]["observed_monotonic_ns"] for sample in telemetry], dtype=np.int64
     )
-    if np.any(np.diff(jaw_ns) < 0) or np.any((pre < 0) | (pre > 255) | (pos < 0) | (pos > 255)):
-        raise ValueError("gripper feedback must be ordered and PRE/POS must be in [0, 255]")
-    # The workpiece is 27 mm across the jaws and the real gripper reported POS 159
-    # during the grasp. Approximate that mapping and retain a small closing preload
-    # when the requested PRE is more closed than the measured POS.
-    travel = np.interp(pos, [0, 159, 255], [0.040, 0.014, 0.001])
-    preload = np.clip((pre - pos) / 50, 0, 1) * 0.0015
-    jaw_time, jaw_rows = np.unique((jaw_ns - start_ns) / 1e9, return_index=True)
-    jaw_target = np.interp(sim_time, jaw_time, np.clip(travel - preload, 0.001, 0.040)[jaw_rows])
+    pre = np.asarray([sample["gripper_status"]["PRE"] for sample in telemetry], dtype=float)
+    if np.any(np.diff(jaw_ns) < 0) or not np.isfinite(pre).all() or np.any((pre < 0) | (pre > 255)):
+        raise ValueError("gripper feedback must be ordered and PRE must be in [0, 255]")
+    # The Menagerie actuator consumes the same 0 to 255 closure range. Its tendon
+    # and linkages determine the simulated opening, including contact stalls.
+    jaw_row = np.searchsorted((jaw_ns - start_ns) / 1e9, sim_time, side="right") - 1
+    jaw_target = pre[np.maximum(0, jaw_row)]
     return rows, frame_steps, q, np.gradient(q, dt, axis=0), jaw_target
 
 
 def workcell_spec():
     spec = mujoco.MjSpec.from_file(str(SCENE))
-    # The installed jaws close across the fixed camera image, along the
-    # orthogonal flange axis relative to the original four-pocket model.
-    tool = spec.body("tool")
-    mount_quat = np.empty(4)
-    mujoco.mju_mulQuat(mount_quat, tool.quat, np.array([1.0, 0.0, 0.0, 1.0]) / np.sqrt(2))
-    tool.quat = mount_quat
-    for jaw_name in ("left_jaw", "right_jaw"):
-        # The visible finger shanks approximate the photographed assembly.
-        # The separate pad geoms provide its active collision surfaces.
-        spec.body(jaw_name).add_geom(
-            name=f"field_{jaw_name}_shank",
-            type=mujoco.mjtGeom.mjGEOM_BOX,
-            pos=[0, 0, 0.103],
-            size=[0.010, 0.004, 0.083],
-            rgba=[0.13, 0.15, 0.18, 1],
-            contype=0,
-            conaffinity=0,
-            mass=0,
-        )
+    spec.delete(spec.body("tool"))
+    flange = spec.site("attachment_site")
+    adapter = spec.body("wrist_3_link").add_body(
+        name="field_robotiq_adapter", pos=flange.pos, quat=flange.quat, gravcomp=1
+    )
+    # The field mounting stack includes a camera bracket. The axial offset
+    # is estimated from the footage and the first grasp's observed height.
+    adapter.add_geom(
+        name="field_robotiq_spacer",
+        type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+        pos=[0, 0, GRIPPER_MOUNT_OFFSET_M / 2],
+        size=[0.036, GRIPPER_MOUNT_OFFSET_M / 2, 0],
+        rgba=[0.29, 0.31, 0.34, 1],
+        contype=0,
+        conaffinity=0,
+        mass=0,
+    )
+    mount = adapter.add_site(
+        name="field_robotiq_mount", pos=[0, 0, GRIPPER_MOUNT_OFFSET_M], size=[0.001, 0, 0], rgba=[0, 0, 0, 0]
+    )
+    gripper = mujoco.MjSpec.from_file(str(GRIPPER_MODEL))
+    spec.attach(gripper, prefix="rf85_", site=mount)
+    spec.option.cone = gripper.option.cone
+    spec.option.impratio = gripper.option.impratio
+    for side in ("left", "right"):
+        for pad_number in (1, 2):
+            pad = spec.geom(f"rf85_{side}_pad{pad_number}")
+            pad.contype = 2
+            pad.conaffinity = 5
     return spec
 
 
@@ -91,7 +100,10 @@ class ContactChecks:
         self.tray = data.body("field_tray")
         self.goal = data.site("field_goal")
         self.targets = {model.geom(name).id for name in ("field_target_geom", "field_target_grip")}
-        self.pads = {model.geom(name).id for name in ("left_pad", "right_pad")}
+        self.left_pads, self.right_pads = [
+            {model.geom(f"rf85_{side}_pad{pad_number}").id for pad_number in (1, 2)} for side in ("left", "right")
+        ]
+        self.pads = self.left_pads | self.right_pads
         self.floor = model.geom("field_tray_floor").id
         self.walls = {i for i in range(model.ngeom) if model.geom(i).name.startswith(("field_tray_x", "field_tray_y"))}
         x0, x1, y3, y4 = [model.geom(f"field_tray_{name}") for name in ("x0", "x1", "y3", "y4")]
@@ -117,7 +129,7 @@ class ContactChecks:
             if (a in self.pads and b in self.walls) or (b in self.pads and a in self.walls):
                 jaw_hits_wall = True
 
-        grasped = self.pads.issubset(target_contacts)
+        grasped = bool(self.left_pads & target_contacts and self.right_pads & target_contacts)
         if grasped and self.first_grasp_s is None:
             self.first_grasp_s = time_s
         self.grasp_contact_s += dt * grasped
@@ -160,11 +172,8 @@ def replay(model, episode, record_frame=None):
     qpos_ids = [model.joint(f"{name}_joint").qposadr[0] for name in ARM_JOINTS]
     dof_ids = [model.joint(f"{name}_joint").dofadr[0] for name in ARM_JOINTS]
     arm_controls = [model.actuator(name).id for name in ARM_JOINTS]
-    jaw_controls = [model.actuator(f"{side}_finger").id for side in ("left", "right")]
-    jaw_qpos = [model.joint(f"{side}_slide").qposadr[0] for side in ("left", "right")]
+    jaw_control = model.actuator(GRIPPER_ACTUATOR).id
     data.qpos[qpos_ids] = q[0]
-    data.qpos[jaw_qpos] = jaw_targets[0]
-    jaw_command = jaw_targets[0]
     mujoco.mj_forward(model, data)
     checks = ContactChecks(model, data)
     frame_index = 0
@@ -175,8 +184,7 @@ def replay(model, episode, record_frame=None):
         data.qpos[qpos_ids] = target
         data.qvel[dof_ids] = qd[step]
         data.ctrl[arm_controls] = target
-        jaw_command += np.clip(jaw_targets[step] - jaw_command, -0.055 * dt, 0.055 * dt)
-        data.ctrl[jaw_controls] = jaw_command
+        data.ctrl[jaw_control] = jaw_targets[step]
         mujoco.mj_step1(model, data)
         final = checks.update(data, step * dt, dt)
         if step == frame_steps[frame_index]:
@@ -202,7 +210,8 @@ def replay(model, episode, record_frame=None):
         "stable_in_cell_at_end_s": checks.stable_s,
         "final": final,
         "geometry": "Photo/trajectory estimate, 4x4 tray, 33 x 27 x 64 mm target, near-left pocket.",
-        "drive": "Measured arm angles and Robotiq POS with an approximate PRE-based closing preload; free blocks.",
+        "drive": "Measured arm angles and Robotiq PRE applied to the simulated 2F-85 v4 tendon; free blocks.",
+        "gripper_mount_offset_mm": 1000 * GRIPPER_MOUNT_OFFSET_M,
     }
 
 
@@ -250,7 +259,7 @@ def open_video(model, episode, output):
                 phase = "two-pad contact"
             cv2.putText(
                 canvas,
-                f"GELLO  /  Contact replay       {index / FPS:05.2f} s  |  {phase}",
+                f"GELLO  /  Robotiq 2F-85       {index / FPS:05.2f} s  |  {phase}",
                 (14, 28),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.64,
@@ -272,13 +281,19 @@ def open_video(model, episode, output):
 def write_scene(spec, model, episode, output):
     _, _, q, _, jaw_targets = load_reference(episode, model.opt.timestep)
     qpos = model.qpos0.copy()
+    control = np.zeros(model.nu)
     for joint, value in zip(ARM_JOINTS, q[0], strict=True):
         qpos[model.joint(f"{joint}_joint").qposadr[0]] = value
-    for side in ("left", "right"):
-        qpos[model.joint(f"{side}_slide").qposadr[0]] = jaw_targets[0]
-    spec.add_key(name="capture_start", qpos=qpos, ctrl=[*q[0], *([jaw_targets[0]] * 2)])
+        control[model.actuator(joint).id] = value
+    control[model.actuator(GRIPPER_ACTUATOR).id] = jaw_targets[0]
+    spec.add_key(name="capture_start", qpos=qpos, ctrl=control)
     xml = ET.fromstring(spec.to_xml())
-    xml.find("compiler").set("meshdir", os.path.relpath(SCENE.parent / "assets", output.parent))
+    arm_assets = SCENE.parent / "assets"
+    gripper_assets = GRIPPER_MODEL.parent / "assets"
+    xml.find("compiler").set("meshdir", os.path.relpath(arm_assets, output.parent))
+    for mesh in xml.findall("asset/mesh"):
+        if mesh.get("name", "").startswith("rf85_"):
+            mesh.set("file", os.path.relpath(gripper_assets / Path(mesh.attrib["file"]).name, arm_assets))
     ET.indent(xml, space="  ")
     ET.ElementTree(xml).write(output, encoding="utf-8", xml_declaration=True)
 
