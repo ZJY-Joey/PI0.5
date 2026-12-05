@@ -50,35 +50,25 @@ class GelloCaptureTests(unittest.TestCase):
         driver.send_gello_delta([-0.001] * 6, 0.05)
         np.testing.assert_allclose(control.servoJ.call_args.args[0], [0.3 + np.deg2rad(0.1) - 0.001] * 6)
         driver.gello_commanded_joints = None
-        driver.gello_joint_speed_rad_s = np.deg2rad([6, 2, 2, 2, 2, 2])
-        driver.send_gello_delta([0.1, 0, 0, 0, 0, 0], 0.1)
-        np.testing.assert_allclose(control.servoJ.call_args.args[0], [0.3 + np.deg2rad(0.2)] + [0.3] * 5)
-        driver.send_gello_delta([0, 0.1, 0, 0, 0, 0], 0.025)
-        np.testing.assert_allclose(
-            control.servoJ.call_args.args[0],
-            [0.3 + np.deg2rad(0.2), 0.3 + np.deg2rad(0.05), 0.3, 0.3, 0.3, 0.3],
-        )
-        for _ in range(10):
-            driver.send_gello_delta([0.1, 0, 0, 0, 0, 0], 0.1)
-        np.testing.assert_allclose(control.servoJ.call_args.args[0][0], 0.3 + np.deg2rad(1))
-        self.assertIn("GELLO joint tracking lead limited", driver.last_target_limit_reasons)
-        driver.gello_commanded_joints = None
-        driver.gello_joint_step_rad = np.deg2rad([0.27, 0.2, 0.2, 0.2, 0.2, 0.2])
-        two_counts_at_gain = 2 * RADIANS_PER_TICK * 1.5
-        driver.send_gello_delta([two_counts_at_gain, 0, 0, 0, 0, 0], 0.10)
-        np.testing.assert_allclose(control.servoJ.call_args.args[0][0], 0.3 + two_counts_at_gain)
-        driver.gello_commanded_joints = None
-        driver.send_gello_delta([two_counts_at_gain, 0, 0, 0, 0, 0], 1 / 30)
-        np.testing.assert_allclose(control.servoJ.call_args.args[0][0], 0.3 + np.deg2rad(0.2))
-        self.assertIn("GELLO joint speed limited", driver.last_target_limit_reasons)
-        # At the J1 tuning settings, a three-count increment at 1.5× can pass at 30 Hz.
-        driver.gello_commanded_joints = None
-        driver.gello_joint_speed_rad_s = np.deg2rad([12, 2, 2, 2, 2, 2])
-        driver.gello_joint_step_rad = np.deg2rad([0.40, 0.2, 0.2, 0.2, 0.2, 0.2])
-        three_counts_at_gain = 3 * RADIANS_PER_TICK * 1.5
-        driver.send_gello_delta([three_counts_at_gain, 0, 0, 0, 0, 0], 1 / 30)
-        np.testing.assert_allclose(control.servoJ.call_args.args[0][0], 0.3 + three_counts_at_gain)
+        driver.gello_joint_speed_rad_s = np.deg2rad([18, 2, 2, 2, 2, 2])
+        driver.gello_joint_max_interval_s = np.asarray([0.034, 0.1, 0.1, 0.1, 0.1, 0.1])
+        driver.gello_joint_max_lead_rad = np.deg2rad([2, 1, 1, 1, 1, 1])
+        four_counts_at_gain = 4 * RADIANS_PER_TICK * 1.5
+        driver.send_gello_delta([four_counts_at_gain, 0, 0, 0, 0, 0], 1 / 30)
+        j1 = 0.3 + four_counts_at_gain
+        np.testing.assert_allclose(control.servoJ.call_args.args[0], [j1] + [0.3] * 5)
         self.assertEqual(driver.last_target_limit_reasons, ())
+
+        driver.send_gello_delta([0, 0.1, 0, 0, 0, 0], 0.025)
+        j2 = 0.3 + np.deg2rad(0.05)
+        np.testing.assert_allclose(control.servoJ.call_args.args[0], [j1, j2] + [0.3] * 4)
+        driver.send_gello_delta([0.1, 0, 0, 0, 0, 0], 2.0)
+        np.testing.assert_allclose(control.servoJ.call_args.args[0][0], j1 + np.deg2rad(18 * 0.034))
+        self.assertIn("GELLO joint speed limited", driver.last_target_limit_reasons)
+        for _ in range(4):
+            driver.send_gello_delta([0.1, 0, 0, 0, 0, 0], 0.034)
+        np.testing.assert_allclose(control.servoJ.call_args.args[0][0], 0.3 + np.deg2rad(2))
+        self.assertIn("GELLO joint tracking lead limited", driver.last_target_limit_reasons)
         control.servoJ.reset_mock()
         for unsafe in ([-0.45, 0.0, 0.5, 0.0, 0.0, 0.0], [-0.6, 0.0, 0.1, 0.0, 0.0, 0.0]):
             model.pose.return_value = np.asarray(unsafe)
