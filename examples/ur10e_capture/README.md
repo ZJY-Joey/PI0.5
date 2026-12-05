@@ -4,20 +4,20 @@
 
 ## 启动
 
-各终端使用 `mamba activate fast`。首次迁移时先退出旧 collect，并在旧 UR 后端终端按 Ctrl+C。一次只运行一个 UR 后端。
+让 GELLO 先放在桌上，确认它已接入 USB 并上电。四个终端都激活 `fast` 并进入本目录。首次迁移时先退出旧 collect，并在旧 UR 后端终端按 Ctrl+C。
 
-| 终端 | 命令 |
-| --- | --- |
-| 相机 | `~/code/teleopration/scripts/start_camera_service.sh` |
-| UR 后端 | `./start_ur10e_backend.sh` |
-| GELLO 输入 | `./start_gello_to_ur.sh` |
-| 采集 | `./collect.sh pick red_cube` |
+| 顺序 | 命令 | 等待提示 |
+| --- | --- | --- |
+| 1. 相机 | `./start_camera_service.sh` | `camera_service_ready=true` |
+| 2. UR 后端 | `./start_ur10e_backend.sh` | `Capture initialization service ready` |
+| 3. GELLO 输入 | `./start_gello_to_ur.sh` | GELLO 已连接 |
+| 4. 采集 | `./collect.sh pick red_cube` | 采集菜单 |
 
-后三个命令在本目录运行。默认沿用原采集存储配置；可通过 `--data-root /media/changan/RTL9210C/pi_recording` 指定数据根目录，原始 episode 在其 `training_raw/` 下。
+相机入口使用原遥操作仓库的双相机配置。采集默认沿用原存储配置，可用 `--data-root /media/changan/RTL9210C/pi_recording` 指定数据根目录，原始 episode 在其 `training_raw/` 下。
 
-1. 保持小臂静止、松开扳机，确认夹爪未持物、UR 回程路径清空。在采集终端按 `q`，后端打开夹爪、回到固定起点、验证 TCP，并以当前小臂姿态取零。
-2. 显示可录制后按 `r`，看到录制器开始采样后操作。空格停止，`s/f/d` 分别表示成功、失败、丢弃。每条开始前重新按 `q`。
-3. `x` 退出采集。停止遥操作在 GELLO 终端按 Ctrl+C；输入超时后 UR 后端停止跟随。重启输入后需要重新初始化。
+1. **现在拿起 GELLO**，摆到舒服的起手姿态，松开扳机并保持静止。确认夹爪未持物、UR 回程路径清空，再在采集终端按 `q`。UR 回到固定采集起点后，后端将此刻的小臂姿态记为零点。
+2. 显示可录制后按 `r`，等出现 `phase=active` 再开始操作。空格停止，`s/f/d` 分别表示成功、失败、丢弃。每条开始前重新按 `q`。
+3. `x` 退出采集。停止遥操作请在 GELLO 终端按 Ctrl+C。重启 GELLO 输入后需要重新初始化.
 
 ## 只测试跟随
 
