@@ -340,6 +340,7 @@ def main() -> None:
     last_gripper_position: Optional[float] = None
     last_gripper_send_time = 0.0
     last_protective_warning_time = 0.0
+    last_gello_limit_report_time = None
     last_pose_seq = 0
     control_tick_id = 0
     action_feedback = AppliedActionFeedbackTracker()
@@ -471,6 +472,7 @@ def main() -> None:
 
             rclpy.spin_once(node, timeout_sec=args.dt)
             if node.take_capture_init_request():
+                last_gello_limit_report_time = None
                 node.get_logger().warn(
                     "Collection console requested initialization: stopping "
                     "teleoperation, opening the gripper, and returning to the "
@@ -660,7 +662,11 @@ def main() -> None:
                     )
                     last_command_status = "sent_pending_controller_observation"
                     servo_stopped = False
-                    if reasons and node is not None and now - last_protective_warning_time >= 0.5:
+                    if reasons and gello:
+                        if last_gello_limit_report_time is None or now - last_gello_limit_report_time >= 5.0:
+                            node.get_logger().info(f"GELLO command limited: {'; '.join(reasons)}")
+                            last_gello_limit_report_time = now
+                    elif reasons and node is not None and now - last_protective_warning_time >= 0.5:
                         node.get_logger().warn(f"Target limited: {'; '.join(reasons)}")
                         last_protective_warning_time = now
                 else:
