@@ -1,0 +1,5 @@
+runs/
+outputs/
+*.safetensors
+*.pt
+*.pth
