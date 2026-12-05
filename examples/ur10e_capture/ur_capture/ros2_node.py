@@ -149,10 +149,6 @@ def main() -> None:
                 )
 
         def _on_gello_init_request(self, request, response):
-            if time.monotonic() - self.gello_last_sample > args.stale_after or not self.gello_trigger_open:
-                response.success = False
-                response.message = "请先启动 ./scripts/start_gello_to_ur.sh，松开扳机并等待串口读数"
-                return response
             return self._on_capture_init_request(request, response, source="gello")
 
         def _on_gello_sample(self, message):
@@ -192,6 +188,21 @@ def main() -> None:
                 driver.stop_gello()
                 self.fail_capture_initialization(error)
                 return
+
+            if sequence == 0:
+                try:
+                    joints = driver.read_actual_state(include_extended=True).get("actual_q")
+                except (RuntimeError, ValueError) as exc:
+                    self.fail_capture_initialization(f"等待 GELLO 后无法确认 UR 起点：{exc}")
+                    return
+                if (
+                    joints is None
+                    or joints.shape != (6,)
+                    or not np.isfinite(joints).all()
+                    or np.max(np.abs(joints - initial_joints)) > args.initial_joint_tolerance
+                ):
+                    self.fail_capture_initialization("等待 GELLO 期间 UR 已偏离采集起点，请重新按 q")
+                    return
 
             self.gello_sample_seq = sequence
             if moving:
@@ -573,15 +584,10 @@ def main() -> None:
                     )
                 continue
             gello = node.teleop_source == "gello"
-            if gello and (
-                (
-                    node.capture_init_state == "ready"
-                    and time.monotonic() - target.pose_time > args.stale_after
-                )
-                or (
-                    node.capture_init_state == "waiting_for_leader"
-                    and time.monotonic() - node.gello_since > 8.0
-                )
+            if (
+                gello
+                and node.capture_init_state == "ready"
+                and time.monotonic() - target.pose_time > args.stale_after
             ):
                 driver.stop_gello()
                 servo_stopped = True

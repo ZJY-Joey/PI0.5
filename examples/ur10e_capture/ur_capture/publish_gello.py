@@ -142,7 +142,7 @@ def main():
         with leader_port(args.serial_port) as fd:
             print(f"GELLO 已连接 {args.serial_port}。Ctrl+C 停止发送输入。", flush=True)
             if client is None:
-                print("等待采集终端按 q。", flush=True)
+                print("等待 UR 回位后取零。采集时可在 collect 终端按 q 回位。", flush=True)
             else:
                 print("独立联调：扳机松开且输入就绪后将打开夹爪并回到采集起点。", flush=True)
             while rclpy.ok():

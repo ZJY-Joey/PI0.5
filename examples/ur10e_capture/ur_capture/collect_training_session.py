@@ -8,11 +8,46 @@ from pathlib import Path
 
 from teleoperation.cli.collect_training_session import (
     TelemetryMonitor,
-    _print_menu,
     _read_menu_key,
     _run_episode,
     capture_initialization_ready,
 )
+
+
+class GelloHomingMonitor(TelemetryMonitor):
+    def wait_for_initialization(self, *, after_seq: int, timeout_sec: float) -> dict[str, object]:
+        def homing_finished():
+            state = self.latest or {}
+            return (
+                state.get("teleop_source") == "gello"
+                and state.get("capture_init_seq", -1) > after_seq
+                and state.get("capture_init_state") in ("waiting_for_leader", "ready", "failed")
+            )
+
+        with self.condition:
+            if not self.condition.wait_for(homing_finished, timeout_sec):
+                raise TimeoutError("等待 UR 回位超时，请查看 UR 后端")
+            state = dict(self.latest)
+        if state["capture_init_state"] == "failed":
+            raise RuntimeError(str(state.get("capture_init_error") or "UR 回位失败"))
+        return state
+
+
+def _print_menu(*, session: str, episode_count: int, ready: bool, waiting: bool) -> None:
+    if waiting:
+        state = "UR 已回位，等待 GELLO 取零"
+    else:
+        state = "已初始化，可录制" if ready else "未初始化，请先按 q"
+    print(
+        f"\n采集会话：{session} | 已完成 episode：{episode_count} | {state}\n"
+        "  q  初始化机械臂并打开夹爪\n"
+        "  r  开始一条 episode（录制中按空格停止）\n"
+        "  s/f/d  录制停止后标记成功/失败/丢弃\n"
+        "  x  结束本次采集会话\n"
+        "请选择：",
+        end="",
+        flush=True,
+    )
 
 
 def parse_args() -> argparse.Namespace:
@@ -49,7 +84,7 @@ def main() -> None:
 
     rclpy.init()
     node = rclpy.create_node(f"teleoperation_collect_{os.getpid()}")
-    monitor = TelemetryMonitor()
+    monitor = GelloHomingMonitor() if args.teleop == "gello" else TelemetryMonitor()
     node.create_subscription(String, args.telemetry_topic, monitor.update, 100)
     service = args.init_service + ("_Gello" if args.teleop == "gello" else "")
     init_client = node.create_client(Trigger, service)
@@ -64,10 +99,15 @@ def main() -> None:
             f"collect 已连接后端。teleop={args.teleop} task={args.task} object={args.object_name} session={session}"
         )
         while True:
-            latest = monitor.snapshot()
+            latest = monitor.snapshot() or {}
             _print_menu(
                 session=session,
                 episode_count=episode_count,
+                waiting=(
+                    latest.get("capture_init_state") == "waiting_for_leader"
+                    and latest.get("capture_init_seq") == prepared_epoch
+                    and args.teleop == "gello"
+                ),
                 ready=(
                     capture_initialization_ready(latest)
                     and latest.get("capture_init_seq") == prepared_epoch
@@ -100,7 +140,8 @@ def main() -> None:
                         print(f"初始化未完成：{exc}", flush=True)
                     else:
                         prepared_epoch = initialized["capture_init_seq"]
-                        print("已有初始化已完成，可以按 r 录制。", flush=True)
+                        if initialized["capture_init_state"] != "waiting_for_leader":
+                            print("已有初始化已完成，可以按 r 录制。", flush=True)
                     continue
                 if existing_state == "rebasing":
                     print(
@@ -136,10 +177,20 @@ def main() -> None:
                     print(f"初始化未完成：{exc}", flush=True)
                 else:
                     prepared_epoch = initialized["capture_init_seq"]
-                    print("初始化完成：机械臂位于固定起点，夹爪已打开。")
+                    if initialized["capture_init_state"] == "waiting_for_leader":
+                        print("UR 已回位，夹爪已打开。启动 GELLO 并松开扳机后会自动取零。", flush=True)
+                    else:
+                        print("初始化完成：机械臂位于固定起点，夹爪已打开。")
                 continue
             if key == "r":
                 latest = monitor.snapshot() or {}
+                if (
+                    prepared_epoch is not None
+                    and latest.get("capture_init_seq") == prepared_epoch
+                    and latest.get("capture_init_state") == "waiting_for_leader"
+                ):
+                    print("请接入 GELLO、松开扳机并等初始化为 ready，再按 r。", flush=True)
+                    continue
                 if (
                     prepared_epoch is None
                     or not capture_initialization_ready(latest)
