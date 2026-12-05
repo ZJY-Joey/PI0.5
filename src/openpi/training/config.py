@@ -87,6 +87,9 @@ class DataConfig:
     # LeRobot dataset is using different keys to represent the action.
     action_sequence_keys: Sequence[str] = ("actions",)
 
+    # Optional LeRobot video decoder, useful on hosts without TorchCodec's FFmpeg libraries.
+    video_backend: str | None = None
+
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
 
@@ -356,6 +359,35 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class LeRobotUR10eDataConfig(DataConfigFactory):
+    """UR-base absolute TCP actions and two cameras from teleoperation."""
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack = _transforms.RepackTransform(
+            {
+                "observation/image": "observation.images.opst_cam",
+                "observation/wrist_image": "observation.images.wrist_cam",
+                "observation/state": "observation.state",
+                "actions": "action",
+                "prompt": "prompt",
+            }
+        )
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=_transforms.Group(inputs=[repack]),
+            data_transforms=_transforms.Group(
+                inputs=[libero_policy.LiberoInputs(model_type=model_config.model_type)],
+                outputs=[libero_policy.LiberoOutputs()],
+            ),
+            model_transforms=ModelTransformFactory()(model_config),
+            action_sequence_keys=("action",),
+            prompt_from_task=True,
+            video_backend="pyav",
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class RLDSDroidDataConfig(DataConfigFactory):
     """
     Config for training on DROID, using RLDS data format (for efficient training on larger datasets).
@@ -557,6 +589,14 @@ class TrainConfig:
 
 
 # Use `get_config` if you need to get a config by name in your code.
+_UR10E_PI05_MODEL = pi0_config.Pi0Config(
+    pi05=True,
+    action_horizon=10,
+    discrete_state_input=False,
+    paligemma_variant="gemma_2b_lora",
+    action_expert_variant="gemma_300m_lora",
+)
+
 _CONFIGS = [
     #
     # Inference Aloha configs.
@@ -760,6 +800,16 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
         num_train_steps=30_000,
+    ),
+    #
+    TrainConfig(
+        name="pi05_ur10e_yellow_block_tray",
+        model=_UR10E_PI05_MODEL,
+        data=LeRobotUR10eDataConfig(repo_id="ur10e_yellow_block_tray"),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        freeze_filter=_UR10E_PI05_MODEL.get_freeze_filter(),
+        ema_decay=None,
+        batch_size=2,
     ),
     #
     # Fine-tuning Aloha configs.

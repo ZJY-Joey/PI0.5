@@ -1,6 +1,6 @@
 # UR10e 与 GELLO 数据采集
 
-此目录位于 pi0.5 的 OpenPI 仓库。本机可以通过 `/media/changan/RTL9210C/VLA/pi05/datasets/ur10e_capture` 访问。ROS 2 Humble、相机服务、UR 基础驱动、标定和存储配置来自 `$HOME/code/teleopration`。如基础仓库安装在其他路径，设置 `TELEOP_ROOT`。
+此目录位于 pi0.5 的 OpenPI 仓库。本机可以通过 `/media/changan/RTL9210C/VLA/pi05/datasets/ur10e_capture` 访问。启动入口使用 `feature/gello-teleop` 工作区里的相机服务、UR 后端、标定和存储配置，默认路径是 `$HOME/code/teleopration-gello`。其他安装路径可通过 `TELEOP_ROOT` 指定。
 
 ## 启动
 
@@ -11,9 +11,9 @@
 | 1. 相机 | `./start_camera_service.sh` | `camera_service_ready=true` |
 | 2. UR 后端 | `./start_ur10e_backend.sh` | `Capture initialization service ready` |
 | 3. GELLO 输入 | `./start_gello_to_ur.sh` | GELLO 已连接 |
-| 4. 采集 | `./collect.sh pick red_cube` | 采集菜单 |
+| 4. 采集 | `./collect.sh` | 采集菜单 |
 
-相机入口使用原遥操作仓库的双相机配置。采集默认沿用原存储配置，可用 `--data-root /media/changan/RTL9210C/pi_recording` 指定数据根目录，原始 episode 在其 `training_raw/` 下。
+默认任务为把黄色长方块放进槽盒，训练指令是 `Put the yellow rectangular block into the tray.`。采集默认沿用存储配置，可用 `--data-root /media/changan/RTL9210C/pi_recording` 指定数据根目录，原始 episode 在其 `training_raw/` 下。
 
 1. **现在拿起 GELLO**，摆到舒服的起手姿态，松开扳机并保持静止。确认夹爪未持物、UR 回程路径清空，再在采集终端按 `q`。UR 可以在 GELLO 尚未启动时先回位。进入等待状态后，接入 GELLO 并松开扳机，后端将小臂当前姿态记为零点。GELLO 终端显示 `初始化=ready` 后可以按 `r`。
 2. 显示可录制后按 `r`，等出现 `phase=active` 再开始操作。空格停止，`s/f/d` 分别表示成功、失败、丢弃。每条开始前重新按 `q`。
@@ -25,7 +25,7 @@
 
 六轴联调时，启动 `./start_ur10e_backend.sh` 后运行 `./start_gello_to_ur.sh --initialize`。在 GELLO 命令后加 `--joint 1` 至 `--joint 6` 可单测对应的关节。单轴模式显示软件速度上限、GELLO 位移、下发指令、UR 实测位移和峰值速度，其余五轴和夹爪保持在初始化状态。
 
-六轴的角度倍率均为 1.5。J1–J5 默认限速为 24°/s，J6 为 30°/s。各轴按最长 34 ms 的采样间隔计算单次增量上限。每轴方向以 `gello.env` 中的校准符号为准，可以分别用 `GELLO_J1_MAX_DEG_S` 至 `GELLO_J6_MAX_DEG_S` 调整速度上限。
+六轴的角度倍率均为 1.5。J1–J5 默认限速为 24°/s，J6 为 30°/s。各轴按最长 34 ms 的采样间隔计算单次增量上限。每轴方向以遥操作工作区的 `config/gello.env` 中的校准符号为准，可以分别用 `GELLO_J1_MAX_DEG_S` 至 `GELLO_J6_MAX_DEG_S` 调整速度上限。
 
 直接运行 `./start_ur10e_backend.sh` 时，默认开启软件限速、关闭补角。六轴联动对比时，可用 `GELLO_DISABLE_SOFTWARE_SPEED_LIMIT=1 ./start_ur10e_backend.sh` 临时关闭软件限速，然后运行 `./start_gello_to_ur.sh --initialize`。两种模式都保留 3° 跟随误差、工作区和断流保护。
 
@@ -36,3 +36,14 @@
 USB 输入节点读取六轴舵机初值，程序启用跟随时重新取零。此后发送带采样时间和序号的关节角增量，夹爪单独按扳机位置控制。UR 后端用实测关节角建立首个指令起点，随后每次在已发送的 RTDE 设定点上加一次本帧增量。每轴设定点与实测值最多相差 3°。指令还要通过速度、TCP 工作区和 UR 安全限位检查。静止时只发心跳。显式设为 `GELLO_DISABLE_CARRY=0` 后，每轴可保留最多 1° 的限幅余量，只在 100 ms 内收到下一次同向增量时尝试补发。静止时只维持已下发的指令。间隔超过 100 ms 或反向后，余量取消。每次初始化从 UR 的 30011 只读接口读取出厂关节标定参数和活动工具偏移，并用 RTDE 实测 TCP 校验正解。每次发送关节目标前重复校验。录制保存控制器反馈的目标 TCP、夹爪指令与实测状态，动作格式与 Vision Pro 采集一致。
 
 原 Vision Pro 流程继续在 `~/code/teleopration/scripts/` 使用相机、UR 后端、AVP 输入和 collect 四个入口。
+
+GELLO 的反馈用新的 RTDE `target_q` 样本和 Robotiq `PRE` 检查。遥测记录关节目标命中、向目标推进和超时三种情况；视频对应的动作标签仍取控制器读回的目标 TCP 和 `PRE`。关节目标推进表示控制器轨迹在跟随请求，实际关节位置单独记录在 `extended_state.actual_q`。
+
+## π0.5 微调数据
+
+`pi05_ur10e_yellow_block_tray` 配置使用 LeRobot v2.1 的两路 RGB、UR 基坐标下的 6 维实际 TCP 和 7 维绝对 TCP/夹爪动作。它以 30 Hz 读取 10 步动作窗口，使用 PyAV 解码。环境变量 `HF_LEROBOT_HOME` 指向本地数据集的父目录。
+
+```bash
+export HF_LEROBOT_HOME=/media/changan/RTL9210C/VLA/pi05/datasets
+./run-python scripts/compute_norm_stats.py --config-name pi05_ur10e_yellow_block_tray
+```
