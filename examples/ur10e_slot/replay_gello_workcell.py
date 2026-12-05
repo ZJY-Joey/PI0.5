@@ -17,7 +17,9 @@ import numpy as np
 SCENE = Path(__file__).with_name("gello_workcell.xml")
 GRIPPER_MODEL = SCENE.parent / "robotiq_2f85" / "2f85.xml"
 GRIPPER_ACTUATOR = "rf85_fingers_actuator"
-GRIPPER_MOUNT_OFFSET_M = 0.060
+GRIPPER_MOUNT_OFFSET_M = 0.030
+TIP_ADAPTOR_STL = "adaptor-7.15.stl"
+TIP_INSERT_STL = "adaptor-7.15-lower-insert-flush-M2.stl"
 ARM_JOINTS = ("shoulder_pan", "shoulder_lift", "elbow", "wrist_1", "wrist_2", "wrist_3")
 TARGET_HALF_SIZE_M = np.array([0.0165, 0.0135, 0.032])
 FPS = 30
@@ -67,8 +69,8 @@ def workcell_spec():
     adapter = spec.body("wrist_3_link").add_body(
         name="field_robotiq_adapter", pos=flange.pos, quat=flange.quat, gravcomp=1
     )
-    # The field mounting stack includes a camera bracket. The axial offset
-    # is estimated from the footage and the first grasp's observed height.
+    # Account for the printed tip extension while keeping the contact height
+    # estimated from the recorded approach.
     adapter.add_geom(
         name="field_robotiq_spacer",
         type=mujoco.mjtGeom.mjGEOM_CYLINDER,
@@ -86,12 +88,51 @@ def workcell_spec():
     spec.attach(gripper, prefix="rf85_", site=mount)
     spec.option.cone = gripper.option.cone
     spec.option.impratio = gripper.option.impratio
-    for side in ("left", "right"):
-        for pad_number in (1, 2):
-            pad = spec.geom(f"rf85_{side}_pad{pad_number}")
-            pad.contype = 2
-            pad.conaffinity = 5
+    add_printed_tips(spec)
     return spec
+
+
+def add_printed_tips(spec):
+    spec.add_mesh(name="field_tip_adaptor", file=f"../gripper_tips/{TIP_ADAPTOR_STL}", scale=[0.001] * 3)
+    spec.add_mesh(name="field_tip_insert", file=f"../gripper_tips/{TIP_INSERT_STL}", scale=[0.001] * 3)
+    sqrt_half = np.sqrt(0.5)
+    for side in ("left", "right"):
+        # The Robotiq model mirrors the two finger frames. The adaptor's CAD
+        # y=4 mm mounting face meets the 45.24 mm inner face of the tongue.
+        pad = spec.body(f"rf85_{side}_pad")
+        for pad_number in (1, 2):
+            spec.delete(spec.geom(f"rf85_{side}_pad{pad_number}"))
+        adaptor = pad.add_body(
+            name=f"field_{side}_tip_adaptor",
+            pos=[0.04924, 0.0155, 0.178375],
+            quat=[0, sqrt_half, -sqrt_half, 0],
+        )
+        adaptor.add_geom(
+            name=f"field_{side}_tip_shell",
+            type=mujoco.mjtGeom.mjGEOM_MESH,
+            meshname="field_tip_adaptor",
+            mass=0.014,
+            rgba=[0.16, 0.18, 0.20, 1],
+        )
+        # The M2 holes are 18 mm apart in both STLs. This rotation aligns
+        # the insert hole centers with the adaptor's z=9.75 and 27.75 mm.
+        insert = adaptor.add_body(
+            name=f"field_{side}_tip_insert",
+            pos=[0, 0.002, 0.0354692],
+            quat=[sqrt_half, -sqrt_half, 0, 0],
+        )
+        insert.add_geom(
+            name=f"field_{side}_tip_grip",
+            type=mujoco.mjtGeom.mjGEOM_MESH,
+            meshname="field_tip_insert",
+            mass=0.021,
+            contype=2,
+            conaffinity=5,
+            priority=1,
+            condim=4,
+            friction=[0.7, 0.004, 0.0001],
+            rgba=[0.29, 0.31, 0.32, 1],
+        )
 
 
 class ContactChecks:
@@ -100,10 +141,8 @@ class ContactChecks:
         self.tray = data.body("field_tray")
         self.goal = data.site("field_goal")
         self.targets = {model.geom(name).id for name in ("field_target_geom", "field_target_grip")}
-        self.left_pads, self.right_pads = [
-            {model.geom(f"rf85_{side}_pad{pad_number}").id for pad_number in (1, 2)} for side in ("left", "right")
-        ]
-        self.pads = self.left_pads | self.right_pads
+        self.pads = {model.geom(f"field_{side}_tip_grip").id for side in ("left", "right")}
+        self.tips = self.pads | {model.geom(f"field_{side}_tip_shell").id for side in ("left", "right")}
         self.floor = model.geom("field_tray_floor").id
         self.walls = {i for i in range(model.ngeom) if model.geom(i).name.startswith(("field_tray_x", "field_tray_y"))}
         x0, x1, y3, y4 = [model.geom(f"field_tray_{name}") for name in ("x0", "x1", "y3", "y4")]
@@ -126,10 +165,10 @@ class ContactChecks:
                 target_contacts.add(b)
             elif b in self.targets:
                 target_contacts.add(a)
-            if (a in self.pads and b in self.walls) or (b in self.pads and a in self.walls):
+            if (a in self.tips and b in self.walls) or (b in self.tips and a in self.walls):
                 jaw_hits_wall = True
 
-        grasped = bool(self.left_pads & target_contacts and self.right_pads & target_contacts)
+        grasped = self.pads.issubset(target_contacts)
         if grasped and self.first_grasp_s is None:
             self.first_grasp_s = time_s
         self.grasp_contact_s += dt * grasped
@@ -147,7 +186,7 @@ class ContactChecks:
         extents = (np.abs(tray_rotation.T @ block_rotation) @ TARGET_HALF_SIZE_M)[:2]
         inside = bool(np.all(xy - extents >= self.cell_low) and np.all(xy + extents <= self.cell_high))
         upright = bool(block_rotation[2, 2] >= np.cos(np.deg2rad(8.0)))
-        released = not bool(target_contacts & self.pads)
+        released = not bool(target_contacts & self.tips)
         on_floor = self.floor in target_contacts
         stationary = bool(np.linalg.norm(self.block.cvel[3:]) < 0.01)
         seated = inside and upright and released and on_floor and stationary
@@ -210,8 +249,9 @@ def replay(model, episode, record_frame=None):
         "stable_in_cell_at_end_s": checks.stable_s,
         "final": final,
         "geometry": "Photo/trajectory estimate, 4x4 tray, 33 x 27 x 64 mm target, near-left pocket.",
-        "drive": "Measured arm angles and Robotiq PRE applied to the simulated 2F-85 v4 tendon; free blocks.",
+        "drive": "Measured arm angles and Robotiq PRE applied to the 2F-85 v4 tendon with CAD tip assemblies.",
         "gripper_mount_offset_mm": 1000 * GRIPPER_MOUNT_OFFSET_M,
+        "gripper_tip_assets": [TIP_ADAPTOR_STL, TIP_INSERT_STL],
     }
 
 
@@ -259,7 +299,7 @@ def open_video(model, episode, output):
                 phase = "two-pad contact"
             cv2.putText(
                 canvas,
-                f"GELLO  /  Robotiq 2F-85       {index / FPS:05.2f} s  |  {phase}",
+                f"GELLO  /  2F-85 + CAD tips       {index / FPS:05.2f} s  |  {phase}",
                 (14, 28),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.64,

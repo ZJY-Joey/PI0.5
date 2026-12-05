@@ -57,7 +57,9 @@ examples/ur10e_slot/.venv/bin/python examples/ur10e_slot/test_pi05_slot.py \
 
 `gello_workcell.xml` 按固定相机首帧重建了台面、八个黄色长方块和 4×4 槽盒。目标长方块复用 33 × 27 × 64 mm 打印模型。槽盒外形估算为 180 × 196 × 42.5 mm，目标是靠近相机一端的左侧格。台面、槽盒和目标的相对位置由录制画面和真机接近姿态估算。
 
-回放挂载 MuJoCo Menagerie 的 Robotiq 2F-85 v4 模型，采用四连杆、联动腱执行器和分段指垫碰撞体。UR10e 法兰到模型基座的轴向安装偏移估算为 60 mm，安装方向参照实拍。夹爪模型和网格及其 BSD-2-Clause 许可位于 [robotiq_2f85](robotiq_2f85/)。
+回放挂载 MuJoCo Menagerie 的 Robotiq 2F-85 v4 四连杆模型，通过一套腱执行器驱动双指。左右手指各装一套现场提供的 `adaptor-7.15` 转接主体和下部嵌件。按两份 STL 中间距 18 mm 的 M2 孔配准嵌件，原尺寸网格以毫米导入，嵌件替代模型原指垫参与抓取碰撞。STL 位于 [gripper_tips](gripper_tips/)。
+
+指尖组件增加了相对夹爪基座的前伸量，回放中 UR10e 法兰到夹爪基座的轴向偏移由 60 mm 的旧估算改为 30 mm。转接件相对夹爪舌片的位姿、实际安装垫片和接触摩擦仍为估算。2F-85 模型及 BSD-2-Clause 许可位于 [robotiq_2f85](robotiq_2f85/)。
 
 在 OpenPI 根目录运行：
 
