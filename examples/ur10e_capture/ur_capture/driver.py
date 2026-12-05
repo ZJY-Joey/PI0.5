@@ -4,6 +4,8 @@ import numpy as np
 from teleop_ur10e_rtde.driver import UR10eRtdeDriver as BaseDriver
 from teleop_ur10e_rtde.math_utils import quat_multiply_wxyz, rotvec_to_quat_wxyz
 
+MAX_GELLO_TRACKING_ERROR_RAD = np.deg2rad(1.0)
+
 
 class GelloDriver(BaseDriver):
     _gello_kinematics = None
@@ -33,7 +35,7 @@ class GelloDriver(BaseDriver):
         self._gello_kinematics = model
 
     def send_gello_delta(self, delta, dt):
-        """Apply one bounded joint increment to the measured UR pose."""
+        """Advance the RTDE setpoint once while bounding its lead over measured joints."""
         current = np.asarray(self._rtde_receive.getActualQ(), dtype=float)
         delta = np.asarray(delta, dtype=float)
         if (
@@ -52,7 +54,20 @@ class GelloDriver(BaseDriver):
         # Keep the original 0.2° maximum command step even after a slow USB frame.
         step_limits = np.minimum(self.gello_joint_speed_rad_s * min(dt, 0.10), np.deg2rad(0.2))
         scale = 1.0 / max(1.0, np.max(np.abs(delta) / step_limits))
-        joints = (current + scale * delta).tolist()
+        # Referencing actual Q for every new increment would discard the part
+        # of the previous accepted command the robot has yet to reach.
+        reference = (
+            current if self.gello_commanded_joints is None else np.asarray(self.gello_commanded_joints)
+        )
+        following_error = reference - current
+        if np.any(np.abs(following_error) > MAX_GELLO_TRACKING_ERROR_RAD + 1e-9):
+            raise RuntimeError("UR 与上一条 GELLO 指令相差超过 1°，请重新初始化")
+        limited_delta = np.clip(
+            scale * delta,
+            -MAX_GELLO_TRACKING_ERROR_RAD - following_error,
+            MAX_GELLO_TRACKING_ERROR_RAD - following_error,
+        )
+        joints = (reference + limited_delta).tolist()
         if self._gello_kinematics is None:
             raise RuntimeError("GELLO kinematics unavailable; initialize first")
         self._gello_kinematics.verify(current, self._rtde_receive.getActualTCPPose())
@@ -79,6 +94,8 @@ class GelloDriver(BaseDriver):
         self._last_target_limit_reasons = []
         if scale < 1:
             self._last_target_limit_reasons.append("GELLO joint speed limited")
+        if np.any(limited_delta != scale * delta):
+            self._last_target_limit_reasons.append("GELLO joint tracking lead limited")
         inverse_prior = rotvec_to_quat_wxyz(prior[3:])
         inverse_prior[1:] *= -1
         return pose[:3] - prior[:3], quat_multiply_wxyz(rotvec_to_quat_wxyz(pose[3:]), inverse_prior)

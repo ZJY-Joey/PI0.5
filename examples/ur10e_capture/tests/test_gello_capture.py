@@ -48,14 +48,20 @@ class GelloCaptureTests(unittest.TestCase):
         angles = control.servoJ.call_args.args[0]
         np.testing.assert_allclose(angles, [0.3 + np.deg2rad(0.1)] * 6)
         driver.send_gello_delta([-0.001] * 6, 0.05)
-        np.testing.assert_allclose(control.servoJ.call_args.args[0], [0.299] * 6)
+        np.testing.assert_allclose(control.servoJ.call_args.args[0], [0.3 + np.deg2rad(0.1) - 0.001] * 6)
+        driver.gello_commanded_joints = None
         driver.gello_joint_speed_rad_s = np.deg2rad([6, 2, 2, 2, 2, 2])
         driver.send_gello_delta([0.1, 0, 0, 0, 0, 0], 0.1)
         np.testing.assert_allclose(control.servoJ.call_args.args[0], [0.3 + np.deg2rad(0.2)] + [0.3] * 5)
         driver.send_gello_delta([0, 0.1, 0, 0, 0, 0], 0.025)
         np.testing.assert_allclose(
-            control.servoJ.call_args.args[0], [0.3, 0.3 + np.deg2rad(0.05), 0.3, 0.3, 0.3, 0.3]
+            control.servoJ.call_args.args[0],
+            [0.3 + np.deg2rad(0.2), 0.3 + np.deg2rad(0.05), 0.3, 0.3, 0.3, 0.3],
         )
+        for _ in range(10):
+            driver.send_gello_delta([0.1, 0, 0, 0, 0, 0], 0.1)
+        np.testing.assert_allclose(control.servoJ.call_args.args[0][0], 0.3 + np.deg2rad(1))
+        self.assertIn("GELLO joint tracking lead limited", driver.last_target_limit_reasons)
         control.servoJ.reset_mock()
         for unsafe in ([-0.45, 0.0, 0.5, 0.0, 0.0, 0.0], [-0.6, 0.0, 0.1, 0.0, 0.0, 0.0]):
             model.pose.return_value = np.asarray(unsafe)

@@ -8,6 +8,7 @@ import time
 from ur_capture.gello_capture import (
     GELLO_DELTA_TOPIC,
     GELLO_QUEUE_DEPTH,
+    RADIANS_PER_TICK,
     GelloDeltas,
     trigger_closure,
 )
@@ -28,6 +29,7 @@ class GelloPublisher:
         self.sample_seq = 0
         self.waiting_for_release = False
         self.joint = joint
+        self.joint_input_ticks = 0
         self.joint_start = None
         self.joint_peak_deg_s = 0.0
         self.last_joint_report = 0.0
@@ -47,6 +49,7 @@ class GelloPublisher:
                 self.epoch = seq
                 self.deltas = GelloDeltas()
                 self.sample_seq = 0
+                self.joint_input_ticks = 0
                 self.waiting_for_release = True
         elif mode != "gello" or phase != "ready" or seq != self.epoch:
             # A restarted process must observe a fresh rebase before taking control.
@@ -79,8 +82,12 @@ class GelloPublisher:
         now = time.monotonic()
         if now - self.last_joint_report >= 1:
             travel = math.degrees(angles[i] - self.joint_start)
+            leader_travel = math.degrees(self.joint_input_ticks * RADIANS_PER_TICK)
+            joints = state.get("requested_gello_joints_rad")
+            setpoint = math.degrees(joints[i] - self.joint_start) if joints else 0.0
             print(
-                f"J{self.joint} 实测位移 {travel:+.2f}°，当前 {velocity:+.2f}°/s，峰值 {self.joint_peak_deg_s:.2f}°/s",
+                f"J{self.joint} GELLO {leader_travel:+.2f}°，指令 {setpoint:+.2f}°，"
+                f"UR 实测 {travel:+.2f}°，峰值 {self.joint_peak_deg_s:.2f}°/s",
                 flush=True,
             )
             self.last_joint_report = now
@@ -97,6 +104,8 @@ class GelloPublisher:
             if self.joint is not None:
                 joint_ticks = [value if i == self.joint else 0 for i, value in enumerate(joint_ticks, 1)]
             delta = self.deltas.update(joint_ticks)
+            if self.joint is not None:
+                self.joint_input_ticks += int(delta[self.joint - 1])
             trigger = ticks[6] if self.joint is None else 2305
             data = [self.epoch, started, self.sample_seq, *delta.tolist(), trigger]
             self.sample_seq += 1
