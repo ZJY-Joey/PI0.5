@@ -76,7 +76,9 @@ class GelloPublisher:
             self.joint_start = angles[i]
             caps = state.get("gello_joint_speed_deg_s")
             gains = state.get("gello_joint_gains")
-            if caps:
+            if state.get("gello_speed_limit_enabled") is False:
+                print(f"J{self.joint} 软件限速已关闭", flush=True)
+            elif caps:
                 print(f"J{self.joint} 软件速度上限 {caps[i]:g}°/s", flush=True)
             if gains:
                 print(f"J{self.joint} 关节增量倍率 {gains[i]:g}×", flush=True)

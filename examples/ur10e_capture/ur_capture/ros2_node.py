@@ -330,6 +330,7 @@ def main() -> None:
             float(os.environ.get(f"GELLO_J{i}_MAX_LEAD_DEG", "1")) for i in range(1, 7)
         ],
         gello_joint_carry_deg=[float(os.environ.get(f"GELLO_J{i}_CARRY_DEG", "0")) for i in range(1, 7)],
+        gello_speed_limit_enabled=os.environ.get("GELLO_DISABLE_SOFTWARE_SPEED_LIMIT") != "1",
         check_safety_limits=not args.skip_robot_safety_check,
         max_tcp_x_m=args.max_tcp_x,
         max_downward_delta_m=(args.max_downward_delta if args.max_downward_delta > 0 else None),
@@ -430,6 +431,9 @@ def main() -> None:
             node.get_logger().info(f"UR10e RTDE backend subscribed to {args.topic}")
         if args.capture_init_service:
             node.get_logger().info(f"Capture initialization service ready: {args.capture_init_service}")
+
+        if not driver.gello_speed_limit_enabled:
+            node.get_logger().warn("GELLO 六轴软件限速已关闭，仅用于联调")
 
         while rclpy.ok():
             control_tick_id += 1
@@ -758,6 +762,7 @@ def main() -> None:
                         else node.gello_delta.tolist(),
                         "requested_gello_joints_rad": driver.gello_commanded_joints if gello else None,
                         "gello_joint_gains": gello_joint_gains.tolist() if gello else None,
+                        "gello_speed_limit_enabled": driver.gello_speed_limit_enabled if gello else None,
                         "gello_joint_speed_deg_s": np.rad2deg(driver.gello_joint_speed_rad_s).tolist()
                         if gello
                         else None,

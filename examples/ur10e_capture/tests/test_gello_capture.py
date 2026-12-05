@@ -108,3 +108,28 @@ class GelloCaptureTests(unittest.TestCase):
         self.assertAlmostEqual(send(-0.2, 1 / 30), 1.5)
         self.assertAlmostEqual(send(0.9, 1 / 30), 2.1)
         self.assertAlmostEqual(send(0.1, 0.15), 2.2)
+
+    def test_speed_limit_bypass_keeps_tracking_lead_and_workspace_checks(self):
+        driver = GelloDriver("unused", gello_speed_limit_enabled=False, gello_joint_max_lead_deg=(3,) * 6)
+        control = driver._rtde_control = MagicMock()
+        receiver = driver._rtde_receive = MagicMock()
+        driver.enable()
+        receiver.getActualQ.return_value = [0.0] * 6
+        pose = np.array([-0.6, 0.0, 0.5, 0.0, 0.0, 0.0])
+        driver._current_target_pose = pose
+        model = driver._gello_kinematics = MagicMock()
+        model.pose.return_value = pose
+        delta = np.deg2rad([1, 2, -1, 1, -2, 1])
+        driver.send_gello_delta(delta, 1 / 30)
+        np.testing.assert_allclose(control.servoJ.call_args.args[0], delta)
+        self.assertEqual(driver.last_target_limit_reasons, ())
+
+        driver.send_gello_delta(delta, 1 / 30)
+        np.testing.assert_allclose(np.rad2deg(control.servoJ.call_args.args[0]), [2, 3, -2, 2, -3, 2])
+        self.assertEqual(driver.last_target_limit_reasons, ("GELLO joint tracking lead limited",))
+
+        control.servoJ.reset_mock()
+        model.pose.return_value = np.array([-0.4, 0.0, 0.5, 0.0, 0.0, 0.0])
+        with self.assertRaises(RuntimeError):
+            driver.send_gello_delta(-delta, 1 / 30)
+        control.servoJ.assert_not_called()

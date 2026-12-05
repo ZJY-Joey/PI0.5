@@ -16,6 +16,7 @@ class GelloDriver(BaseDriver):
         gello_joint_max_interval_s=(0.10,) * 6,
         gello_joint_max_lead_deg=(1.0,) * 6,
         gello_joint_carry_deg=(0.0,) * 6,
+        gello_speed_limit_enabled=True,
         **kwargs,
     ):
         speeds = np.asarray(gello_joint_speed_deg_s, dtype=float)
@@ -30,6 +31,7 @@ class GelloDriver(BaseDriver):
         self.gello_joint_carry_rad = np.deg2rad(carry)
         self.gello_remaining_delta = np.zeros(6)
         self.gello_joint_speed_rad_s = np.deg2rad(speeds)
+        self.gello_speed_limit_enabled = gello_speed_limit_enabled
         self.gello_joint_max_interval_s = intervals
         self.gello_joint_max_lead_rad = np.deg2rad(leads)
         super().__init__(*args, **kwargs)
@@ -74,9 +76,12 @@ class GelloDriver(BaseDriver):
         if dt <= 0.10:
             same_direction = delta * self.gello_remaining_delta > 0
             delta = delta + np.where(same_direction, self.gello_remaining_delta, 0)
-        # Cap elapsed time so that an idle period cannot buy a large first step.
-        step_limits = self.gello_joint_speed_rad_s * np.minimum(dt, self.gello_joint_max_interval_s)
-        scale = 1.0 / max(1.0, np.max(np.abs(delta) / step_limits))
+        speed_scale = 1.0
+        if self.gello_speed_limit_enabled:
+            # Cap elapsed time so that an idle period cannot buy a large first step.
+            step_limits = self.gello_joint_speed_rad_s * np.minimum(dt, self.gello_joint_max_interval_s)
+            speed_scale = 1.0 / max(1.0, np.max(np.abs(delta) / step_limits))
+        rate_limited_delta = speed_scale * delta
         # Referencing actual Q for every new increment would discard the part
         # of the previous accepted command the robot has yet to reach.
         reference = (
@@ -90,7 +95,7 @@ class GelloDriver(BaseDriver):
                 f"{np.rad2deg(self.gello_joint_max_lead_rad[joint]):g}°，请重新初始化"
             )
         limited_delta = np.clip(
-            scale * delta,
+            rate_limited_delta,
             -self.gello_joint_max_lead_rad - following_error,
             self.gello_joint_max_lead_rad - following_error,
         )
@@ -122,9 +127,9 @@ class GelloDriver(BaseDriver):
             delta - limited_delta, -self.gello_joint_carry_rad, self.gello_joint_carry_rad
         )
         self._last_target_limit_reasons = []
-        if scale < 1:
+        if speed_scale < 1:
             self._last_target_limit_reasons.append("GELLO joint speed limited")
-        if np.any(limited_delta != scale * delta):
+        if np.any(limited_delta != rate_limited_delta):
             self._last_target_limit_reasons.append("GELLO joint tracking lead limited")
         inverse_prior = rotvec_to_quat_wxyz(prior[3:])
         inverse_prior[1:] *= -1
