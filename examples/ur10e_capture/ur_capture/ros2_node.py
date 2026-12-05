@@ -1,0 +1,757 @@
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from typing import Optional
+
+import numpy as np
+from teleop_ur10e_rtde.driver import RobotiqGripperConfig, RtdeServoConfig
+from teleop_ur10e_rtde.execution_feedback import AppliedActionFeedbackTracker
+from teleop_ur10e_rtde.math_utils import (
+    quat_angle_rad_wxyz,
+    quat_wxyz_to_rotvec,
+    rotvec_to_quat_wxyz,
+)
+from teleop_ur10e_rtde.ros2_node import (
+    LatestTarget,
+    TeleopGate,
+    parse_args,
+)
+
+from ur_capture.driver import GelloDriver
+from ur_capture.gello_capture import GelloMapping, trigger_closure
+
+
+def _require_ros2():
+    try:
+        import rclpy
+        from geometry_msgs.msg import PoseStamped
+        from std_msgs.msg import Float32, Int64MultiArray, String
+        from std_srvs.srv import Trigger
+    except ImportError as exc:
+        raise RuntimeError(
+            "ROS2 Python packages are required. Source your ROS2 workspace before running this backend."
+        ) from exc
+    return rclpy, PoseStamped, Float32, Int64MultiArray, String, Trigger
+
+
+def main() -> None:
+    args = parse_args()
+    if args.speed <= 0:
+        raise ValueError("--speed must be positive")
+    if args.max_speed <= 0:
+        raise ValueError("--max-speed must be positive")
+    if args.speed > args.max_speed:
+        raise ValueError(f"--speed {args.speed:.3f} exceeds --max-speed {args.max_speed:.3f}")
+    if args.acceleration <= 0:
+        raise ValueError("--acceleration must be positive")
+    if args.max_acceleration <= 0:
+        raise ValueError("--max-acceleration must be positive")
+    if args.acceleration > args.max_acceleration:
+        raise ValueError(
+            f"--acceleration {args.acceleration:.3f} exceeds --max-acceleration {args.max_acceleration:.3f}"
+        )
+    if args.dt <= 0:
+        raise ValueError("--dt must be positive")
+    if args.max_position_delta <= 0:
+        raise ValueError("--max-position-delta must be positive")
+    if args.max_angular_delta <= 0:
+        raise ValueError("--max-angular-delta must be positive")
+    if not np.isfinite(args.max_downward_delta):
+        raise ValueError("--max-downward-delta must be finite")
+    if args.stale_after <= 0:
+        raise ValueError("--stale-after must be positive")
+    if args.training_telemetry_rate <= 0:
+        raise ValueError("--training-telemetry-rate must be positive")
+    if args.capture_init_service:
+        initial_joints = np.asarray(args.initial_joints, dtype=float).reshape(-1)
+        if initial_joints.shape != (6,) or not np.isfinite(initial_joints).all():
+            raise ValueError("--capture-init-service requires six finite --initial-joints")
+        if not 0 < args.initial_joint_speed <= 0.25:
+            raise ValueError("--initial-joint-speed must be in (0, 0.25]")
+        if not 0 < args.initial_joint_acceleration <= 0.50:
+            raise ValueError("--initial-joint-acceleration must be in (0, 0.50]")
+        if args.initial_max_joint_delta <= 0 or args.initial_joint_tolerance <= 0:
+            raise ValueError("initial joint delta/tolerance must be positive")
+        if not 0 <= args.initial_gripper_open_max_pos <= 255:
+            raise ValueError("--initial-gripper-open-max-pos must be in [0, 255]")
+    rclpy, PoseStamped, Float32, Int64MultiArray, String, Trigger = _require_ros2()
+    from rclpy.node import Node
+
+    target = LatestTarget()
+    lock = threading.Lock()
+
+    class UR10eTeleopNode(Node):
+        def __init__(self) -> None:
+            super().__init__("teleop_ur10e_rtde")
+            self.teleop_gate = TeleopGate()
+            self.capture_init_requested = False
+            self.teleop_source = "avp"
+            self.gello_mapping = None
+            self.gello_goal = None
+            self.gello_since = 0.0
+            self.gello_last_sample = 0.0
+            self.gello_trigger_open = False
+            self.gello_period = args.dt
+            self.capture_init_seq = 0
+            self.capture_init_state = "idle"
+            self.capture_init_error = ""
+            self.create_subscription(PoseStamped, args.topic, self._on_pose, 10)
+            if args.enable_gripper:
+                self.create_subscription(Float32, args.gripper_topic, self._on_gripper, 10)
+            self.training_telemetry_publisher = (
+                self.create_publisher(String, args.training_telemetry_topic, 100)
+                if args.training_telemetry_topic
+                else None
+            )
+            self.capture_init_service = (
+                self.create_service(
+                    Trigger,
+                    args.capture_init_service,
+                    self._on_capture_init_request,
+                )
+                if args.capture_init_service
+                else None
+            )
+
+            if args.capture_init_service:
+                self.create_service(
+                    Trigger, args.capture_init_service + "_Gello", self._on_gello_init_request
+                )
+                self.create_subscription(Int64MultiArray, "Gello_Encoder_Sample", self._on_gello_sample, 1)
+
+        def _on_gello_init_request(self, request, response):
+            if time.monotonic() - self.gello_last_sample > args.stale_after or not self.gello_trigger_open:
+                response.success = False
+                response.message = "请先启动 ./scripts/start_gello_to_ur.sh，松开扳机并等待串口读数"
+                return response
+            return self._on_capture_init_request(request, response, source="gello")
+
+        def _on_gello_sample(self, message):
+            data = message.data
+            if len(data) != 9:
+                return
+            sampled = data[1] * 1e-9
+            if sampled <= self.gello_last_sample or not 0 <= time.monotonic() - sampled <= args.stale_after:
+                return
+            self.gello_last_sample = sampled
+            self.gello_trigger_open = trigger_closure(data[8]) == 0
+            if (
+                self.teleop_source != "gello"
+                or self.capture_init_state not in ("ready", "waiting_for_leader")
+                or data[0] != self.capture_init_seq
+                or sampled < self.gello_since
+            ):
+                return
+            if target.pose_time and (
+                sampled <= target.pose_time or sampled - target.pose_time > args.stale_after
+            ):
+                return
+            try:
+                mapped = self.gello_mapping.update(data[2:])
+            except ValueError as exc:
+                driver.stop_gello()
+                self.fail_capture_initialization(str(exc))
+                return
+            if mapped is None:
+                return
+            self.gello_goal, target.gripper_position = mapped
+            self.gello_period = sampled - target.pose_time if target.pose_time else args.dt
+            target.pose_time = sampled
+            target.pose_seq += 1
+            self.teleop_gate.arm()
+            self.capture_init_state = "ready"
+
+        def _on_capture_init_request(self, request, response, source="avp"):
+            del request
+            if self.capture_init_requested or self.capture_init_state == "moving":
+                response.success = False
+                response.message = f"capture initialization busy: {self.capture_init_state}"
+                return response
+            self.capture_init_requested = True
+            response.success = True
+            self.teleop_source = source
+            response.message = str(self.capture_init_seq + 1)
+            return response
+
+        def take_capture_init_request(self) -> bool:
+            if not self.capture_init_requested:
+                return False
+            self.capture_init_requested = False
+            self.capture_init_seq += 1
+            self.capture_init_state = "moving"
+            self.capture_init_error = ""
+            return True
+
+        def _on_pose(self, msg) -> None:
+            if self.teleop_source != "avp":
+                return
+            position = np.array([msg.pose.position.x, msg.pose.position.y, msg.pose.position.z], dtype=float)
+            orientation = np.array(
+                [
+                    msg.pose.orientation.w,
+                    msg.pose.orientation.x,
+                    msg.pose.orientation.y,
+                    msg.pose.orientation.z,
+                ],
+                dtype=float,
+            )
+            position_norm = np.linalg.norm(position)
+            if position_norm > args.max_position_delta:
+                self.get_logger().warn(f"Ignoring target outside max position delta: {position_norm:.3f} m")
+                return
+            angular_delta = quat_angle_rad_wxyz(orientation)
+            if angular_delta > args.max_angular_delta:
+                self.get_logger().warn(f"Ignoring target outside max angular delta: {angular_delta:.3f} rad")
+                return
+            gated = self.teleop_gate.apply(position, orientation)
+            if gated is None:
+                return
+            position, orientation = gated
+            if np.linalg.norm(position) > args.max_position_delta:
+                self.get_logger().warn("Ignoring target outside position limit")
+                return
+            if quat_angle_rad_wxyz(orientation) > args.max_angular_delta:
+                self.get_logger().warn("Ignoring target outside angular limit")
+                return
+            with lock:
+                target.position = position
+                target.orientation_wxyz = orientation
+                target.pose_time = time.monotonic()
+                target.pose_seq += 1
+
+        def _on_gripper(self, msg) -> None:
+            if self.teleop_source != "avp" or not self.teleop_gate.armed:
+                return
+            gripper_position = float(np.clip(msg.data, 0.0, 1.0))
+            with lock:
+                target.gripper_position = gripper_position
+                target.gripper_time = time.monotonic()
+
+        def disarm_for_initialization(self) -> None:
+            self.teleop_gate.disarm()
+            self.gello_goal = None
+            with lock:
+                target.position = None
+                target.orientation_wxyz = None
+                target.pose_time = 0.0
+                target.gripper_position = None
+                target.gripper_time = 0.0
+
+        def arm_after_initialization(self) -> None:
+            self.teleop_gate.arm()
+            self.capture_init_state = "ready"
+            with lock:
+                target.position = None
+                target.orientation_wxyz = None
+                target.pose_time = 0.0
+                target.gripper_position = None
+                target.gripper_time = 0.0
+
+        def fail_capture_initialization(self, error: str) -> None:
+            self.disarm_for_initialization()
+            self.get_logger().error(str(error))
+            self.capture_init_state = "failed"
+            self.capture_init_error = str(error)
+
+        def publish_training_telemetry(self, payload: dict) -> None:
+            if self.training_telemetry_publisher is None:
+                return
+            message = String()
+            message.data = json.dumps(
+                payload,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+            self.training_telemetry_publisher.publish(message)
+
+    servo = RtdeServoConfig(
+        speed=args.speed,
+        acceleration=args.acceleration,
+        dt=args.dt,
+        lookahead_time=args.lookahead_time,
+        gain=args.gain,
+    )
+    gripper = RobotiqGripperConfig(
+        enabled=args.enable_gripper,
+        host=args.gripper_host,
+        port=args.gripper_port,
+        speed=args.gripper_speed,
+        force=args.gripper_force,
+        activate_on_connect=not args.no_gripper_activate,
+    )
+    driver = GelloDriver(
+        args.robot_ip,
+        servo,
+        gripper=gripper,
+        check_safety_limits=not args.skip_robot_safety_check,
+        max_tcp_x_m=args.max_tcp_x,
+        max_downward_delta_m=(args.max_downward_delta if args.max_downward_delta > 0 else None),
+    )
+    node = None
+    rclpy_started = False
+    servo_stopped = True
+    last_gripper_position: Optional[float] = None
+    last_gripper_send_time = 0.0
+    last_protective_warning_time = 0.0
+    last_pose_seq = 0
+    control_tick_id = 0
+    action_feedback = AppliedActionFeedbackTracker()
+    last_action_application_event = None
+    last_applied_target_pose: Optional[np.ndarray] = None
+    last_applied_gripper_open_positive: Optional[float] = None
+    last_controller_observation_monotonic_ns = 0
+    last_gripper_status = None
+    last_command_accepted = False
+    last_command_status = "no_command_yet"
+    last_send_started_monotonic_ns = 0
+    last_send_completed_monotonic_ns = 0
+    last_requested_delta_position = np.zeros(3, dtype=float)
+    last_requested_delta_orientation = np.asarray([1.0, 0.0, 0.0, 0.0], dtype=float)
+    last_limited_delta_position = np.zeros(3, dtype=float)
+    last_limited_delta_orientation = np.asarray([1.0, 0.0, 0.0, 0.0], dtype=float)
+    last_limit_reasons: list[str] = []
+    telemetry_period_sec = 1.0 / args.training_telemetry_rate
+    next_telemetry_monotonic = time.monotonic()
+    last_telemetry_warning_time = 0.0
+
+    def limit_increment(
+        position: np.ndarray, orientation: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, list[str]]:
+        limited_position = position.copy()
+        limited_orientation = orientation.copy()
+        reasons: list[str] = []
+
+        linear_limit = float("inf")
+        if args.max_target_step > 0:
+            linear_limit = min(linear_limit, args.max_target_step)
+        if args.max_target_speed > 0:
+            linear_limit = min(linear_limit, args.max_target_speed * args.dt)
+        if np.isfinite(linear_limit):
+            position_step = float(np.linalg.norm(limited_position))
+            if position_step > linear_limit and position_step > 1e-9:
+                limited_position = limited_position * (linear_limit / position_step)
+                reasons.append(f"position step {position_step:.4f} m limited to {linear_limit:.4f} m")
+
+        angular_limit = float("inf")
+        if args.max_angular_step > 0:
+            angular_limit = min(angular_limit, args.max_angular_step)
+        if args.max_angular_speed > 0:
+            angular_limit = min(angular_limit, args.max_angular_speed * args.dt)
+        if np.isfinite(angular_limit):
+            angular_step = quat_angle_rad_wxyz(limited_orientation)
+            if angular_step > angular_limit and angular_step > 1e-9:
+                limited_rotvec = quat_wxyz_to_rotvec(limited_orientation) * (angular_limit / angular_step)
+                limited_orientation = rotvec_to_quat_wxyz(limited_rotvec)
+                reasons.append(f"angular step {angular_step:.3f} rad limited to {angular_limit:.3f} rad")
+
+        return limited_position, limited_orientation, reasons
+
+    try:
+        driver.connect()
+        driver.enable()
+        if args.enable_gripper:
+            initial_applied = driver.read_applied_action()
+            last_controller_observation_monotonic_ns = time.monotonic_ns()
+            last_applied_target_pose = np.asarray(
+                initial_applied["target_tcp_pose_rotvec"], dtype=float
+            ).copy()
+            last_applied_gripper_open_positive = float(initial_applied["gripper_action_open_positive"])
+            last_gripper_status = initial_applied["gripper_status"]
+        else:
+            # Pose-only teleoperation remains supported, but telemetry is
+            # explicitly marked unsuitable for the 7D training contract.
+            last_applied_target_pose = driver.commanded_tcp_pose()
+            last_applied_gripper_open_positive = 1.0
+            last_controller_observation_monotonic_ns = time.monotonic_ns()
+
+        rclpy.init()
+        rclpy_started = True
+        node = UR10eTeleopNode()
+        downward_guard = driver.downward_guard_status()
+        if downward_guard["enabled"]:
+            node.get_logger().warn(
+                "Downward TCP guard armed from startup pose: "
+                f"reference_z={downward_guard['reference_tcp_z_m']:.4f} m, "
+                f"max_descent={downward_guard['max_downward_delta_m']:.4f} m, "
+                f"minimum_z={downward_guard['minimum_allowed_tcp_z_m']:.4f} m. "
+                "A successful capture initialization will refresh the reference."
+            )
+        if args.enable_gripper:
+            node.get_logger().info(f"UR10e RTDE backend subscribed to {args.topic} and {args.gripper_topic}")
+        else:
+            node.get_logger().info(f"UR10e RTDE backend subscribed to {args.topic}")
+        if args.capture_init_service:
+            node.get_logger().info(f"Capture initialization service ready: {args.capture_init_service}")
+
+        while rclpy.ok():
+            control_tick_id += 1
+
+            # A sent command enters action history only after the next RTDE
+            # observation reports the target pose and gripper request actually
+            # held by the controller/URCap.  Until then no new action is sent.
+            if not action_feedback.ready_for_command:
+                try:
+                    applied = driver.read_applied_action(
+                        fallback_gripper_open_positive=(
+                            float(action_feedback.pending.action[-1])
+                            if action_feedback.pending is not None
+                            else None
+                        )
+                    )
+                    observed_monotonic_ns = time.monotonic_ns()
+                    last_action_application_event = action_feedback.consume_applied(
+                        applied["action"],
+                        applied_control_tick_id=control_tick_id,
+                        observed_monotonic_ns=observed_monotonic_ns,
+                    )
+                    last_controller_observation_monotonic_ns = observed_monotonic_ns
+                    last_applied_target_pose = np.asarray(
+                        applied["target_tcp_pose_rotvec"], dtype=float
+                    ).copy()
+                    last_applied_gripper_open_positive = float(applied["gripper_action_open_positive"])
+                    last_gripper_status = applied["gripper_status"]
+                    if last_action_application_event["command_confirmed"]:
+                        last_command_status = "applied_by_next_rtde_observation"
+                    else:
+                        last_command_accepted = False
+                        last_command_status = "controller_application_mismatch"
+                except Exception as exc:
+                    action_feedback.record_missing_feedback()
+                    last_command_status = f"application_feedback_missing:{type(exc).__name__}"
+                    if node is not None and time.monotonic() - last_telemetry_warning_time >= 1.0:
+                        node.get_logger().warn(f"Action application feedback unavailable: {exc}")
+                        last_telemetry_warning_time = time.monotonic()
+
+            rclpy.spin_once(node, timeout_sec=args.dt)
+            if node.take_capture_init_request():
+                node.get_logger().warn(
+                    "Collection console requested initialization: stopping "
+                    "teleoperation, opening the gripper, and returning to the "
+                    "capture start pose."
+                )
+                node.disarm_for_initialization()
+                action_feedback = AppliedActionFeedbackTracker()
+                last_action_application_event = None
+                last_command_accepted = False
+                last_command_status = "capture_initialization_in_progress"
+                servo_stopped = True
+                try:
+                    result = driver.initialize_capture_pose(
+                        np.asarray(args.initial_joints, dtype=float),
+                        speed=args.initial_joint_speed,
+                        acceleration=args.initial_joint_acceleration,
+                        max_joint_delta=args.initial_max_joint_delta,
+                        joint_tolerance=args.initial_joint_tolerance,
+                        gripper_open_max_pos=args.initial_gripper_open_max_pos,
+                    )
+                    applied = driver.read_applied_action()
+                    last_controller_observation_monotonic_ns = time.monotonic_ns()
+                    last_applied_target_pose = np.asarray(
+                        applied["target_tcp_pose_rotvec"], dtype=float
+                    ).copy()
+                    last_applied_gripper_open_positive = float(applied["gripper_action_open_positive"])
+                    last_gripper_status = applied["gripper_status"]
+                    last_gripper_position = 0.0
+                    last_gripper_send_time = time.monotonic()
+                    last_requested_delta_position = np.zeros(3, dtype=float)
+                    last_requested_delta_orientation = np.asarray([1.0, 0.0, 0.0, 0.0], dtype=float)
+                    last_limited_delta_position = np.zeros(3, dtype=float)
+                    last_limited_delta_orientation = np.asarray([1.0, 0.0, 0.0, 0.0], dtype=float)
+                    last_limit_reasons = []
+                    with lock:
+                        last_pose_seq = target.pose_seq
+                    if node.teleop_source == "gello":
+                        signs = [int(os.environ.get(f"GELLO_J{i}_SIGN", 0)) for i in range(1, 7)]
+                        driver.prepare_gello(result["actual_q_after"])
+                        node.gello_mapping = GelloMapping(result["actual_q_after"], signs)
+                        node.gello_since = time.monotonic()
+                        node.capture_init_state = "waiting_for_leader"
+                    else:
+                        node.arm_after_initialization()
+                    last_command_status = "capture_initialization_complete"
+                    node.get_logger().info(
+                        "Capture home pose verified: "
+                        f"max_joint_error={result['max_joint_error_after_rad']:.6f} rad, "
+                        f"gripper_POS={result['gripper_position_device']}, "
+                        f"downward_reference_z="
+                        f"{result['downward_guard']['reference_tcp_z_m']:.4f} m, "
+                        f"minimum_z="
+                        f"{result['downward_guard']['minimum_allowed_tcp_z_m']:.4f} m."
+                    )
+                except Exception as exc:
+                    last_command_status = f"capture_initialization_failed:{type(exc).__name__}"
+                    node.fail_capture_initialization(str(exc))
+                    node.get_logger().error(
+                        f"Capture initialization failed; teleoperation remains disarmed: {exc}"
+                    )
+                continue
+            gello = node.teleop_source == "gello"
+            if gello and (
+                (
+                    node.capture_init_state == "ready"
+                    and time.monotonic() - target.pose_time > args.stale_after
+                )
+                or (
+                    node.capture_init_state == "waiting_for_leader"
+                    and time.monotonic() - node.gello_since > 8.0
+                )
+            ):
+                driver.stop_gello()
+                servo_stopped = True
+                last_command_accepted = False
+                last_command_status = "gello_input_lost"
+                node.fail_capture_initialization("GELLO 输入超时，请检查串口、松开扳机并按 q")
+            with lock:
+                position = None if target.position is None else target.position.copy()
+                orientation = None if target.orientation_wxyz is None else target.orientation_wxyz.copy()
+                pose_time = target.pose_time
+                pose_seq = target.pose_seq
+                gripper_position = target.gripper_position
+            now = time.monotonic()
+            has_new_pose = pose_seq != last_pose_seq
+            gripper_send_due = False
+            if args.enable_gripper and gripper_position is not None:
+                gripper_send_due = last_gripper_position is None
+                if last_gripper_position is not None:
+                    gripper_send_due = abs(gripper_position - last_gripper_position) >= (
+                        0.03 if gello else args.gripper_deadband
+                    ) or (gello and gripper_position == 0.0 and last_gripper_position > 0.0)
+                gripper_send_due = (
+                    gripper_send_due and now - last_gripper_send_time >= args.gripper_min_interval
+                )
+            pose_send_due = bool(
+                has_new_pose
+                and (
+                    (gello and node.gello_goal is not None)
+                    or (position is not None and orientation is not None)
+                )
+                and now - pose_time <= args.stale_after
+            )
+            can_send = action_feedback.ready_for_command
+            if can_send and (pose_send_due or gripper_send_due):
+                command_accepted = True
+                reasons: list[str] = []
+                if pose_send_due:
+                    last_pose_seq = pose_seq
+                    last_send_started_monotonic_ns = time.monotonic_ns()
+                    if gello:
+                        try:
+                            limited_position, limited_orientation = driver.send_gello_joints(
+                                node.gello_goal, node.gello_period
+                            )
+                        except RuntimeError as exc:
+                            driver.stop_gello()
+                            servo_stopped = True
+                            last_command_accepted = False
+                            last_command_status = "gello_command_rejected"
+                            node.fail_capture_initialization(str(exc))
+                            continue
+                        # GELLO requests joint angles. Only the limited TCP increment
+                        # has a Cartesian representation in this input mode.
+                        last_requested_delta_position = None
+                        last_requested_delta_orientation = None
+                    else:
+                        assert position is not None and orientation is not None
+                        limited_position, limited_orientation, reasons = limit_increment(
+                            position, orientation
+                        )
+                        last_requested_delta_position = position.copy()
+                        last_requested_delta_orientation = orientation.copy()
+                        command_accepted = driver.send_relative_pose(limited_position, limited_orientation)
+                    last_limited_delta_position = limited_position.copy()
+                    last_limited_delta_orientation = limited_orientation.copy()
+                    reasons.extend(driver.last_target_limit_reasons)
+                    last_limit_reasons = list(reasons)
+                    last_send_completed_monotonic_ns = time.monotonic_ns()
+                else:
+                    last_send_started_monotonic_ns = time.monotonic_ns()
+                    last_send_completed_monotonic_ns = last_send_started_monotonic_ns
+
+                last_command_accepted = bool(command_accepted)
+                if command_accepted:
+                    if gripper_send_due:
+                        assert gripper_position is not None
+                        driver.send_gripper(gripper_position, gello=gello)
+                        last_gripper_position = gripper_position
+                        last_gripper_send_time = now
+                        last_send_completed_monotonic_ns = time.monotonic_ns()
+                    commanded_pose = driver.commanded_tcp_pose()
+                    commanded_gripper_closed = (
+                        float(last_gripper_position)
+                        if last_gripper_position is not None
+                        else (
+                            (1.0 - float(last_applied_gripper_open_positive)) / 2.0
+                            if last_applied_gripper_open_positive is not None
+                            else 0.0
+                        )
+                    )
+                    expected_action = np.concatenate(
+                        [
+                            commanded_pose,
+                            np.asarray(
+                                [1.0 - 2.0 * commanded_gripper_closed],
+                                dtype=float,
+                            ),
+                        ]
+                    )
+                    action_feedback.register_sent(
+                        expected_action,
+                        control_tick_id=control_tick_id,
+                        sent_monotonic_ns=last_send_completed_monotonic_ns,
+                    )
+                    last_command_status = "sent_pending_controller_observation"
+                    servo_stopped = False
+                    if reasons and node is not None and now - last_protective_warning_time >= 0.5:
+                        node.get_logger().warn(f"Target limited: {'; '.join(reasons)}")
+                        last_protective_warning_time = now
+                else:
+                    rejection_reason = driver.last_safety_rejection_reason
+                    if rejection_reason:
+                        last_limit_reasons = [*reasons, rejection_reason]
+                    last_command_status = "rejected_by_safety_or_servo_return"
+                    driver.stop_servo()
+                    servo_stopped = True
+                    if node is not None and now - last_protective_warning_time >= 0.5:
+                        node.get_logger().warn(
+                            "Protective stop: "
+                            f"{rejection_reason or 'robot safety check or servo rejected target'}"
+                        )
+                        last_protective_warning_time = now
+            elif (
+                can_send and position is not None and now - pose_time > args.stale_after and not servo_stopped
+            ):
+                last_command_accepted = False
+                last_command_status = "stale_source_servo_stopped"
+                driver.stop_servo()
+                servo_stopped = True
+
+            if args.training_telemetry_topic and now >= next_telemetry_monotonic:
+                # Advance from the prior deadline so a slow iteration does not
+                # permanently phase-shift the declared telemetry cadence.
+                while next_telemetry_monotonic <= now:
+                    next_telemetry_monotonic += telemetry_period_sec
+                try:
+                    actual_state = driver.read_actual_state(
+                        include_extended=not args.training_telemetry_basic
+                    )
+                    actual_read_monotonic_ns = time.monotonic_ns()
+                    gripper_state_read_monotonic_ns = 0
+                    gripper_actual_for_sample = None
+                    if args.enable_gripper:
+                        gripper_actual = driver.read_gripper_actual_position()
+                        gripper_state_read_monotonic_ns = time.monotonic_ns()
+                        gripper_actual_for_sample = float(gripper_actual["open_positive"])
+                        last_gripper_status = dict(last_gripper_status or {})
+                        last_gripper_status["POS"] = int(gripper_actual["position_device"])
+                    executed_target = (
+                        driver.commanded_tcp_pose()
+                        if last_applied_target_pose is None
+                        else last_applied_target_pose.copy()
+                    )
+                    controller_observed_action = None
+                    if (
+                        last_applied_target_pose is not None
+                        and last_applied_gripper_open_positive is not None
+                    ):
+                        controller_observed_action = {
+                            "action_id": (
+                                -1
+                                if last_action_application_event is None
+                                else int(last_action_application_event["action_id"])
+                            ),
+                            "action": np.concatenate(
+                                [
+                                    executed_target,
+                                    np.asarray(
+                                        [last_applied_gripper_open_positive],
+                                        dtype=float,
+                                    ),
+                                ]
+                            ).tolist(),
+                            "observed_monotonic_ns": int(last_controller_observation_monotonic_ns),
+                            "observation_source": ("controller_target_tcp_and_robotiq_pre"),
+                        }
+                    actual_tcp = actual_state.pop("actual_tcp_pose_rotvec")
+                    payload = {
+                        "schema_version": "teleop_training_telemetry_v2",
+                        "publish_wall_time_ns": time.time_ns(),
+                        "publish_monotonic_ns": time.monotonic_ns(),
+                        "actual_state_read_monotonic_ns": actual_read_monotonic_ns,
+                        "gripper_state_read_monotonic_ns": (gripper_state_read_monotonic_ns or None),
+                        "control_tick_id": control_tick_id,
+                        "executed_action_seq": action_feedback.executed_action_seq,
+                        "source_pose_seq": pose_seq,
+                        "source_pose_monotonic_ns": int(pose_time * 1_000_000_000),
+                        "command_accepted": last_command_accepted,
+                        "command_status": last_command_status,
+                        "teleop_armed": node.teleop_gate.armed,
+                        "teleop_source": node.teleop_source,
+                        "gello_input_ready": node.gello_trigger_open
+                        and now - node.gello_last_sample <= args.stale_after,
+                        "requested_gello_joints_rad": None
+                        if node.gello_goal is None
+                        else node.gello_goal.tolist(),
+                        "capture_init_seq": node.capture_init_seq,
+                        "capture_init_state": node.capture_init_state,
+                        "capture_init_error": node.capture_init_error,
+                        "downward_guard": driver.downward_guard_status(),
+                        "command_ack_semantics": ("next_rtde_target_tcp_and_robotiq_pre_observation"),
+                        "action_feedback_supported": bool(args.enable_gripper),
+                        "action_feedback": action_feedback.summary(),
+                        "control.applied_action": last_action_application_event,
+                        "control.observed_action": controller_observed_action,
+                        "send_started_monotonic_ns": last_send_started_monotonic_ns,
+                        "send_completed_monotonic_ns": last_send_completed_monotonic_ns,
+                        "requested_delta_position_m": None
+                        if last_requested_delta_position is None
+                        else last_requested_delta_position.tolist(),
+                        "requested_delta_orientation_wxyz": None
+                        if last_requested_delta_orientation is None
+                        else last_requested_delta_orientation.tolist(),
+                        "limited_delta_position_m": last_limited_delta_position.tolist(),
+                        "limited_delta_orientation_wxyz": last_limited_delta_orientation.tolist(),
+                        "limit_reasons": list(last_limit_reasons),
+                        "actual_tcp_pose_rotvec": actual_tcp.tolist(),
+                        "actual_tcp_pose_quat_wxyz": [
+                            *actual_tcp[:3].tolist(),
+                            *rotvec_to_quat_wxyz(actual_tcp[3:]).tolist(),
+                        ],
+                        "executed_target_pose_rotvec": executed_target.tolist(),
+                        "executed_target_pose_quat_wxyz": [
+                            *executed_target[:3].tolist(),
+                            *rotvec_to_quat_wxyz(executed_target[3:]).tolist(),
+                        ],
+                        "gripper_command_closed_fraction": (
+                            None
+                            if last_applied_gripper_open_positive is None
+                            else float((1.0 - last_applied_gripper_open_positive) / 2.0)
+                        ),
+                        "gripper_action_open_positive": (last_applied_gripper_open_positive),
+                        "gripper_actual_open_positive": (gripper_actual_for_sample),
+                        "gripper_status": last_gripper_status,
+                        "servo_stopped": servo_stopped,
+                        "extended_state": {key: value.tolist() for key, value in actual_state.items()},
+                    }
+                    node.publish_training_telemetry(payload)
+                except Exception as exc:
+                    if now - last_telemetry_warning_time >= 1.0:
+                        node.get_logger().warn(f"Training telemetry read failed: {exc}")
+                        last_telemetry_warning_time = now
+    except KeyboardInterrupt:
+        if node is not None:
+            node.get_logger().info("Stopping UR10e RTDE backend.")
+    finally:
+        driver.emergency_stop()
+        driver.disconnect()
+        if node is not None:
+            node.destroy_node()
+        if rclpy_started and rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

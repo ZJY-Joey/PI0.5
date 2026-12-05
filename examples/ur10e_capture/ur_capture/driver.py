@@ -1,0 +1,81 @@
+"""GELLO joint following through the shared UR RTDE connection."""
+
+import numpy as np
+from teleop_ur10e_rtde.driver import UR10eRtdeDriver as BaseDriver
+from teleop_ur10e_rtde.math_utils import quat_multiply_wxyz, rotvec_to_quat_wxyz
+
+
+class GelloDriver(BaseDriver):
+    _gello_kinematics = None
+
+    def stop_gello(self):
+        try:
+            self.stop_servo()
+        finally:
+            if self._gripper is not None:
+                self._gripper._set_var("GTO", 0)
+
+    def prepare_gello(self, actual_joints):
+        from ur_capture.gello_kinematics import GelloKinematics
+
+        self._gello_kinematics = None
+        model = GelloKinematics.read(self.robot_ip)
+        model.verify(actual_joints, self._rtde_receive.getActualTCPPose())
+        self._gello_kinematics = model
+
+    def send_gello_joints(self, goal, dt):
+        """Follow from measured joints with a bounded joint step and verified TCP workspace."""
+        current = np.asarray(self._rtde_receive.getActualQ(), dtype=float)
+        goal = np.asarray(goal, dtype=float)
+        if (
+            not self._enabled
+            or current.shape != (6,)
+            or goal.shape != (6,)
+            or not np.isfinite(current).all()
+            or not np.isfinite(goal).all()
+        ):
+            raise RuntimeError("invalid GELLO target or UR joint feedback")
+        delta = goal - current
+        largest = np.max(np.abs(delta))
+        if largest > np.deg2rad(15):
+            raise RuntimeError("小臂领先 UR 超过 15°，请减慢操作并按 q 复位")
+        # Bound each finite setpoint even after a delayed USB sample.
+        scale = min(1.0, np.deg2rad(2) * min(dt, 0.10) / max(largest, 1e-12))
+        joints = (current + scale * delta).tolist()
+        if self._gello_kinematics is None:
+            raise RuntimeError("GELLO kinematics unavailable; initialize first")
+        self._gello_kinematics.verify(current, self._rtde_receive.getActualTCPPose())
+        pose = self._gello_kinematics.pose(joints)
+        if pose.shape != (6,) or not np.isfinite(pose).all():
+            raise RuntimeError("UR forward kinematics unavailable")
+        floor = self.downward_guard_status()["minimum_allowed_tcp_z_m"]
+        if floor is not None and pose[2] < floor:
+            raise RuntimeError("GELLO target below configured TCP floor")
+        if not self._is_target_within_safety_limits(pose.tolist()):
+            raise RuntimeError(self.last_safety_rejection_reason)
+        if not self._rtde_control.isJointsWithinSafetyLimits(joints):
+            raise RuntimeError("UR rejected GELLO joint target")
+        prior = self.commanded_tcp_pose()
+        if (
+            self._rtde_control.servoJ(
+                joints, 0.0, 0.0, self.servo.dt, self.servo.lookahead_time, self.servo.gain
+            )
+            is False
+        ):
+            raise RuntimeError("UR servoJ rejected GELLO joint target")
+        self._current_target_pose = pose
+        self._last_target_limit_reasons = []
+        if scale < 1:
+            self._last_target_limit_reasons.append("GELLO joint speed limited")
+        inverse_prior = rotvec_to_quat_wxyz(prior[3:])
+        inverse_prior[1:] *= -1
+        return pose[:3] - prior[:3], quat_multiply_wxyz(rotvec_to_quat_wxyz(pose[3:]), inverse_prior)
+
+    def send_gripper(self, closed_fraction: float, *, gello: bool = False) -> None:
+        if not self.gripper.enabled or self._gripper is None:
+            return
+        self._gripper.move(
+            closed_fraction,
+            speed=0.6 if gello else self.gripper.speed,
+            force=0.1 if gello else self.gripper.force,
+        )
