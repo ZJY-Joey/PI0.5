@@ -318,6 +318,7 @@ def main() -> None:
         args.robot_ip,
         servo,
         gripper=gripper,
+        gello_joint_speed_deg_s=[float(os.environ.get(f"GELLO_J{i}_MAX_DEG_S", "2")) for i in range(1, 7)],
         check_safety_limits=not args.skip_robot_safety_check,
         max_tcp_x_m=args.max_tcp_x,
         max_downward_delta_m=(args.max_downward_delta if args.max_downward_delta > 0 else None),
@@ -739,6 +740,9 @@ def main() -> None:
                         if node.gello_delta is None
                         else node.gello_delta.tolist(),
                         "requested_gello_joints_rad": driver.gello_commanded_joints if gello else None,
+                        "gello_joint_speed_deg_s": np.rad2deg(driver.gello_joint_speed_rad_s).tolist()
+                        if gello
+                        else None,
                         "capture_init_seq": node.capture_init_seq,
                         "capture_init_state": node.capture_init_state,
                         "capture_init_error": node.capture_init_error,

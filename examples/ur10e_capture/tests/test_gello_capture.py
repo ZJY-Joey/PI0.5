@@ -49,6 +49,13 @@ class GelloCaptureTests(unittest.TestCase):
         np.testing.assert_allclose(angles, [0.3 + np.deg2rad(0.1)] * 6)
         driver.send_gello_delta([-0.001] * 6, 0.05)
         np.testing.assert_allclose(control.servoJ.call_args.args[0], [0.299] * 6)
+        driver.gello_joint_speed_rad_s = np.deg2rad([6, 2, 2, 2, 2, 2])
+        driver.send_gello_delta([0.1, 0, 0, 0, 0, 0], 0.1)
+        np.testing.assert_allclose(control.servoJ.call_args.args[0], [0.3 + np.deg2rad(0.2)] + [0.3] * 5)
+        driver.send_gello_delta([0, 0.1, 0, 0, 0, 0], 0.025)
+        np.testing.assert_allclose(
+            control.servoJ.call_args.args[0], [0.3, 0.3 + np.deg2rad(0.05), 0.3, 0.3, 0.3, 0.3]
+        )
         control.servoJ.reset_mock()
         for unsafe in ([-0.45, 0.0, 0.5, 0.0, 0.0, 0.0], [-0.6, 0.0, 0.1, 0.0, 0.0, 0.0]):
             model.pose.return_value = np.asarray(unsafe)

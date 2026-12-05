@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import time
 
 from ur_capture.gello_capture import (
@@ -18,7 +19,7 @@ from ur_capture.leader_serial import (
 
 
 class GelloPublisher:
-    def __init__(self, node, telemetry_topic):
+    def __init__(self, node, telemetry_topic, joint=None):
         from std_msgs.msg import Int64MultiArray, String
 
         self.message_type = Int64MultiArray
@@ -26,6 +27,10 @@ class GelloPublisher:
         self.deltas = GelloDeltas()
         self.sample_seq = 0
         self.waiting_for_release = False
+        self.joint = joint
+        self.joint_start = None
+        self.joint_peak_deg_s = 0.0
+        self.last_joint_report = 0.0
         self.epoch = -1
         self.reset_ready = False
         self.last_status = None
@@ -52,6 +57,33 @@ class GelloPublisher:
                 f"UR 输入={mode} 初始化={phase} 序号={seq} {state.get('capture_init_error', '')}", flush=True
             )
             self.last_status = status
+            self.joint_start = None
+            self.joint_peak_deg_s = 0.0
+
+        if self.joint is not None and mode == "gello" and phase == "ready":
+            self.report_joint_following(state)
+
+    def report_joint_following(self, state):
+        feedback = state.get("extended_state") or {}
+        angles, velocities = feedback.get("actual_q"), feedback.get("actual_qd")
+        if not angles or not velocities:
+            return
+        i = self.joint - 1
+        if self.joint_start is None:
+            self.joint_start = angles[i]
+            caps = state.get("gello_joint_speed_deg_s")
+            if caps:
+                print(f"J{self.joint} 软件速度上限 {caps[i]:g}°/s", flush=True)
+        velocity = math.degrees(velocities[i])
+        self.joint_peak_deg_s = max(self.joint_peak_deg_s, abs(velocity))
+        now = time.monotonic()
+        if now - self.last_joint_report >= 1:
+            travel = math.degrees(angles[i] - self.joint_start)
+            print(
+                f"J{self.joint} 实测位移 {travel:+.2f}°，当前 {velocity:+.2f}°/s，峰值 {self.joint_peak_deg_s:.2f}°/s",
+                flush=True,
+            )
+            self.last_joint_report = now
 
     def publish(self, started, ticks):
         if self.epoch < 0 or (self.waiting_for_release and trigger_closure(ticks[6])):
@@ -61,8 +93,12 @@ class GelloPublisher:
             data = [-1, started, 0, *([0] * 6), ticks[6]]
         else:
             self.waiting_for_release = False
-            delta = self.deltas.update(ticks[:6])
-            data = [self.epoch, started, self.sample_seq, *delta.tolist(), ticks[6]]
+            joint_ticks = ticks[:6]
+            if self.joint is not None:
+                joint_ticks = [value if i == self.joint else 0 for i, value in enumerate(joint_ticks, 1)]
+            delta = self.deltas.update(joint_ticks)
+            trigger = ticks[6] if self.joint is None else 2305
+            data = [self.epoch, started, self.sample_seq, *delta.tolist(), trigger]
             self.sample_seq += 1
         msg = self.message_type()
         msg.data = data
@@ -77,6 +113,7 @@ def main():
     parser.add_argument(
         "--initialize", action="store_true", help="松开扳机后打开夹爪并让 UR 回到采集起点，可独立测试跟随"
     )
+    parser.add_argument("--joint", type=int, choices=range(1, 7), help="只跟随指定关节并显示 UR 实测速度")
     args = parser.parse_args()
     import rclpy
     from std_srvs.srv import Trigger
@@ -84,7 +121,7 @@ def main():
     rclpy.init()
     node = rclpy.create_node("gello_leader")
     try:
-        bridge = GelloPublisher(node, args.telemetry_topic)
+        bridge = GelloPublisher(node, args.telemetry_topic, args.joint)
         client = node.create_client(Trigger, args.init_service + "_Gello") if args.initialize else None
         future = None
         error = ""

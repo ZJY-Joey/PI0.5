@@ -9,6 +9,13 @@ class GelloDriver(BaseDriver):
     _gello_kinematics = None
     gello_commanded_joints = None
 
+    def __init__(self, *args, gello_joint_speed_deg_s=(2.0,) * 6, **kwargs):
+        speeds = np.asarray(gello_joint_speed_deg_s, dtype=float)
+        if speeds.shape != (6,) or not np.isfinite(speeds).all() or np.any(speeds <= 0):
+            raise ValueError("GELLO 六轴速度上限必须为正的有限值")
+        self.gello_joint_speed_rad_s = np.deg2rad(speeds)
+        super().__init__(*args, **kwargs)
+
     def stop_gello(self):
         try:
             self.stop_servo()
@@ -42,8 +49,9 @@ class GelloDriver(BaseDriver):
         largest = np.max(np.abs(delta))
         if largest > np.deg2rad(15):
             raise RuntimeError("GELLO 单次增量超过 15°，请重新初始化")
-        # Bound each finite setpoint even after a delayed USB sample.
-        scale = min(1.0, np.deg2rad(2) * min(dt, 0.10) / max(largest, 1e-12))
+        # Keep the original 0.2° maximum command step even after a slow USB frame.
+        step_limits = np.minimum(self.gello_joint_speed_rad_s * min(dt, 0.10), np.deg2rad(0.2))
+        scale = 1.0 / max(1.0, np.max(np.abs(delta) / step_limits))
         joints = (current + scale * delta).tolist()
         if self._gello_kinematics is None:
             raise RuntimeError("GELLO kinematics unavailable; initialize first")
