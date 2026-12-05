@@ -21,6 +21,7 @@ import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
 import openpi.shared.download as _download
+import openpi.shared.nnx_utils as _nnx_utils
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
 import openpi.training.misc.polaris_config as polaris_config
@@ -807,9 +808,12 @@ _CONFIGS = [
         model=_UR10E_PI05_MODEL,
         data=LeRobotUR10eDataConfig(repo_id="ur10e_yellow_block_tray"),
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        freeze_filter=_UR10E_PI05_MODEL.get_freeze_filter(),
+        freeze_filter=nnx.Any(
+            _UR10E_PI05_MODEL.get_freeze_filter(),
+            _nnx_utils.PathRegex("PaliGemma/img/.*"),
+        ),
         ema_decay=None,
-        batch_size=2,
+        batch_size=1,
     ),
     #
     # Fine-tuning Aloha configs.

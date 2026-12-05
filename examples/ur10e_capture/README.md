@@ -41,9 +41,11 @@ GELLO 的反馈用新的 RTDE `target_q` 样本和 Robotiq `PRE` 检查。遥测
 
 ## π0.5 微调数据
 
-`pi05_ur10e_yellow_block_tray` 配置使用 LeRobot v2.1 的两路 RGB、UR 基坐标下的 6 维实际 TCP 和 7 维绝对 TCP/夹爪动作。它以 30 Hz 读取 10 步动作窗口，使用 PyAV 解码。环境变量 `HF_LEROBOT_HOME` 指向本地数据集的父目录。
+`pi05_ur10e_yellow_block_tray` 配置使用 LeRobot v2.1 的两路 RGB、UR 基坐标下的 6 维实际 TCP 和 7 维绝对 TCP/夹爪动作。它以 30 Hz 读取 10 步动作窗口，使用 PyAV 解码，采用 LoRA 并冻结视觉编码器。环境变量 `HF_LEROBOT_HOME` 指向本地数据集的父目录。
 
 ```bash
 export HF_LEROBOT_HOME=/media/changan/RTL9210C/VLA/pi05/datasets
 ./run-python scripts/compute_norm_stats.py --config-name pi05_ur10e_yellow_block_tray
 ```
+
+本机 4090 D 的单步训练验证使用了 `XLA_PYTHON_CLIENT_MEM_FRACTION=0.92` 和默认批大小 1。
