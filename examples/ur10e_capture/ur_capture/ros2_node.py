@@ -90,7 +90,7 @@ def main() -> None:
     if not np.isfinite(gello_joint_gains).all() or np.any(gello_joint_gains <= 0):
         raise ValueError("GELLO 六轴增量倍率必须为正的有限值")
 
-    gello_carry_disabled = os.environ.get("GELLO_DISABLE_CARRY") == "1"
+    gello_carry_disabled = os.environ.get("GELLO_DISABLE_CARRY") != "0"
     settle_gello_j6 = not gello_carry_disabled and os.environ.get("GELLO_J6_SETTLE_REMAINDER") == "1"
     gello_carry_deg = (
         [0.0] * 6
