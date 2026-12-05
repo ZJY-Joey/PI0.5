@@ -1,0 +1,106 @@
+<mujoco model="GELLO UR10e workcell with sixteen pockets">
+  <include file="ur10e.xml"/>
+  <option timestep=".001" integrator="implicitfast" impratio="5" gravity="0 0 -9.81">
+    <flag multiccd="enable"/>
+  </option>
+  <statistic center="-.37 .46 .30" extent="2"/>
+  <visual>
+    <headlight ambient=".37 .37 .37" diffuse=".65 .65 .65" specular=".12 .12 .12"/>
+    <global offwidth="960" offheight="720"/>
+    <map znear=".004"/>
+  </visual>
+  <default>
+    <!-- Keep the stock slide joints. Their pad position approximates the installed tool's extended fingers. -->
+    <default class="pad">
+      <geom contype="2" conaffinity="5" priority="1" solref=".005 1" type="box"
+            pos="0 0 .215" size=".014 .003 .022" mass=".055"
+            friction="1 .004 .0003" condim="6" rgba=".14 .16 .18 1"/>
+    </default>
+    <default class="tray_wall">
+      <geom type="box" friction=".50 .003 .0001" rgba=".16 .20 .22 1"/>
+    </default>
+    <default class="yellow_block">
+      <geom type="mesh" friction=".64 .004 .0001" condim="4" rgba="1 .60 .025 1"/>
+    </default>
+  </default>
+  <asset>
+    <mesh name="field_block_22" file="peg22.stl" scale=".001 .001 .001"/>
+    <mesh name="field_block_29_7" file="peg29_7.stl" scale=".001 .001 .001"/>
+    <mesh name="field_block_33" file="peg33.stl" scale=".001 .001 .001"/>
+    <texture name="field_grid" type="2d" builtin="flat" mark="edge" width="128" height="128"
+             rgb1=".33 .34 .34" rgb2=".33 .34 .34" markrgb=".82 .82 .82"/>
+    <material name="field_table" texture="field_grid" texrepeat="34 26" texuniform="false"/>
+  </asset>
+  <worldbody>
+    <light name="field_overhead" pos="-.42 .28 1.4" dir="0 0 -1" directional="true"
+           diffuse=".66 .64 .60" specular=".07 .07 .07"/>
+    <light name="field_fill" pos="-1.25 .40 .85" dir=".7 0 -.5" directional="true"
+           diffuse=".28 .28 .31" specular="0 0 0" castshadow="false"/>
+    <geom name="field_floor" type="plane" pos="0 0 -.76" size="3 3 .1" rgba=".18 .18 .18 1"/>
+    <geom name="field_tabletop" type="box" pos="-.38 .48 -.025" size=".71 .53 .025"
+          material="field_table" friction=".55 .004 .0001"/>
+    <geom name="curtain_back" type="box" pos=".355 .48 .51" size=".01 .56 .54"
+          rgba=".022 .025 .033 1" contype="0" conaffinity="0"/>
+    <geom name="curtain_side" type="box" pos="-.38 1.04 .51" size=".75 .01 .54"
+          rgba=".020 .023 .030 1" contype="0" conaffinity="0"/>
+    <body name="overview_target" pos="-.36 .47 .33"/>
+    <body name="tray_target" pos="-.41 .37 .055"/>
+    <camera name="field_overview" pos="-1.53 -.31 .94" mode="targetbody" target="overview_target" fovy="46"/>
+    <camera name="field_detail" pos="-.88 .21 .56" mode="targetbody" target="tray_target" fovy="38"/>
+    <!-- Tray position is aligned to the observed nearest-left pocket. Dimensions are photo estimates. -->
+    <body name="field_tray" pos="-.413 .306 0" euler="0 0 -.13962634" childclass="tray_wall">
+      <geom name="field_tray_floor" pos="0 0 .0015" size=".090 .098 .0015"/>
+      <geom name="field_tray_x0" pos="-.088 0 .022" size=".002 .098 .0205"/>
+      <geom name="field_tray_x1" pos="-.044 0 .022" size=".0017 .098 .0205"/>
+      <geom name="field_tray_x2" pos="0 0 .022" size=".0017 .098 .0205"/>
+      <geom name="field_tray_x3" pos=".044 0 .022" size=".0017 .098 .0205"/>
+      <geom name="field_tray_x4" pos=".088 0 .022" size=".002 .098 .0205"/>
+      <geom name="field_tray_y0" pos="0 -.096 .022" size=".088 .002 .0205"/>
+      <geom name="field_tray_y1" pos="0 -.048 .022" size=".088 .0017 .0205"/>
+      <geom name="field_tray_y2" pos="0 0 .022" size=".088 .0017 .0205"/>
+      <geom name="field_tray_y3" pos="0 .048 .022" size=".088 .0017 .0205"/>
+      <geom name="field_tray_y4" pos="0 .096 .022" size=".088 .002 .0205"/>
+      <site name="field_goal" pos="-.066 .072 .003" size=".001" rgba="0 0 0 0"/>
+    </body>
+    <body name="field_target_block" pos="-.582 .630 .0322" euler="0 0 -.13962634" childclass="yellow_block">
+      <freejoint/>
+      <geom name="field_target_geom" mesh="field_block_33" pos="-.0165 -.0135 -.032" mass=".028"
+            contype="8" conaffinity="9"/>
+      <!-- Flat contact faces for the pads, chamfered mesh for the bench and tray. -->
+      <geom name="field_target_grip" type="box" size=".0165 .0135 .0316" mass="0"
+            contype="4" conaffinity="2" rgba="0 0 0 0"/>
+    </body>
+    <body name="field_block_2" pos="-.388 .772 .0322" euler="0 0 -.16" childclass="yellow_block">
+      <freejoint/>
+      <geom mesh="field_block_33" pos="-.0165 -.0135 -.032" mass=".028"/>
+    </body>
+    <body name="field_block_3" pos="-.275 .669 .0322" euler="0 0 -.11" childclass="yellow_block">
+      <freejoint/>
+      <geom mesh="field_block_29_7" pos="-.01485 -.01215 -.032" mass=".0227"/>
+    </body>
+    <body name="field_block_4" pos="-.467 .679 .0322" euler="0 0 -.19" childclass="yellow_block">
+      <freejoint/>
+      <geom mesh="field_block_29_7" pos="-.01485 -.01215 -.032" mass=".0227"/>
+    </body>
+    <body name="field_block_5" pos="-.275 .497 .0322" euler="0 0 -.12" childclass="yellow_block">
+      <freejoint/>
+      <geom mesh="field_block_22" pos="-.011 -.009 -.032" mass=".0124"/>
+    </body>
+    <body name="field_block_6" pos="-.411 .429 .0322" euler="0 0 -.14" childclass="yellow_block">
+      <freejoint/>
+      <geom mesh="field_block_22" pos="-.011 -.009 -.032" mass=".0124"/>
+    </body>
+    <body name="field_block_7" pos="-.507 .516 .0322" euler="0 0 -.30" childclass="yellow_block">
+      <freejoint/>
+      <geom mesh="field_block_29_7" pos="-.01485 -.01215 -.032" mass=".0227"/>
+    </body>
+    <body name="field_block_8" pos="-.587 .522 .0322" euler="0 0 -.04" childclass="yellow_block">
+      <freejoint/>
+      <geom mesh="field_block_33" pos="-.0165 -.0135 -.032" mass=".028"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="left_finger" joint="left_slide" kp="2800" ctrlrange=".001 .04" forcerange="-18 18"/>
+    <position name="right_finger" joint="right_slide" kp="2800" ctrlrange=".001 .04" forcerange="-18 18"/>
+  </actuator>
+</mujoco>

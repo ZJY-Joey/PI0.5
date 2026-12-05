@@ -52,3 +52,17 @@ examples/ur10e_slot/.venv/bin/python examples/ur10e_slot/test_pi05_slot.py \
 策略测试动态生成每轮四根同尺寸柱体的场景，一根已夹持在西南格上方，其余三根直立在桌面。可用 `--sizes 33 --pockets ne` 单独测对角格。模型接收固定相机、腕部相机、六个关节角和夹爪闭合度，采用权重包里的 UR5e 分位数统计。策略以观测时刻的关节角为基准输出六个关节增量，夹爪使用绝对闭合度。肩部第一轴加一个整圈映射到预训练角度范围，控制频率 20 Hz，每执行四步更新观测，各关节指令变化上限为 1 rad/s。模拟器按 1 ms 步进。
 
 每轮输出 JSON、NPZ 和双路录像。NPZ 的 actions 是反归一化后的完整预测块，applied_ctrl 是实际执行的伺服目标，trace 是每步的时间、柱底世界坐标、六个关节角、就位标记和脱离指垫标记。就位要求柱体直立、底面在指定格内、接触槽底，且底部距槽底不超过 2 mm。最终稳定放置还要求最后五个连续采样点均就位、均脱离指垫。base_run 开头的结果目录由场景目录内的 .gitignore 排除。回传本地默认使用 384 × 192、10 fps 的 H.264 预览。
+
+## GELLO 实采工位回放
+
+`gello_workcell.xml` 按固定相机首帧重建了台面、八个黄色长方块和 4×4 槽盒。目标长方块复用 33 × 27 × 64 mm 打印模型。槽盒外形估算为 180 × 196 × 42.5 mm，目标是靠近相机一端的左侧格。台面、槽盒和目标的相对位置由录制画面和真机接近姿态估算，夹爪安装方向参照实拍，指垫几何、摩擦及开合映射均为近似。
+
+在 OpenPI 根目录运行：
+
+```bash
+MUJOCO_GL=egl ./run-python examples/ur10e_slot/replay_gello_workcell.py \
+  /media/changan/RTL9210C/pi_recording/training_raw/episode_20261205_182036_314861619 \
+  --output-dir ../results/ur10e_slot/gello_workcell_replay
+```
+
+关节按录制的六轴角度和 RTDE 时间戳回放，夹爪使用实测 Robotiq `POS`，`PRE` 用于估算夹紧的预加载量。八个物块都是自由刚体，碰撞、摩擦和重力由 MuJoCo 按 1 ms 步长计算。输出包含双路实拍对照视频、接触报告，以及可在 MuJoCo viewer 加载的 `workcell_scene.xml`，初始姿态保存在 `capture_start` 关键帧。用 `--metrics-only` 可跳过视频编码。
