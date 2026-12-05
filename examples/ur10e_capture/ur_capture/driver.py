@@ -7,6 +7,7 @@ from teleop_ur10e_rtde.math_utils import quat_multiply_wxyz, rotvec_to_quat_wxyz
 
 class GelloDriver(BaseDriver):
     _gello_kinematics = None
+    gello_commanded_joints = None
 
     def stop_gello(self):
         try:
@@ -19,26 +20,28 @@ class GelloDriver(BaseDriver):
         from ur_capture.gello_kinematics import GelloKinematics
 
         self._gello_kinematics = None
+        self.gello_commanded_joints = None
         model = GelloKinematics.read(self.robot_ip)
         model.verify(actual_joints, self._rtde_receive.getActualTCPPose())
         self._gello_kinematics = model
 
-    def send_gello_joints(self, goal, dt):
-        """Follow from measured joints with a bounded joint step and verified TCP workspace."""
+    def send_gello_delta(self, delta, dt):
+        """Apply one bounded joint increment to the measured UR pose."""
         current = np.asarray(self._rtde_receive.getActualQ(), dtype=float)
-        goal = np.asarray(goal, dtype=float)
+        delta = np.asarray(delta, dtype=float)
         if (
             not self._enabled
             or current.shape != (6,)
-            or goal.shape != (6,)
+            or delta.shape != (6,)
             or not np.isfinite(current).all()
-            or not np.isfinite(goal).all()
+            or not np.isfinite(delta).all()
+            or not np.isfinite(dt)
+            or dt <= 0
         ):
             raise RuntimeError("invalid GELLO target or UR joint feedback")
-        delta = goal - current
         largest = np.max(np.abs(delta))
         if largest > np.deg2rad(15):
-            raise RuntimeError("小臂领先 UR 超过 15°，请减慢操作并按 q 复位")
+            raise RuntimeError("GELLO 单次增量超过 15°，请重新初始化")
         # Bound each finite setpoint even after a delayed USB sample.
         scale = min(1.0, np.deg2rad(2) * min(dt, 0.10) / max(largest, 1e-12))
         joints = (current + scale * delta).tolist()
@@ -64,6 +67,7 @@ class GelloDriver(BaseDriver):
         ):
             raise RuntimeError("UR servoJ rejected GELLO joint target")
         self._current_target_pose = pose
+        self.gello_commanded_joints = joints
         self._last_target_limit_reasons = []
         if scale < 1:
             self._last_target_limit_reasons.append("GELLO joint speed limited")

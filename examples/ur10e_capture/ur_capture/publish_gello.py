@@ -4,6 +4,12 @@ import argparse
 import json
 import time
 
+from ur_capture.gello_capture import (
+    GELLO_DELTA_TOPIC,
+    GELLO_QUEUE_DEPTH,
+    GelloDeltas,
+    trigger_closure,
+)
 from ur_capture.leader_serial import (
     DEFAULT_SERIAL_PORT,
     leader_port,
@@ -16,7 +22,10 @@ class GelloPublisher:
         from std_msgs.msg import Int64MultiArray, String
 
         self.message_type = Int64MultiArray
-        self.publisher = node.create_publisher(Int64MultiArray, "Gello_Encoder_Sample", 1)
+        self.publisher = node.create_publisher(Int64MultiArray, GELLO_DELTA_TOPIC, GELLO_QUEUE_DEPTH)
+        self.deltas = GelloDeltas()
+        self.sample_seq = 0
+        self.waiting_for_release = False
         self.epoch = -1
         self.reset_ready = False
         self.last_status = None
@@ -29,7 +38,11 @@ class GelloPublisher:
         seq = state.get("capture_init_seq")
         self.reset_ready = bool(state.get("gello_input_ready"))
         if mode == "gello" and phase == "waiting_for_leader":
-            self.epoch = seq
+            if self.epoch != seq:
+                self.epoch = seq
+                self.deltas = GelloDeltas()
+                self.sample_seq = 0
+                self.waiting_for_release = True
         elif mode != "gello" or phase != "ready" or seq != self.epoch:
             # A restarted process must observe a fresh rebase before taking control.
             self.epoch = -1
@@ -41,8 +54,18 @@ class GelloPublisher:
             self.last_status = status
 
     def publish(self, started, ticks):
+        if self.epoch < 0 or (self.waiting_for_release and trigger_closure(ticks[6])):
+            # Disarmed frames only advertise serial/trigger readiness.
+            if self.epoch < 0 and self.deltas.previous is None:
+                self.deltas.update(ticks[:6])
+            data = [-1, started, 0, *([0] * 6), ticks[6]]
+        else:
+            self.waiting_for_release = False
+            delta = self.deltas.update(ticks[:6])
+            data = [self.epoch, started, self.sample_seq, *delta.tolist(), ticks[6]]
+            self.sample_seq += 1
         msg = self.message_type()
-        msg.data = [self.epoch, started, *ticks]
+        msg.data = data
         self.publisher.publish(msg)
 
 
@@ -104,5 +127,5 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         pass
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         raise SystemExit(f"GELLO 停止：{exc}")

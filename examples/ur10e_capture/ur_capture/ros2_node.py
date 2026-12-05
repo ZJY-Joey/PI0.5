@@ -21,7 +21,13 @@ from teleop_ur10e_rtde.ros2_node import (
 )
 
 from ur_capture.driver import GelloDriver
-from ur_capture.gello_capture import GelloMapping, trigger_closure
+from ur_capture.gello_capture import (
+    GELLO_DELTA_TOPIC,
+    GELLO_QUEUE_DEPTH,
+    MAX_DELTA_TICKS,
+    RADIANS_PER_TICK,
+    trigger_closure,
+)
 
 
 def _require_ros2():
@@ -89,8 +95,11 @@ def main() -> None:
             self.teleop_gate = TeleopGate()
             self.capture_init_requested = False
             self.teleop_source = "avp"
-            self.gello_mapping = None
-            self.gello_goal = None
+            self.gello_signs = None
+            self.gello_delta = None
+            self.gello_pending_delta = False
+            self.gello_sample_seq = -1
+            self.gello_last_motion_sample = 0.0
             self.gello_since = 0.0
             self.gello_last_sample = 0.0
             self.gello_trigger_open = False
@@ -120,7 +129,9 @@ def main() -> None:
                 self.create_service(
                     Trigger, args.capture_init_service + "_Gello", self._on_gello_init_request
                 )
-                self.create_subscription(Int64MultiArray, "Gello_Encoder_Sample", self._on_gello_sample, 1)
+                self.create_subscription(
+                    Int64MultiArray, GELLO_DELTA_TOPIC, self._on_gello_sample, GELLO_QUEUE_DEPTH
+                )
 
         def _on_gello_init_request(self, request, response):
             if time.monotonic() - self.gello_last_sample > args.stale_after or not self.gello_trigger_open:
@@ -131,13 +142,14 @@ def main() -> None:
 
         def _on_gello_sample(self, message):
             data = message.data
-            if len(data) != 9:
+            if len(data) != 10:
                 return
             sampled = data[1] * 1e-9
             if sampled <= self.gello_last_sample or not 0 <= time.monotonic() - sampled <= args.stale_after:
                 return
             self.gello_last_sample = sampled
-            self.gello_trigger_open = trigger_closure(data[8]) == 0
+            gripper = trigger_closure(data[9])
+            self.gello_trigger_open = gripper == 0
             if (
                 self.teleop_source != "gello"
                 or self.capture_init_state not in ("ready", "waiting_for_leader")
@@ -149,18 +161,34 @@ def main() -> None:
                 sampled <= target.pose_time or sampled - target.pose_time > args.stale_after
             ):
                 return
-            try:
-                mapped = self.gello_mapping.update(data[2:])
-            except ValueError as exc:
+            sequence = data[2]
+            ticks = np.asarray(data[3:9], dtype=np.int64)
+            moving = np.any(ticks != 0)
+            error = None
+            if sequence != self.gello_sample_seq + 1:
+                error = "GELLO 增量序号不连续，请重新初始化"
+            elif sequence == 0 and (moving or gripper):
+                error = "GELLO 初值采样无效，请松开扳机后重新初始化"
+            elif np.any((ticks < -MAX_DELTA_TICKS) | (ticks > MAX_DELTA_TICKS)):
+                error = "GELLO 单次增量超过 15°，请重新初始化"
+            elif moving and self.gello_pending_delta:
+                error = "上一帧 GELLO 增量尚未发送，跟随已停止，请重新初始化"
+            if error is not None:
                 driver.stop_gello()
-                self.fail_capture_initialization(str(exc))
+                self.fail_capture_initialization(error)
                 return
-            if mapped is None:
-                return
-            self.gello_goal, target.gripper_position = mapped
-            self.gello_period = sampled - target.pose_time if target.pose_time else args.dt
+
+            self.gello_sample_seq = sequence
+            if moving:
+                self.gello_delta = self.gello_signs * ticks * RADIANS_PER_TICK
+                self.gello_pending_delta = True
+                self.gello_period = sampled - self.gello_last_motion_sample
+                self.gello_last_motion_sample = sampled
+                target.pose_seq += 1
+            elif sequence == 0:
+                self.gello_last_motion_sample = sampled
+            target.gripper_position = gripper
             target.pose_time = sampled
-            target.pose_seq += 1
             self.teleop_gate.arm()
             self.capture_init_state = "ready"
 
@@ -232,7 +260,10 @@ def main() -> None:
 
         def disarm_for_initialization(self) -> None:
             self.teleop_gate.disarm()
-            self.gello_goal = None
+            self.gello_delta = None
+            self.gello_pending_delta = False
+            self.gello_sample_seq = -1
+            self.gello_last_motion_sample = 0.0
             with lock:
                 target.position = None
                 target.orientation_wxyz = None
@@ -465,9 +496,11 @@ def main() -> None:
                     with lock:
                         last_pose_seq = target.pose_seq
                     if node.teleop_source == "gello":
-                        signs = [int(os.environ.get(f"GELLO_J{i}_SIGN", 0)) for i in range(1, 7)]
+                        signs = np.array([int(os.environ.get(f"GELLO_J{i}_SIGN", 0)) for i in range(1, 7)])
+                        if not np.isin(signs, [-1, 1]).all():
+                            raise ValueError("请配置已验证的 GELLO_J1_SIGN 到 GELLO_J6_SIGN")
                         driver.prepare_gello(result["actual_q_after"])
-                        node.gello_mapping = GelloMapping(result["actual_q_after"], signs)
+                        node.gello_signs = signs
                         node.gello_since = time.monotonic()
                         node.capture_init_state = "waiting_for_leader"
                     else:
@@ -505,6 +538,16 @@ def main() -> None:
                 last_command_accepted = False
                 last_command_status = "gello_input_lost"
                 node.fail_capture_initialization("GELLO 输入超时，请检查串口、松开扳机并按 q")
+            if (
+                gello
+                and node.gello_pending_delta
+                and time.monotonic() - node.gello_last_motion_sample > args.stale_after
+            ):
+                driver.stop_gello()
+                servo_stopped = True
+                last_command_accepted = False
+                last_command_status = "gello_delta_expired"
+                node.fail_capture_initialization("GELLO 增量逾时，跟随已停止，请重新初始化")
             with lock:
                 position = None if target.position is None else target.position.copy()
                 orientation = None if target.orientation_wxyz is None else target.orientation_wxyz.copy()
@@ -526,8 +569,7 @@ def main() -> None:
             pose_send_due = bool(
                 has_new_pose
                 and (
-                    (gello and node.gello_goal is not None)
-                    or (position is not None and orientation is not None)
+                    (gello and node.gello_pending_delta) or (position is not None and orientation is not None)
                 )
                 and now - pose_time <= args.stale_after
             )
@@ -540,9 +582,10 @@ def main() -> None:
                     last_send_started_monotonic_ns = time.monotonic_ns()
                     if gello:
                         try:
-                            limited_position, limited_orientation = driver.send_gello_joints(
-                                node.gello_goal, node.gello_period
+                            limited_position, limited_orientation = driver.send_gello_delta(
+                                node.gello_delta, node.gello_period
                             )
+                            node.gello_pending_delta = False
                         except RuntimeError as exc:
                             driver.stop_gello()
                             servo_stopped = True
@@ -550,7 +593,7 @@ def main() -> None:
                             last_command_status = "gello_command_rejected"
                             node.fail_capture_initialization(str(exc))
                             continue
-                        # GELLO requests joint angles. Only the limited TCP increment
+                        # GELLO requests joint increments. Only the limited TCP increment
                         # has a Cartesian representation in this input mode.
                         last_requested_delta_position = None
                         last_requested_delta_orientation = None
@@ -692,9 +735,10 @@ def main() -> None:
                         "teleop_source": node.teleop_source,
                         "gello_input_ready": node.gello_trigger_open
                         and now - node.gello_last_sample <= args.stale_after,
-                        "requested_gello_joints_rad": None
-                        if node.gello_goal is None
-                        else node.gello_goal.tolist(),
+                        "requested_gello_delta_rad": None
+                        if node.gello_delta is None
+                        else node.gello_delta.tolist(),
+                        "requested_gello_joints_rad": driver.gello_commanded_joints if gello else None,
                         "capture_init_seq": node.capture_init_seq,
                         "capture_init_state": node.capture_init_state,
                         "capture_init_error": node.capture_init_error,
