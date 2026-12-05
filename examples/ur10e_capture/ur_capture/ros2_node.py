@@ -90,8 +90,13 @@ def main() -> None:
     if not np.isfinite(gello_joint_gains).all() or np.any(gello_joint_gains <= 0):
         raise ValueError("GELLO 六轴增量倍率必须为正的有限值")
 
-    settle_gello_j6 = os.environ.get("GELLO_J6_SETTLE_REMAINDER") == "1"
-    gello_carry_deg = [float(os.environ.get(f"GELLO_J{i}_CARRY_DEG", "0")) for i in range(1, 7)]
+    gello_carry_disabled = os.environ.get("GELLO_DISABLE_CARRY") == "1"
+    settle_gello_j6 = not gello_carry_disabled and os.environ.get("GELLO_J6_SETTLE_REMAINDER") == "1"
+    gello_carry_deg = (
+        [0.0] * 6
+        if gello_carry_disabled
+        else [float(os.environ.get(f"GELLO_J{i}_CARRY_DEG", "0")) for i in range(1, 7)]
+    )
     if settle_gello_j6:
         gello_carry_deg[5] = 2.0
 
@@ -457,7 +462,9 @@ def main() -> None:
         if not driver.gello_speed_limit_enabled:
             node.get_logger().warn("GELLO 六轴软件限速已关闭，仅用于联调")
 
-        if settle_gello_j6:
+        if gello_carry_disabled:
+            node.get_logger().info("GELLO 六轴补角已关闭")
+        elif settle_gello_j6:
             node.get_logger().info("GELLO J6 短时补角已启用：最多 2°，窗口 250 ms")
 
         while rclpy.ok():
@@ -787,6 +794,7 @@ def main() -> None:
                         else node.gello_delta.tolist(),
                         "requested_gello_joints_rad": driver.gello_commanded_joints if gello else None,
                         "gello_settling": node.gello_settling if gello else False,
+                        "gello_carry_disabled": gello_carry_disabled if gello else None,
                         "gello_joint_gains": gello_joint_gains.tolist() if gello else None,
                         "gello_speed_limit_enabled": driver.gello_speed_limit_enabled if gello else None,
                         "gello_joint_speed_deg_s": np.rad2deg(driver.gello_joint_speed_rad_s).tolist()

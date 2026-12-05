@@ -29,6 +29,8 @@
 
 如需在独立联调时对比关闭软件限速的效果，用 `GELLO_DISABLE_SOFTWARE_SPEED_LIMIT=1 ./start_ur10e_backend.sh` 启动后端。该开关仅对本次后端进程生效。跟随误差、工作区和 UR 安全检查继续生效。
 
+六轴联动对比时，用 `GELLO_DISABLE_SOFTWARE_SPEED_LIMIT=1 GELLO_DISABLE_CARRY=1 ./start_ur10e_backend.sh` 临时关闭软件限速和补角。然后运行 `./start_gello_to_ur.sh --initialize`。该启动方式仍执行 3° 跟随误差、工作区和断流保护。
+
 单测 J6 的最终位移时，可给后端加 `GELLO_J6_SETTLE_REMAINDER=1`。停止转小臂后的 250 ms 内，后端只能在有效心跳上补发最多 2° 的剩余输入，每步最多 0.6°。3° 跟随误差和工作区保护继续生效。
 
 ## 控制与反馈

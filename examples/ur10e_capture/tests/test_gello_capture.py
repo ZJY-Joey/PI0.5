@@ -127,6 +127,7 @@ class GelloCaptureTests(unittest.TestCase):
         driver.send_gello_delta(delta, 1 / 30)
         np.testing.assert_allclose(np.rad2deg(control.servoJ.call_args.args[0]), [2, 3, -2, 2, -3, 2])
         self.assertEqual(driver.last_target_limit_reasons, ("GELLO joint tracking lead limited",))
+        np.testing.assert_array_equal(driver.gello_remaining_delta, np.zeros(6))
 
         control.servoJ.reset_mock()
         model.pose.return_value = np.array([-0.4, 0.0, 0.5, 0.0, 0.0, 0.0])
