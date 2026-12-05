@@ -25,7 +25,7 @@
 
 六轴联调时，启动 `./start_ur10e_backend.sh` 后运行 `./start_gello_to_ur.sh --initialize`。在 GELLO 命令后加 `--joint 1` 至 `--joint 6` 可单测对应的关节。单轴模式显示软件速度上限、GELLO 位移、下发指令、UR 实测位移和峰值速度，其余五轴和夹爪保持在初始化状态。
 
-六轴使用相同的跟随参数，角度倍率为 1.5，默认限速为 24°/s，按最长 34 ms 的采样间隔计算单次增量上限。每轴方向以 `gello.env` 中的校准符号为准，可以分别用 `GELLO_J1_MAX_DEG_S` 至 `GELLO_J6_MAX_DEG_S` 调整速度上限。
+六轴的角度倍率均为 1.5。J1–J5 默认限速为 24°/s，J6 为 30°/s。各轴按最长 34 ms 的采样间隔计算单次增量上限。每轴方向以 `gello.env` 中的校准符号为准，可以分别用 `GELLO_J1_MAX_DEG_S` 至 `GELLO_J6_MAX_DEG_S` 调整速度上限。
 
 ## 控制与反馈
 
