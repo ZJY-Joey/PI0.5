@@ -11,11 +11,15 @@ class GelloDriver(BaseDriver):
     _gello_kinematics = None
     gello_commanded_joints = None
 
-    def __init__(self, *args, gello_joint_speed_deg_s=(2.0,) * 6, **kwargs):
+    def __init__(self, *args, gello_joint_speed_deg_s=(2.0,) * 6, gello_joint_step_deg=(0.2,) * 6, **kwargs):
         speeds = np.asarray(gello_joint_speed_deg_s, dtype=float)
         if speeds.shape != (6,) or not np.isfinite(speeds).all() or np.any(speeds <= 0):
             raise ValueError("GELLO 六轴速度上限必须为正的有限值")
+        steps = np.asarray(gello_joint_step_deg, dtype=float)
+        if steps.shape != (6,) or not np.isfinite(steps).all() or np.any(steps <= 0):
+            raise ValueError("GELLO 六轴步长上限必须为正的有限值")
         self.gello_joint_speed_rad_s = np.deg2rad(speeds)
+        self.gello_joint_step_rad = np.deg2rad(steps)
         super().__init__(*args, **kwargs)
 
     def stop_gello(self):
@@ -51,8 +55,8 @@ class GelloDriver(BaseDriver):
         largest = np.max(np.abs(delta))
         if largest > np.deg2rad(15):
             raise RuntimeError("GELLO 单次增量超过 15°，请重新初始化")
-        # Keep the original 0.2° maximum command step even after a slow USB frame.
-        step_limits = np.minimum(self.gello_joint_speed_rad_s * min(dt, 0.10), np.deg2rad(0.2))
+        # Slow input samples still obey the per-axis maximum command step.
+        step_limits = np.minimum(self.gello_joint_speed_rad_s * min(dt, 0.10), self.gello_joint_step_rad)
         scale = 1.0 / max(1.0, np.max(np.abs(delta) / step_limits))
         # Referencing actual Q for every new increment would discard the part
         # of the previous accepted command the robot has yet to reach.
@@ -92,8 +96,10 @@ class GelloDriver(BaseDriver):
         self._current_target_pose = pose
         self.gello_commanded_joints = joints
         self._last_target_limit_reasons = []
-        if scale < 1:
+        if np.any(np.abs(delta) > self.gello_joint_speed_rad_s * min(dt, 0.10)):
             self._last_target_limit_reasons.append("GELLO joint speed limited")
+        if np.any(np.abs(delta) > self.gello_joint_step_rad):
+            self._last_target_limit_reasons.append("GELLO joint step limited")
         if np.any(limited_delta != scale * delta):
             self._last_target_limit_reasons.append("GELLO joint tracking lead limited")
         inverse_prior = rotvec_to_quat_wxyz(prior[3:])

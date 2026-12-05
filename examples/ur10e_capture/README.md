@@ -23,7 +23,7 @@
 
 启动 UR 后端后运行 `./start_gello_to_ur.sh --initialize`，可独立测试小臂和夹爪。该选项会在扳机松开后打开夹爪并移动 UR 到固定起点，启动前先清空路径。相机和录制器均可关闭。
 
-逐轴联调时，使用 `GELLO_J1_MAX_DEG_S=6 ./start_ur10e_backend.sh` 和 `./start_gello_to_ur.sh --initialize --joint 1`。联调终端显示该轴的软件速度上限、UR 实测位移和峰值速度。其余五轴和夹爪保持在初始化状态，单次关节命令的最大步长仍是 0.2°。各轴默认 2°/s，可分别用 `GELLO_J1_MAX_DEG_S` 至 `GELLO_J6_MAX_DEG_S` 指定。关节增量倍率在 `gello.env` 中配置，当前 J1 为 1.5，其余各轴默认为 1.0。
+逐轴联调时，使用 `GELLO_J1_MAX_DEG_S=6 ./start_ur10e_backend.sh` 和 `./start_gello_to_ur.sh --initialize --joint 1`。联调终端显示该轴的软件速度上限、UR 实测位移和峰值速度。其余五轴和夹爪保持在初始化状态。单次指令步长上限为 J1 的 0.27° 和其余各轴的 0.20°。各轴默认 2°/s，可分别用 `GELLO_J1_MAX_DEG_S` 至 `GELLO_J6_MAX_DEG_S` 指定。关节增量倍率在 `gello.env` 中配置，当前 J1 为 1.5，其余各轴默认为 1.0。
 
 ## 控制与反馈
 

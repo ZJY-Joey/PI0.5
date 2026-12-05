@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 import numpy as np
 
 from ur_capture.driver import GelloDriver
-from ur_capture.gello_capture import GelloDeltas
+from ur_capture.gello_capture import RADIANS_PER_TICK, GelloDeltas
 from ur_capture.gello_kinematics import GelloKinematics
 
 
@@ -62,6 +62,15 @@ class GelloCaptureTests(unittest.TestCase):
             driver.send_gello_delta([0.1, 0, 0, 0, 0, 0], 0.1)
         np.testing.assert_allclose(control.servoJ.call_args.args[0][0], 0.3 + np.deg2rad(1))
         self.assertIn("GELLO joint tracking lead limited", driver.last_target_limit_reasons)
+        driver.gello_commanded_joints = None
+        driver.gello_joint_step_rad = np.deg2rad([0.27, 0.2, 0.2, 0.2, 0.2, 0.2])
+        two_counts_at_gain = 2 * RADIANS_PER_TICK * 1.5
+        driver.send_gello_delta([two_counts_at_gain, 0, 0, 0, 0, 0], 0.10)
+        np.testing.assert_allclose(control.servoJ.call_args.args[0][0], 0.3 + two_counts_at_gain)
+        driver.gello_commanded_joints = None
+        driver.send_gello_delta([two_counts_at_gain, 0, 0, 0, 0, 0], 1 / 30)
+        np.testing.assert_allclose(control.servoJ.call_args.args[0][0], 0.3 + np.deg2rad(0.2))
+        self.assertIn("GELLO joint speed limited", driver.last_target_limit_reasons)
         control.servoJ.reset_mock()
         for unsafe in ([-0.45, 0.0, 0.5, 0.0, 0.0, 0.0], [-0.6, 0.0, 0.1, 0.0, 0.0, 0.0]):
             model.pose.return_value = np.asarray(unsafe)

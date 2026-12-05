@@ -323,6 +323,7 @@ def main() -> None:
         servo,
         gripper=gripper,
         gello_joint_speed_deg_s=[float(os.environ.get(f"GELLO_J{i}_MAX_DEG_S", "2")) for i in range(1, 7)],
+        gello_joint_step_deg=[float(os.environ.get(f"GELLO_J{i}_MAX_STEP_DEG", "0.2")) for i in range(1, 7)],
         check_safety_limits=not args.skip_robot_safety_check,
         max_tcp_x_m=args.max_tcp_x,
         max_downward_delta_m=(args.max_downward_delta if args.max_downward_delta > 0 else None),
