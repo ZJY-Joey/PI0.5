@@ -90,6 +90,11 @@ def main() -> None:
     if not np.isfinite(gello_joint_gains).all() or np.any(gello_joint_gains <= 0):
         raise ValueError("GELLO 六轴增量倍率必须为正的有限值")
 
+    settle_gello_j6 = os.environ.get("GELLO_J6_SETTLE_REMAINDER") == "1"
+    gello_carry_deg = [float(os.environ.get(f"GELLO_J{i}_CARRY_DEG", "0")) for i in range(1, 7)]
+    if settle_gello_j6:
+        gello_carry_deg[5] = 2.0
+
     target = LatestTarget()
     lock = threading.Lock()
 
@@ -102,6 +107,7 @@ def main() -> None:
             self.gello_signs = None
             self.gello_delta = None
             self.gello_pending_delta = False
+            self.gello_settling = False
             self.gello_sample_seq = -1
             self.gello_last_motion_sample = 0.0
             self.gello_since = 0.0
@@ -186,11 +192,26 @@ def main() -> None:
             if moving:
                 self.gello_delta = self.gello_signs * gello_joint_gains * ticks * RADIANS_PER_TICK
                 self.gello_pending_delta = True
+                self.gello_settling = False
                 self.gello_period = sampled - self.gello_last_motion_sample
                 self.gello_last_motion_sample = sampled
                 target.pose_seq += 1
             elif sequence == 0:
                 self.gello_last_motion_sample = sampled
+            elif (
+                settle_gello_j6
+                and not self.gello_pending_delta
+                and action_feedback.ready_for_command
+                and time.monotonic() - self.gello_last_motion_sample <= 0.25
+                and abs(driver.gello_remaining_delta[5]) > 1e-6
+            ):
+                # Only service the bounded wrist remainder on a fresh zero-motion sample.
+                self.gello_delta = np.zeros(6)
+                self.gello_delta[5] = driver.gello_remaining_delta[5]
+                self.gello_pending_delta = True
+                self.gello_settling = True
+                self.gello_period = sampled - target.pose_time
+                target.pose_seq += 1
             target.gripper_position = gripper
             target.pose_time = sampled
             self.teleop_gate.arm()
@@ -266,6 +287,7 @@ def main() -> None:
             self.teleop_gate.disarm()
             self.gello_delta = None
             self.gello_pending_delta = False
+            self.gello_settling = False
             self.gello_sample_seq = -1
             self.gello_last_motion_sample = 0.0
             with lock:
@@ -329,7 +351,7 @@ def main() -> None:
         gello_joint_max_lead_deg=[
             float(os.environ.get(f"GELLO_J{i}_MAX_LEAD_DEG", "1")) for i in range(1, 7)
         ],
-        gello_joint_carry_deg=[float(os.environ.get(f"GELLO_J{i}_CARRY_DEG", "0")) for i in range(1, 7)],
+        gello_joint_carry_deg=gello_carry_deg,
         gello_speed_limit_enabled=os.environ.get("GELLO_DISABLE_SOFTWARE_SPEED_LIMIT") != "1",
         check_safety_limits=not args.skip_robot_safety_check,
         max_tcp_x_m=args.max_tcp_x,
@@ -434,6 +456,9 @@ def main() -> None:
 
         if not driver.gello_speed_limit_enabled:
             node.get_logger().warn("GELLO 六轴软件限速已关闭，仅用于联调")
+
+        if settle_gello_j6:
+            node.get_logger().info("GELLO J6 短时补角已启用：最多 2°，窗口 250 ms")
 
         while rclpy.ok():
             control_tick_id += 1
@@ -601,7 +626,7 @@ def main() -> None:
                     if gello:
                         try:
                             limited_position, limited_orientation = driver.send_gello_delta(
-                                node.gello_delta, node.gello_period
+                                node.gello_delta, node.gello_period, settling=node.gello_settling
                             )
                             node.gello_pending_delta = False
                         except RuntimeError as exc:
@@ -761,6 +786,7 @@ def main() -> None:
                         if node.gello_delta is None
                         else node.gello_delta.tolist(),
                         "requested_gello_joints_rad": driver.gello_commanded_joints if gello else None,
+                        "gello_settling": node.gello_settling if gello else False,
                         "gello_joint_gains": gello_joint_gains.tolist() if gello else None,
                         "gello_speed_limit_enabled": driver.gello_speed_limit_enabled if gello else None,
                         "gello_joint_speed_deg_s": np.rad2deg(driver.gello_joint_speed_rad_s).tolist()

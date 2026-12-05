@@ -54,7 +54,7 @@ class GelloDriver(BaseDriver):
         model.verify(actual_joints, self._rtde_receive.getActualTCPPose())
         self._gello_kinematics = model
 
-    def send_gello_delta(self, delta, dt):
+    def send_gello_delta(self, delta, dt, *, settling=False):
         """Advance the RTDE setpoint once while bounding its lead over measured joints."""
         current = np.asarray(self._rtde_receive.getActualQ(), dtype=float)
         delta = np.asarray(delta, dtype=float)
@@ -73,13 +73,15 @@ class GelloDriver(BaseDriver):
             raise RuntimeError("GELLO 单次增量超过 15°，请重新初始化")
         # Retry a small clipped part only when the next input is still moving in
         # the same direction. A pause or reversal cancels that outstanding motion.
-        if dt <= 0.10:
+        if dt <= 0.10 and not settling:
             same_direction = delta * self.gello_remaining_delta > 0
             delta = delta + np.where(same_direction, self.gello_remaining_delta, 0)
         speed_scale = 1.0
-        if self.gello_speed_limit_enabled:
+        if self.gello_speed_limit_enabled or settling:
             # Cap elapsed time so that an idle period cannot buy a large first step.
             step_limits = self.gello_joint_speed_rad_s * np.minimum(dt, self.gello_joint_max_interval_s)
+            if settling:
+                step_limits = np.minimum(step_limits, np.deg2rad(0.6))
             speed_scale = 1.0 / max(1.0, np.max(np.abs(delta) / step_limits))
         rate_limited_delta = speed_scale * delta
         # Referencing actual Q for every new increment would discard the part
@@ -128,7 +130,9 @@ class GelloDriver(BaseDriver):
         )
         self._last_target_limit_reasons = []
         if speed_scale < 1:
-            self._last_target_limit_reasons.append("GELLO joint speed limited")
+            self._last_target_limit_reasons.append(
+                "GELLO J6 settle step limited" if settling else "GELLO joint speed limited"
+            )
         if np.any(limited_delta != rate_limited_delta):
             self._last_target_limit_reasons.append("GELLO joint tracking lead limited")
         inverse_prior = rotvec_to_quat_wxyz(prior[3:])

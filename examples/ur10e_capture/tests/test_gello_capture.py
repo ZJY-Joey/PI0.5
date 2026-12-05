@@ -133,3 +133,29 @@ class GelloCaptureTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             driver.send_gello_delta(-delta, 1 / 30)
         control.servoJ.assert_not_called()
+
+    def test_wrist_settling_sends_only_the_outstanding_angle_in_small_steps(self):
+        driver = GelloDriver(
+            "unused",
+            gello_joint_speed_deg_s=(24, 24, 24, 24, 24, 30),
+            gello_joint_max_lead_deg=(3,) * 6,
+            gello_joint_carry_deg=(1, 1, 1, 1, 1, 2),
+            gello_speed_limit_enabled=False,
+        )
+        driver._rtde_control = MagicMock()
+        receiver = driver._rtde_receive = MagicMock()
+        driver.enable()
+        receiver.getActualQ.return_value = [0.0] * 6
+        pose = np.array([-0.6, 0.0, 0.5, 0.0, 0.0, 0.0])
+        driver._current_target_pose = pose
+        driver._gello_kinematics = MagicMock()
+        driver._gello_kinematics.pose.return_value = pose
+
+        driver.send_gello_delta(np.deg2rad([0, 0, 0, 0, 0, 5]), 1 / 30)
+        np.testing.assert_allclose(np.rad2deg(driver.gello_commanded_joints), [0, 0, 0, 0, 0, 3])
+        np.testing.assert_allclose(np.rad2deg(driver.gello_remaining_delta), [0, 0, 0, 0, 0, 2])
+        for expected in (3.6, 4.2, 4.8, 5.0):
+            receiver.getActualQ.return_value = driver.gello_commanded_joints
+            driver.send_gello_delta(driver.gello_remaining_delta, 1 / 30, settling=True)
+            np.testing.assert_allclose(np.rad2deg(driver.gello_commanded_joints), [0, 0, 0, 0, 0, expected])
+        np.testing.assert_allclose(driver.gello_remaining_delta, 0, atol=1e-12)
