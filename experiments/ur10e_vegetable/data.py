@@ -13,7 +13,7 @@ from torch.utils.data import WeightedRandomSampler
 from torch.utils.data import default_collate
 
 
-def make_loader(root, draws, microbatch, seed, *, smoke):
+def make_loader(root, draws, microbatch, seed, *, smoke, skip=0):
     dataset = VegetableSamples(root, "train")
     counts = Counter()
     for ep in dataset.episodes:
@@ -25,7 +25,8 @@ def make_loader(root, draws, microbatch, seed, *, smoke):
     )
     generator = torch.Generator().manual_seed(seed)
     sampler = WeightedRandomSampler(weights, draws, replacement=True, generator=generator)
-    return DataLoader(dataset, batch_size=microbatch, sampler=sampler, collate_fn=default_collate)
+    indices = list(sampler)[skip:]
+    return DataLoader(dataset, batch_size=microbatch, sampler=indices, collate_fn=default_collate, generator=generator)
 
 
 def model_inputs(batch, tokenizer: PaligemmaTokenizer, config, device):
