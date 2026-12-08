@@ -146,6 +146,26 @@ def get_model_parameters(model):
     )
 
 
+def load_pretrained_weights(model, path):
+    """Strictly load converted weights before restoring the training precision of each tensor."""
+    floating_dtypes = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32}
+    with safetensors.safe_open(path, framework="pt") as checkpoint:
+        keys = checkpoint.keys()
+        checkpoint_dtypes = {key: floating_dtypes.get(checkpoint.get_slice(key).get_dtype()) for key in keys}
+
+    changed = []
+    try:
+        for key, tensor in model.state_dict(keep_vars=True).items():
+            dtype = checkpoint_dtypes.get(key)
+            if dtype is not None and tensor.is_floating_point() and tensor.dtype != dtype:
+                changed.append((tensor, tensor.dtype))
+                tensor.data = tensor.data.to(dtype=dtype)
+        safetensors.torch.load_model(model, path, strict=True)
+    finally:
+        for tensor, dtype in changed:
+            tensor.data = tensor.data.to(dtype=dtype)
+
+
 def save_checkpoint(model, optimizer, global_step, config, is_main, data_config):
     """Save a checkpoint with model state, optimizer state, and metadata."""
     if not is_main:
@@ -448,9 +468,8 @@ def train_loop(config: _config.TrainConfig):
         logging.info(f"Loading weights from: {config.pytorch_weight_path}")
 
         model_path = os.path.join(config.pytorch_weight_path, "model.safetensors")
-        safetensors.torch.load_model(
-            (model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model), model_path
-        )
+        model_to_load = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+        load_pretrained_weights(model_to_load, model_path)
         logging.info(f"Loaded PyTorch weights from {config.pytorch_weight_path}")
 
     # Optimizer + learning rate schedule from config
