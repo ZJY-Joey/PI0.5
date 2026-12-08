@@ -1,4 +1,8 @@
-# UR10e 蔬菜入篮训练样本
+# UR10e 蔬菜入篮 · 旧三阶段 LoRA / Full
+
+本页记录此前三阶段真机测试中未能抓住目标物体的 LoRA / Full 权重所用的旧数据准备和训练流程。`prepare_on_myk.sh` 生成旧的 `vegetable_v21_h10`，供旧训练入口使用。
+
+后续新训练统一使用 OpenPI 的官方 LeRobot 加载器。第一阶段 50 条固定布局轨迹的导出、归一化和训练命令见[新 Stage 1 Action Expert 入口](../../experiments/ur10e_vegetable/README.md#第一阶段固定布局-action-expert)。
 
 原始轨迹保存在项目 OSS 的 `data/pi_recording/training_raw`。处理结果位于同一项目的 `data/pi_recording/lerobot/vegetable_v21_h10`。任务语言统一为 `Place the vegetable in the basket.`。第三阶段的苹果是干扰物。
 

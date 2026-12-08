@@ -4,6 +4,8 @@
 
 `pi05_ur10e_vegetable_stage1_action_expert` 使用第一阶段场景组 0、1、2 的 50 条合格轨迹。录制频率由 LeRobot 元信息提供。使用 OpenPI 默认的 50 步动作窗口、图像增强、全局 batch 32 和 AdamW，仅训练动作专家、动作投影和时间 MLP。首轮 2,000 次更新，确认闭环效果后可续训到总计 4,000 步，学习率沿用同一条默认曲线。执行端自行决定每次使用多少步。
 
+后续新训练统一使用 OpenPI 的官方 LeRobot 加载器。
+
 在 myk 激活已有环境后，从 OpenPI 仓库根目录运行：
 
 ```bash
@@ -30,7 +32,9 @@ python scripts/train_pytorch.py "$stage1_config" --exp-name stage1-50 \
 
 第一阶段的新训练集合并了部分旧验证和测试轨迹。闭环验证使用新采的固定布局回合。该配置的推理接口接收固定相机 `image`、腕部相机 `wrist_image` 和未归一化的 7 维 `state`。输入 TCP 旋转向量先用 `contract.pose_on_home_branch` 对齐训练集的姿态分支。策略输出反归一化后的 7 维绝对 TCP 与夹爪动作。
 
-## 三阶段 LoRA 与全参实验
+## 旧三阶段 LoRA / Full
+
+下文是此前真机测试中未能抓住目标物体的 LoRA / Full 权重所用的旧训练入口。旧数据准备脚本 `prepare_on_myk.sh` 生成 `vegetable_v21_h10`。新训练使用上面的 Stage 1 流程。
 
 这两组实验共用 `examples/ur10e_vegetable/samples.py` 的训练窗口和状态编码，从三个阶段等概率抽取有效窗口。验证和测试轨迹留出。每个样本包含 10 个绝对动作。
 

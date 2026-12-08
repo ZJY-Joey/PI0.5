@@ -13,6 +13,7 @@ import time
 import mujoco
 import numpy as np
 from run_basket import BasketScene
+from run_basket import checkpoint_norm_stats_path
 from run_basket import load_policy
 from run_basket import rollout
 
@@ -96,6 +97,9 @@ def main():
     root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--weights", type=Path, required=True, help="parent of the three PyTorch exports")
+    parser.add_argument(
+        "--action-expert-checkpoint", type=Path, help="use a Stage 1 checkpoint step directory for action_expert"
+    )
     parser.add_argument("--base", type=Path, default=root / "checkpoints/pretrained/pi05_base")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--models", nargs="+", choices=MODELS, default=MODELS)
@@ -117,6 +121,8 @@ def main():
         parser.error("each model may be selected once")
     weights = args.weights.resolve()
     checkpoints = {model: weights / model for model in MODELS[:-1]}
+    if args.action_expert_checkpoint is not None:
+        checkpoints["action_expert"] = args.action_expert_checkpoint.resolve()
     checkpoints["pi05_base"] = args.base.resolve()
     # Evaluate the pretrained network in the same seven-dimensional basket action space.
     base_stats = checkpoints["full"]
@@ -125,7 +131,7 @@ def main():
         expected = (
             (checkpoint / "params", base_stats / "norm_stats.json")
             if model == "pi05_base"
-            else (checkpoint / "model.safetensors", checkpoint / "norm_stats.json")
+            else (checkpoint / "model.safetensors", checkpoint_norm_stats_path(checkpoint))
         )
         for path in expected:
             if not path.exists():

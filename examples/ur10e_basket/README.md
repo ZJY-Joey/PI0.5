@@ -48,9 +48,11 @@ MUJOCO_GL=egl XLA_PYTHON_CLIENT_PREALLOCATE=false \
   --out "examples/ur10e_basket/runs/full-photo-$(date +%Y%m%d-%H%M%S)"
 ```
 
-将 `full` 换成 `action_expert` 或 `lora_qv` 可以测对应的权重。每轮使用新的输出目录。输入为双路 RGB、UR 基坐标系下的实测 TCP 位姿和夹爪开合度，提示词沿用数据中的 `Place the vege in the basket.`。输出为基坐标系下的**绝对** TCP XYZ（米）、旋转向量（弧度）和夹爪开合度（+1 开，−1 闭）。脚本用对应权重目录内的 `norm_stats.json` 做分位数归一化和反归一化，再通过逆运动学和关节伺服在 30 Hz 下执行。
+将 `full` 换成旧的 `action_expert` 或 `lora_qv` 导出目录，可以测对应的旧权重。评测[新 Stage 1 权重](../../experiments/ur10e_vegetable/README.md#第一阶段固定布局-action-expert)时，将 `--checkpoint` 指向具体步数目录，例如 `<stage1_checkpoints>/pi05_ur10e_vegetable_stage1_action_expert/stage1-50/2000`，并使用 `--stage 1 --scene-seed 42` 测固定位置场景。脚本自动用 Stage 1 训练配置和 checkpoint 自带的 `assets/vegetable_stage1_50/train/norm_stats.json` 加载策略。每轮使用新的输出目录。
 
-默认执行 360 帧（12 秒），每 8 帧重新推理，动作块长度 50 帧，状态进入 π0.5 的 token 序列。动作块长度和状态 token 设置默认采用 π0.5 Base 的模型配置。微调导出目录仅包含权重与统计文件，若训练配置有差异，可用 `--horizon` 或 `--no-tokenized-state` 对齐。
+输入为双路 RGB、UR 基坐标系下的实测 TCP 位姿和夹爪开合度。Stage 1 使用训练配置中的提示词和 TCP 旋转向量分支，旧导出沿用原来的输入处理和顶层 `norm_stats.json`。策略输出为基坐标系下的**绝对** TCP XYZ（米）、旋转向量（弧度）和夹爪开合度（+1 开，−1 闭），再通过逆运动学和关节伺服在 30 Hz 下执行。
+
+默认执行 360 帧（12 秒），每 8 帧重新推理。Stage 1 使用训练时的 50 步动作块和状态 token。旧导出可用 `--horizon` 或 `--no-tokenized-state` 对齐各自的训练设置。
 
 - `rollout.mp4` 左侧为固定相机，右侧为腕部相机。
 - `trace.npz` 包含状态、动作块、执行动作、伺服目标、IK 残差和接触轨迹。
@@ -67,6 +69,8 @@ MUJOCO_GL=egl XLA_PYTHON_CLIENT_PREALLOCATE=false OMP_NUM_THREADS=4 \
 ```
 
 默认每阶段随机生成 50 个场景。`full`、`action_expert`、`lora_qv` 和 `pi05_base` 使用相同的摆位种子与推理噪声种子，共 600 轮。π0.5 Base 通过本地 JAX checkpoint 加载，并使用 `full/norm_stats.json` 接入同一套篮子任务接口，作为零样本基线。可用 `--base` 指定其他本地 Base checkpoint。
+
+要在批量评测中使用新训练的 Stage 1 权重，用 `--action-expert-checkpoint <步数目录>` 指定 `action_expert` 的 checkpoint。
 
 `protocol.json` 记录运行参数和每轮种子。每轮写入 `result.json` 与 `trace.npz`。每阶段保留第一轮视频，`--videos-per-stage` 可调整。`summary.csv` 随进度更新，分别汇总抓起和放入篮子的计数及比例。用相同参数和输出目录重新运行即可继续未完成的轮次。
 

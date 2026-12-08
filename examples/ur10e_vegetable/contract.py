@@ -1,24 +1,17 @@
 """Vegetable task: shared observation, rotation and sample contracts for training and deployment."""
-from pathlib import Path
-import io
+
 import json
+from pathlib import Path
+
 import numpy as np
 from PIL import Image
+
+from openpi.shared.ur10e_pose import pose_on_home_branch
 
 FPS = 30
 HORIZON = 10
 CAMERAS = {"image": "opst_cam", "wrist_image": "wrist_cam"}
-ROTATION_REFERENCE = np.array([np.pi / np.sqrt(2), np.pi / np.sqrt(2), 0.])
 TASK = "Place the vegetable in the basket."
-
-def pose_on_home_branch(values):
-    x = np.array(values, dtype=np.float64, copy=True)
-    v = x[..., 3:6]
-    theta = np.linalg.norm(v, axis=-1, keepdims=True)
-    direction = v / np.maximum(theta, 1e-12)
-    turns = np.rint(((direction @ ROTATION_REFERENCE)[..., None] - theta) / (2 * np.pi))
-    x[..., 3:6] = v + 2 * np.pi * turns * direction
-    return x.astype(np.float32)
 
 def rgb224(img):
     if not isinstance(img, Image.Image):

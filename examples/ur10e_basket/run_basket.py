@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 from contextlib import nullcontext
+from dataclasses import replace
 import json
 from pathlib import Path
 import secrets
@@ -26,6 +27,8 @@ WIDTH, HEIGHT = 640, 480
 CAMERAS = ("opst_cam", "wrist_cam")
 ARM_JOINTS = ("shoulder_pan", "shoulder_lift", "elbow", "wrist_1", "wrist_2", "wrist_3")
 STABLE_FRAMES = 15
+STAGE1_CONFIG = "pi05_ur10e_vegetable_stage1_action_expert"
+STAGE1_STATS = Path("assets/vegetable_stage1_50/train/norm_stats.json")
 
 
 class BasketScene:
@@ -192,6 +195,21 @@ def preview(scene, output, viewer):
                 time.sleep(1 / FPS)
 
 
+def checkpoint_norm_stats_path(checkpoint: Path) -> Path:
+    stage1 = checkpoint / STAGE1_STATS
+    return stage1 if stage1.is_file() else checkpoint / "norm_stats.json"
+
+
+def _stage1_observation(data: dict) -> dict:
+    from openpi.shared.ur10e_pose import pose_on_home_branch  # noqa: PLC0415 - preview does not require OpenPI
+
+    return {
+        "image": data["observation/image"],
+        "wrist_image": data["observation/wrist_image"],
+        "state": pose_on_home_branch(data["observation/state"]),
+    }
+
+
 def load_policy(checkpoint, horizon, device, tokenized_state, *, norm_stats_dir=None):
     from openpi import transforms
     from openpi.models import pi0_config
@@ -208,6 +226,21 @@ def load_policy(checkpoint, horizon, device, tokenized_state, *, norm_stats_dir=
             raise RuntimeError("CUDA is unavailable. Specify --device cpu to run on CPU.")
     elif norm_stats_dir is None or not (checkpoint / "params").is_dir():
         raise FileNotFoundError(weights)
+
+    stats_path = checkpoint_norm_stats_path(checkpoint)
+    if norm_stats_dir is None and stats_path == checkpoint / STAGE1_STATS:
+        train = config.get_config(STAGE1_CONFIG)
+        model = replace(train.model, pytorch_compile_mode=None)
+        if horizon != model.action_horizon or tokenized_state != model.discrete_state_input:
+            raise ValueError("Stage 1 evaluation requires the training configuration's horizon and state tokenization")
+        policy = create_trained_policy(
+            replace(train, model=model),
+            checkpoint,
+            repack_transforms=transforms.Group(inputs=[_stage1_observation]),
+            pytorch_device=device,
+        )
+        return policy, (model.action_horizon, model.action_dim)
+
     model = pi0_config.Pi0Config(
         pi05=True, action_horizon=horizon, pytorch_compile_mode=None, discrete_state_input=tokenized_state
     )
@@ -365,7 +398,7 @@ def rollout(scene, args, noise_shape=None, replay=None, *, save_video=True, quie
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--checkpoint", type=Path, help="directory containing model.safetensors and norm_stats.json")
+    mode.add_argument("--checkpoint", type=Path, help="Stage 1 checkpoint step directory or legacy weight export")
     mode.add_argument("--replay", type=Path, help="raw episode directory for an absolute TCP action replay")
     mode.add_argument("--viewer", action="store_true", help="display the initial scene interactively")
     parser.add_argument("--out", type=Path, help="output directory")
