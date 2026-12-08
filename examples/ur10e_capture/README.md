@@ -1,6 +1,6 @@
 # UR10e 与 GELLO 数据采集
 
-此目录位于 pi0.5 的 OpenPI 仓库。本机可以通过 `/media/changan/RTL9210C/VLA/pi05/datasets/ur10e_capture` 访问。启动入口使用 `feature/gello-teleop` 工作区里的相机服务、UR 后端、标定和存储配置，默认路径是 `$HOME/code/teleopration-gello`。其他安装路径可通过 `TELEOP_ROOT` 指定。
+此目录位于 pi0.5 的 OpenPI 仓库。本机可以通过 `/media/changan/RTL9210C/VLA/pi05/datasets/ur10e_capture` 访问。启动入口复用 `feature/gello-teleop` 工作区里的相机服务、UR 基础驱动、标定和存储配置，默认路径是 `$HOME/code/teleopration-gello`。其他安装路径可通过 `TELEOP_ROOT` 指定。
 
 ## 启动
 
@@ -16,7 +16,7 @@
 默认任务为把黄色长方块放进槽盒，训练指令是 `Put the yellow rectangular block into the tray.`。采集默认沿用存储配置，可用 `--data-root /media/changan/RTL9210C/pi_recording` 指定数据根目录，原始 episode 在其 `training_raw/` 下。
 
 1. **现在拿起 GELLO**，摆到舒服的起手姿态，松开扳机并保持静止。确认夹爪未持物、UR 回程路径清空，再在采集终端按 `q`。UR 可以在 GELLO 尚未启动时先回位。进入等待状态后，接入 GELLO 并松开扳机，后端将小臂当前姿态记为零点。GELLO 终端显示 `初始化=ready` 后可以按 `r`。
-2. 显示可录制后按 `r`，等出现 `phase=active` 再开始操作。空格停止，`s/f/d` 分别表示成功、失败、丢弃。每条开始前重新按 `q`。
+2. 显示可录制后按 `r`，起点校验和预录期间保持扳机松开。看到“episode 开始”后再操作，此时首个有效录制帧和对应记录已写入，GELLO 开始跟随。按空格停止跟随并开始后录。`s/f/d` 分别表示成功、失败、丢弃。每条开始前重新按 `q`。
 3. `x` 退出采集。停止遥操作请在 GELLO 终端按 Ctrl+C。重启 GELLO 输入后需要重新初始化.
 
 ## 只测试跟随

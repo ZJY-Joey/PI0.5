@@ -1,11 +1,32 @@
+import socket
 import unittest
 from unittest.mock import MagicMock
 
 import numpy as np
-
 from ur_capture.driver import GelloDriver
-from ur_capture.gello_capture import RADIANS_PER_TICK, GelloDeltas
+from ur_capture.gello_capture import RADIANS_PER_TICK
+from ur_capture.gello_capture import GelloDeltas
 from ur_capture.gello_kinematics import GelloKinematics
+from ur_capture.recording_gate import RecordingGate
+
+
+class RecordingGateTests(unittest.TestCase):
+    def test_enables_only_when_ready_and_closes_after_disconnect(self):
+        gate = RecordingGate()
+        self.addCleanup(gate.close)
+
+        with socket.socket(socket.AF_UNIX) as recorder:
+            recorder.settimeout(1.0)
+            recorder.connect("\0" + gate.name)
+            self.assertFalse(gate.poll(ready=False))
+            self.assertIsNone(gate.enabled_since)
+            self.assertFalse(gate.poll(ready=True))
+            self.assertEqual(recorder.recv(1), b"1")
+            self.assertIsNotNone(gate.enabled_since)
+
+        self.assertTrue(gate.poll(ready=True))
+        self.assertIsNone(gate.enabled_since)
+        self.assertFalse(gate.poll(ready=True))
 
 
 class GelloCaptureTests(unittest.TestCase):

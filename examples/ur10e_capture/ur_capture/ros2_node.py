@@ -7,34 +7,32 @@ import time
 from typing import Optional
 
 import numpy as np
-from teleop_ur10e_rtde.driver import RobotiqGripperConfig, RtdeServoConfig
+from teleop_ur10e_rtde.driver import RobotiqGripperConfig
+from teleop_ur10e_rtde.driver import RtdeServoConfig
 from teleop_ur10e_rtde.execution_feedback import AppliedActionFeedbackTracker
-from teleop_ur10e_rtde.math_utils import (
-    quat_angle_rad_wxyz,
-    quat_wxyz_to_rotvec,
-    rotvec_to_quat_wxyz,
-)
-from teleop_ur10e_rtde.ros2_node import (
-    LatestTarget,
-    TeleopGate,
-    parse_args,
-)
+from teleop_ur10e_rtde.math_utils import quat_angle_rad_wxyz
+from teleop_ur10e_rtde.math_utils import quat_wxyz_to_rotvec
+from teleop_ur10e_rtde.math_utils import rotvec_to_quat_wxyz
+from teleop_ur10e_rtde.ros2_node import LatestTarget
+from teleop_ur10e_rtde.ros2_node import TeleopGate
+from teleop_ur10e_rtde.ros2_node import parse_args
 
 from ur_capture.driver import GelloDriver
-from ur_capture.gello_capture import (
-    GELLO_DELTA_TOPIC,
-    GELLO_QUEUE_DEPTH,
-    MAX_DELTA_TICKS,
-    RADIANS_PER_TICK,
-    trigger_closure,
-)
+from ur_capture.gello_capture import GELLO_DELTA_TOPIC
+from ur_capture.gello_capture import GELLO_QUEUE_DEPTH
+from ur_capture.gello_capture import MAX_DELTA_TICKS
+from ur_capture.gello_capture import RADIANS_PER_TICK
+from ur_capture.gello_capture import trigger_closure
+from ur_capture.recording_gate import RecordingGate
 
 
 def _require_ros2():
     try:
-        import rclpy
         from geometry_msgs.msg import PoseStamped
-        from std_msgs.msg import Float32, Int64MultiArray, String
+        import rclpy
+        from std_msgs.msg import Float32
+        from std_msgs.msg import Int64MultiArray
+        from std_msgs.msg import String
         from std_srvs.srv import Trigger
     except ImportError as exc:
         raise RuntimeError(
@@ -109,6 +107,8 @@ def main() -> None:
             self.teleop_gate = TeleopGate()
             self.capture_init_requested = False
             self.teleop_source = "avp"
+            self.recording_gate = None
+            self.recording_requested = False
             self.gello_signs = None
             self.gello_delta = None
             self.gello_pending_delta = False
@@ -144,12 +144,18 @@ def main() -> None:
                 self.create_service(
                     Trigger, args.capture_init_service + "_Gello", self._on_gello_init_request
                 )
+                self.create_service(
+                    Trigger, args.capture_init_service + "_Gello_Record", self._on_record_init_request
+                )
                 self.create_subscription(
                     Int64MultiArray, GELLO_DELTA_TOPIC, self._on_gello_sample, GELLO_QUEUE_DEPTH
                 )
 
         def _on_gello_init_request(self, request, response):
             return self._on_capture_init_request(request, response, source="gello")
+
+        def _on_record_init_request(self, request, response):
+            return self._on_capture_init_request(request, response, source="gello", recording=True)
 
         def _on_gello_sample(self, message):
             data = message.data
@@ -205,6 +211,15 @@ def main() -> None:
                     return
 
             self.gello_sample_seq = sequence
+            if self.recording_gate is not None:
+                enabled = self.recording_gate.enabled_since
+                # Each delta spans two samples. Drop the interval crossing activation too.
+                if enabled is None or target.pose_time < enabled:
+                    self.gello_last_motion_sample = sampled
+                    target.pose_time = sampled
+                    self.teleop_gate.arm()  # Report a valid zero to the existing start-pose validator.
+                    self.capture_init_state = "ready"
+                    return
             if moving:
                 self.gello_delta = self.gello_signs * gello_joint_gains * ticks * RADIANS_PER_TICK
                 self.gello_pending_delta = True
@@ -233,12 +248,13 @@ def main() -> None:
             self.teleop_gate.arm()
             self.capture_init_state = "ready"
 
-        def _on_capture_init_request(self, request, response, source="avp"):
+        def _on_capture_init_request(self, request, response, *, source="avp", recording=False):
             del request
             if self.capture_init_requested or self.capture_init_state == "moving":
                 response.success = False
                 response.message = f"capture initialization busy: {self.capture_init_state}"
                 return response
+            self.recording_requested = recording
             self.capture_init_requested = True
             response.success = True
             self.teleop_source = source
@@ -300,6 +316,9 @@ def main() -> None:
                 target.gripper_time = time.monotonic()
 
         def disarm_for_initialization(self) -> None:
+            if self.recording_gate is not None:
+                self.recording_gate.close()
+                self.recording_gate = None
             self.teleop_gate.disarm()
             self.gello_delta = None
             self.gello_pending_delta = False
@@ -561,6 +580,8 @@ def main() -> None:
                         if not np.isin(signs, [-1, 1]).all():
                             raise ValueError("请配置已验证的 GELLO_J1_SIGN 到 GELLO_J6_SIGN")
                         driver.prepare_gello(result["actual_q_after"])
+                        if node.recording_requested:
+                            node.recording_gate = RecordingGate()
                         node.gello_signs = signs
                         node.gello_since = time.monotonic()
                         node.capture_init_state = "waiting_for_leader"
@@ -604,6 +625,20 @@ def main() -> None:
                 last_command_accepted = False
                 last_command_status = "gello_delta_expired"
                 node.fail_capture_initialization("GELLO 增量逾时，跟随已停止，请重新初始化")
+            if node.recording_gate is not None and node.recording_gate.poll(
+                ready=(
+                    node.capture_init_state == "ready"
+                    and node.gello_trigger_open
+                    and time.monotonic() - target.pose_time <= args.stale_after
+                )
+            ):
+                driver.stop_gello()
+                servo_stopped = True
+                node.gello_delta = None
+                node.gello_pending_delta = False
+                node.gello_settling = False
+                target.gripper_position = None
+                last_pose_seq = target.pose_seq
             with lock:
                 position = None if target.position is None else target.position.copy()
                 orientation = None if target.orientation_wxyz is None else target.orientation_wxyz.copy()
@@ -793,6 +828,7 @@ def main() -> None:
                         "command_status": last_command_status,
                         "teleop_armed": node.teleop_gate.armed,
                         "teleop_source": node.teleop_source,
+                        "gello_recording_gate": node.recording_gate.name if node.recording_gate else None,
                         "gello_input_ready": node.gello_trigger_open
                         and now - node.gello_last_sample <= args.stale_after,
                         "requested_gello_delta_rad": None
@@ -859,6 +895,8 @@ def main() -> None:
         driver.emergency_stop()
         driver.disconnect()
         if node is not None:
+            if node.recording_gate is not None:
+                node.recording_gate.close()
             node.destroy_node()
         if rclpy_started and rclpy.ok():
             rclpy.shutdown()

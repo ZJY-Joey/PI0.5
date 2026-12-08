@@ -2,16 +2,14 @@ from __future__ import annotations
 
 import argparse
 import os
+from pathlib import Path
 import threading
 import time
-from pathlib import Path
 
-from teleoperation.cli.collect_training_session import (
-    TelemetryMonitor,
-    _read_menu_key,
-    _run_episode,
-    capture_initialization_ready,
-)
+from teleoperation.cli.collect_training_session import TelemetryMonitor
+from teleoperation.cli.collect_training_session import _read_menu_key
+from teleoperation.cli.collect_training_session import _run_episode
+from teleoperation.cli.collect_training_session import capture_initialization_ready
 
 
 class GelloHomingMonitor(TelemetryMonitor):
@@ -56,6 +54,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("task", help="Task label shared by episodes in this session.")
     parser.add_argument("object_name", help="Object/category label shared by episodes.")
+    parser.add_argument("--prompt", help="Natural-language task instruction for training.")
     parser.add_argument("--teleop", choices=("avp", "gello"), default="avp")
     parser.add_argument("--session", default="")
     parser.add_argument("--init-service", default="Initialize_Capture")
@@ -86,7 +85,7 @@ def main() -> None:
     node = rclpy.create_node(f"teleoperation_collect_{os.getpid()}")
     monitor = GelloHomingMonitor() if args.teleop == "gello" else TelemetryMonitor()
     node.create_subscription(String, args.telemetry_topic, monitor.update, 100)
-    service = args.init_service + ("_Gello" if args.teleop == "gello" else "")
+    service = args.init_service + ("_Gello_Record" if args.teleop == "gello" else "")
     init_client = node.create_client(Trigger, service)
     spin_thread = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
     episode_count = 0
@@ -139,6 +138,9 @@ def main() -> None:
                     except (RuntimeError, TimeoutError) as exc:
                         print(f"初始化未完成：{exc}", flush=True)
                     else:
+                        if args.teleop == "gello" and not initialized.get("gello_recording_gate"):
+                            print("当前是独立跟随模式。请重新按 q 进入采集模式。", flush=True)
+                            continue
                         prepared_epoch = initialized["capture_init_seq"]
                         if initialized["capture_init_state"] != "waiting_for_leader":
                             print("已有初始化已完成，可以按 r 录制。", flush=True)
@@ -196,6 +198,7 @@ def main() -> None:
                     or not capture_initialization_ready(latest)
                     or latest.get("capture_init_seq") != prepared_epoch
                     or latest.get("teleop_source", "avp") != args.teleop
+                    or (args.teleop == "gello" and not latest.get("gello_recording_gate"))
                 ):
                     print("拒绝录制：请先按 q 完成初始化。", flush=True)
                     continue
@@ -211,8 +214,9 @@ def main() -> None:
                     "--expected-capture-seq",
                     str(prepared_epoch),
                 ]
+                if args.prompt:
+                    command += ["--prompt", args.prompt]
                 prepared_epoch = None
-                print("episode 开始；操作完成后按空格停止。", flush=True)
                 returncode = _run_episode(repo_root, command, environment)
                 if returncode == 0:
                     episode_count += 1

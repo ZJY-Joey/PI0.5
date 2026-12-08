@@ -1,33 +1,32 @@
 from __future__ import annotations
 
 import argparse
+import os
+from pathlib import Path
+import select
 import shutil
 import subprocess
+import sys
 import threading
 import time
-from pathlib import Path
-from typing import Optional
 
-from teleoperation.capture.camera_service import (
-    CAMERA_SERVICE_SCHEMA_VERSION,
-    DEFAULT_CAMERA_SERVICE_AUTHKEY,
-    DEFAULT_CAMERA_SERVICE_HOST,
-    DEFAULT_CAMERA_SERVICE_PORT,
-    CameraServiceClient,
-    validate_camera_service_contract,
-)
-from teleoperation.capture.episode import EpisodeRecord, RawEpisodeWriter
-from teleoperation.cli.record_training_episode import (
-    SingleKeyReader,
-    _load_calibration,
-    _prompt_outcome,
-    _validate_capture_start_state,
-    _validate_color_controls,
-)
-from teleoperation.ros2.training_telemetry import (
-    TrainingTelemetryBuffer,
-    make_training_telemetry_node,
-)
+from teleoperation.capture.camera_service import CAMERA_SERVICE_SCHEMA_VERSION
+from teleoperation.capture.camera_service import DEFAULT_CAMERA_SERVICE_AUTHKEY
+from teleoperation.capture.camera_service import DEFAULT_CAMERA_SERVICE_HOST
+from teleoperation.capture.camera_service import DEFAULT_CAMERA_SERVICE_PORT
+from teleoperation.capture.camera_service import CameraServiceClient
+from teleoperation.capture.camera_service import validate_camera_service_contract
+from teleoperation.capture.episode import EpisodeRecord
+from teleoperation.capture.episode import RawEpisodeWriter
+from teleoperation.cli.record_training_episode import SingleKeyReader
+from teleoperation.cli.record_training_episode import _load_calibration
+from teleoperation.cli.record_training_episode import _prompt_outcome
+from teleoperation.cli.record_training_episode import _validate_capture_start_state
+from teleoperation.cli.record_training_episode import _validate_color_controls
+from teleoperation.ros2.training_telemetry import TrainingTelemetryBuffer
+from teleoperation.ros2.training_telemetry import make_training_telemetry_node
+
+from ur_capture.recording_gate import start_following
 
 
 def parse_args() -> argparse.Namespace:
@@ -66,6 +65,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-root", default="recordings/training_raw")
     parser.add_argument("--episode-name", default=None)
     parser.add_argument("--task", required=True, help="Task label, e.g. moving_lemon_pick.")
+    parser.add_argument("--prompt", help="Natural-language task instruction for training.")
     parser.add_argument("--operator", required=True, help="Operator identifier.")
     parser.add_argument("--object", dest="object_name", required=True, help="Object/category label.")
     parser.add_argument("--session", default="", help="Collection session identifier.")
@@ -150,6 +150,18 @@ def _git_revision() -> dict[str, object]:
         return {"revision": "unknown", "dirty": None}
 
 
+def _read_recording_line(fd: int, *, wait: bool) -> bool:
+    """Read one control line without buffering the collector's next command."""
+    if not wait and not select.select([fd], [], [], 0.0)[0]:
+        return False
+    while True:
+        byte = os.read(fd, 1)
+        if byte == b"\n":
+            return True
+        if not byte:
+            raise EOFError("录制控制输入已关闭")
+
+
 def main() -> None:
     args = parse_args()
     if args.training_contract_fps is None:
@@ -206,12 +218,14 @@ def main() -> None:
         port=args.camera_service_port,
         authkey=args.camera_service_authkey,
     )
+    gate_name = None
+    follow_connection = None
     camera_description = None
     writer = None
     final_path = None
     report = None
-    stop_requested = threading.Event()
-    stop_input_thread = None
+    stop_requested = False
+    stop_input_fd = None
     active_key_reader = None
     try:
         camera_client.connect(timeout_sec=args.camera_service_connect_timeout)
@@ -278,6 +292,10 @@ def main() -> None:
                 joint_tolerance_rad=args.start_joint_tolerance_rad,
                 gripper_open_min=args.start_gripper_open_min,
             )
+            if capture_state.get("teleop_source") == "gello":
+                gate_name = capture_state.get("gello_recording_gate")
+                if not gate_name:
+                    raise RuntimeError("GELLO 采集后端未就绪，请重启新版 UR 后端并用 collect 按 q")
         print("Using persistent dual D435 camera service...")
         camera_client.latest_pair()
 
@@ -290,6 +308,7 @@ def main() -> None:
             ),
             "eligible_for_training_export": not is_mock,
             "task": args.task,
+            **({"prompt": args.prompt} if args.prompt else {}),
             "operator": args.operator,
             "object": args.object_name,
             "session": args.session,
@@ -368,47 +387,62 @@ def main() -> None:
             shutil.copy2(source, calibration_directory / f"{camera_name}.json")
 
         if args.single_key_control:
-            print("Robot/cameras ready. Episode starts now; press Space to stop.")
+            print("起点与相机检查完成。准备预录。", flush=True)
             active_key_reader = SingleKeyReader()
             active_key_reader.__enter__()
         else:
-            input("Robot/cameras ready. Press Enter to begin pre-roll: ")
+            print("Robot/cameras ready. Press Enter to begin pre-roll: ", end="", flush=True)
+            _read_recording_line(sys.stdin.fileno(), wait=True)
         active_start = time.monotonic() + args.pre_roll_sec
+        active_start_ns = int(active_start * 1e9)
         # The camera service remains live while the prompt is displayed. Start
         # this episode from the next service pair without reopening either D435.
         initial_pair_sequence = camera_client.latest_pair().pair_sequence
         if args.duration <= 0 and not args.single_key_control:
-
-            def wait_for_stop() -> None:
-                input("Recording. Press Enter to stop the active episode: ")
-                stop_requested.set()
-
-            stop_input_thread = threading.Thread(target=wait_for_stop, daemon=True)
-            stop_input_thread.start()
+            print("Recording. Press Enter to stop the active episode: ", end="", flush=True)
+            stop_input_fd = sys.stdin.fileno()
         else:
             print(
                 f"Recording pre-roll={args.pre_roll_sec:.2f}s, active={args.duration:.2f}s, "
                 f"post-roll={args.post_roll_sec:.2f}s"
             )
 
+        announced = False
+        first_active_frame = None
         frame_index = 0
         last_pair_sequence = initial_pair_sequence
-        active_stop: Optional[float] = active_start + args.duration if args.duration > 0 else None
-        post_stop: Optional[float] = None
+        active_stop = active_start + args.duration if args.duration > 0 else None
+        post_stop = None
         last_status = time.monotonic()
         while True:
             now = time.monotonic()
             if active_key_reader is not None:
                 key = active_key_reader.read(timeout_sec=0.0)
                 if key == " ":
-                    stop_requested.set()
+                    stop_requested = True
+            if stop_input_fd is not None and not stop_requested:
+                stop_requested = _read_recording_line(stop_input_fd, wait=False)
             if active_stop is not None and now >= active_stop:
-                stop_requested.set()
-            if stop_requested.is_set() and post_stop is None:
+                stop_requested = True
+            if stop_requested and post_stop is None:
+                if follow_connection is not None:
+                    follow_connection.close()
+                    follow_connection = None
                 post_stop = now + args.post_roll_sec
                 print(f"Active episode stopped; recording {args.post_roll_sec:.2f}s post-roll.")
             if post_stop is not None and now >= post_stop:
                 break
+            if (
+                not announced
+                and not stop_requested
+                and first_active_frame is not None
+                and writer.written_count > first_active_frame
+            ):
+                # The writer advances this counter after both PNGs and the record are written.
+                if gate_name:
+                    follow_connection = start_following(gate_name)
+                announced = True
+                print("episode 开始。操作完成后按空格停止。", flush=True)
             pair = camera_client.wait_next_pair(last_pair_sequence, timeout_sec=3.0)
             if pair.pair_sequence != last_pair_sequence + 1:
                 raise RuntimeError(
@@ -435,6 +469,11 @@ def main() -> None:
                 or telemetry.payload.get("teleop_source", "avp") != metadata["teleop_source"]
             ):
                 raise RuntimeError("录制期间遥操作输入中断或机械臂被重新初始化")
+            if first_active_frame is None and not stop_requested and opst_frame.capture_monotonic_ns >= active_start_ns:
+                age_ns = opst_frame.capture_monotonic_ns - telemetry.sample_monotonic_ns
+                if gate_name and age_ns > args.max_telemetry_age_ms * 1e6:
+                    raise RuntimeError("首个录制帧的遥测已过期。请重新初始化后再录制。")
+                first_active_frame = frame_index
             writer.append(
                 EpisodeRecord(
                     frame_index=frame_index,
@@ -446,7 +485,7 @@ def main() -> None:
             )
             frame_index += 1
             if now - last_status >= 1.0:
-                phase = "pre-roll" if now < active_start else ("post-roll" if post_stop else "active")
+                phase = "post-roll" if post_stop is not None else "active" if announced else "pre-roll"
                 print(
                     f"phase={phase} frames={frame_index} writer_pending={writer.pending_records} "
                     f"telemetry_parse_errors={telemetry_buffer.parse_errors}",
@@ -454,11 +493,16 @@ def main() -> None:
                 )
                 last_status = now
     except BaseException as exc:
+        if follow_connection is not None:
+            follow_connection.close()
+            follow_connection = None
         if writer is not None:
             interrupted_path = writer.abort(f"{type(exc).__name__}: {exc}")
             print(f"Interrupted; partial episode remains recoverable at {interrupted_path}.")
         raise
     finally:
+        if follow_connection is not None:
+            follow_connection.close()
         if active_key_reader is not None:
             active_key_reader.close()
         camera_client.close()
