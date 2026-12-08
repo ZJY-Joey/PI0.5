@@ -20,6 +20,7 @@ import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
+import openpi.policies.ur10e_vegetable_policy as ur10e_vegetable_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
@@ -466,6 +467,21 @@ class LeRobotDROIDDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class LeRobotUr10eVegetableDataConfig(DataConfigFactory):
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            prompt_from_task=True,
+            data_transforms=_transforms.Group(
+                inputs=[ur10e_vegetable_policy.VegetableInputs()],
+                outputs=[ur10e_vegetable_policy.VegetableOutputs()],
+            ),
+            model_transforms=ModelTransformFactory(default_prompt=ur10e_vegetable_policy.PROMPT)(model_config),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class TrainConfig:
     # Name of the config. Must be unique. Will be used to reference this config.
     name: tyro.conf.Suppress[str]
@@ -487,6 +503,9 @@ class TrainConfig:
 
     # Precision for PyTorch training.
     pytorch_training_precision: Literal["bfloat16", "float32"] = "bfloat16"
+
+    # For PyTorch π0.5, train the action expert, action projections, and time conditioning only.
+    pytorch_train_action_expert_only: tyro.conf.Suppress[bool] = False
 
     lr_schedule: _optimizer.LRScheduleConfig = dataclasses.field(default_factory=_optimizer.CosineDecaySchedule)
     optimizer: _optimizer.OptimizerConfig = dataclasses.field(default_factory=_optimizer.AdamW)
@@ -512,6 +531,8 @@ class TrainConfig:
     num_workers: int = 2
     # Number of train steps (batches) to run.
     num_train_steps: int = 30_000
+    # Optional absolute step ceiling for a run that can be extended with --resume.
+    max_train_steps: tyro.conf.Suppress[int | None] = None
 
     # How often (in steps) to log training metrics.
     log_interval: int = 100
@@ -557,10 +578,20 @@ class TrainConfig:
     def __post_init__(self) -> None:
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
+        if self.max_train_steps is not None and not 0 < self.num_train_steps <= self.max_train_steps:
+            raise ValueError(f"num_train_steps must be between 1 and {self.max_train_steps}")
 
 
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
+    TrainConfig(
+        name="pi05_ur10e_vegetable_stage1_action_expert",
+        model=pi0_config.Pi0Config(pi05=True),
+        data=LeRobotUr10eVegetableDataConfig(repo_id="vegetable_stage1_50/train"),
+        pytorch_train_action_expert_only=True,
+        num_train_steps=2_000,
+        max_train_steps=4_000,
+    ),
     #
     # Inference Aloha configs.
     #

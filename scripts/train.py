@@ -192,6 +192,8 @@ def train_step(
 
 
 def main(config: _config.TrainConfig):
+    if config.pytorch_train_action_expert_only:
+        raise ValueError("This action-expert configuration requires scripts/train_pytorch.py")
     init_logging()
     logging.info(f"Running on: {platform.node()}")
 

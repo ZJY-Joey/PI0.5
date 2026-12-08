@@ -1,4 +1,4 @@
-"""Shared training budget and the three UR10e adaptation strategies."""
+"""Shared training budget for the UR10e LoRA and full-model strategies."""
 
 from dataclasses import dataclass
 
@@ -11,7 +11,6 @@ class Experiment:
 
 
 CONFIGS = {
-    "action_expert": Experiment(5e-5),
     "lora_qv": Experiment(1e-4, rank=16, alpha=16),
     "full": Experiment(2e-5),
 }

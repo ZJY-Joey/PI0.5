@@ -124,6 +124,20 @@ class PI0Pytorch(nn.Module):
         except ImportError:
             raise ValueError(msg) from None
 
+    def train_action_expert_only(self) -> None:
+        """Keep the π0.5 vision-language backbone fixed during fine-tuning."""
+        if not self.pi05:
+            raise ValueError("This action-expert fine-tuning configuration requires π0.5")
+        self.requires_grad_(requires_grad=False)
+        for module in (
+            self.paligemma_with_expert.gemma_expert.model,
+            self.action_in_proj,
+            self.action_out_proj,
+            self.time_mlp_in,
+            self.time_mlp_out,
+        ):
+            module.requires_grad_(requires_grad=True)
+
     def gradient_checkpointing_enable(self):
         """Enable gradient checkpointing for memory optimization."""
         self.gradient_checkpointing_enabled = True

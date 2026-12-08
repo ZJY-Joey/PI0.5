@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 from PIL import Image
 from scipy.spatial.transform import Rotation
 from lerobot.common.datasets.utils import DEFAULT_FEATURES, create_empty_dataset_info, get_hf_features_from_features
-from contract import CAMERAS, FPS, HORIZON, TASK, pose_on_home_branch, rgb224
+from contract import CAMERAS, FPS, TASK, pose_on_home_branch, rgb224
 
 def put_json(p, value):
     p.write_text(json.dumps(value,indent=2,allow_nan=False)+"\n")
@@ -49,11 +49,12 @@ def encode_pair(args):
         images[field]=(im,{"bytes":encoded.getvalue(),"path":None})
     return images
 
-def main(raw,out,manifest):
+def main(raw, out, manifest, *, splits=("train", "val", "test"), write_norm_stats=True):
     out.mkdir(parents=True,exist_ok=True)
     if (out/"COMPLETE").exists():raise FileExistsError(out/"COMPLETE")
     spec=json.loads(manifest.read_text())
-    assert (spec["fps"],spec["horizon"],spec["task"])==(FPS,HORIZON,TASK)
+    horizon = spec["horizon"]
+    assert (spec["fps"], spec["task"]) == (FPS, TASK) and horizon > 0
     accepted=[r for r in spec["episodes"] if "split" in r]
     assert len({r["episode"] for r in accepted})==len(accepted)
     groups={r["scene_group"]:r["split"] for r in accepted}
@@ -64,8 +65,8 @@ def main(raw,out,manifest):
     features={**DEFAULT_FEATURES,"state":vec,"actions":vec,**{k:image for k in CAMERAS}}
     schema=get_hf_features_from_features(features).arrow_schema
     states=[]; actions=[]; summary={}; max_jumps=[0.,0.]
-    for split in ("train","val","test"):
-        subset=[r for r in accepted if r["split"]==split]
+    for split in splits:
+        subset = [row for row in accepted if row["split"] == split]
         meta=out/split/"meta";data=out/split/"data/chunk-000"
         meta.mkdir(parents=True,exist_ok=True);data.mkdir(parents=True,exist_ok=True)
         index=0; episodes=[]; ep_stats=[]; starts=[]
@@ -77,14 +78,15 @@ def main(raw,out,manifest):
                 rows=[json.loads(l) for l in (d/"records.jsonl").read_text().splitlines()]
                 assert len(rows)==entry["n"]
                 rows=rows[entry["start"]:entry["stop"]]
-                n=len(rows); assert n>=HORIZON and not entry["gaps"]
+                n = len(rows)
+                assert n >= horizon and not entry["gaps"]
                 telemetry=[r["telemetry"] for r in rows]
                 s=np.array([[*t["actual_tcp_pose_rotvec"],t["gripper_actual_open_positive"]] for t in telemetry])
                 a=np.array([t["control.observed_action"]["action"] for t in telemetry])
                 raw_s,raw_a=s,a
                 s,a=pose_on_home_branch(s),pose_on_home_branch(a)
                 max_jumps=np.maximum(max_jumps,np.maximum(check_rotations(raw_s,s),check_rotations(raw_a,a))).tolist()
-                count=n-HORIZON+1
+                count = n - horizon + 1
                 cols={"state":s,"actions":a,"index":np.arange(index,index+n),"timestamp":np.arange(n,dtype=np.float32)/FPS,
                       "frame_index":np.arange(n),"episode_index":np.full(n,idx),"task_index":np.zeros(n,np.int64)}
                 estats={k:stats(v) for k,v in cols.items()}
@@ -109,10 +111,10 @@ def main(raw,out,manifest):
                 episodes.append({"episode_index":idx,"tasks":[TASK],"length":n})
                 starts.append(dict(episode_index=idx,raw_episode=d.name,scene_group=entry["scene_group"],
                                    stage=entry["stage"],global_start=index,valid_starts=count,raw_first=entry["start"],raw_stop=entry["stop"]))
-                if split=="train":
+                if split == "train" and write_norm_stats:
                     states.append(s[:count])
-                    # Match exactly the actions visible to the policy across all eligible ten-step windows.
-                    actions.append(np.stack([a[k:k+count] for k in range(HORIZON)],axis=1).reshape(-1,7))
+                    # Match the actions visible across all complete training windows.
+                    actions.append(np.stack([a[k : k + count] for k in range(horizon)], axis=1).reshape(-1, 7))
                 index+=n
                 print(split,idx+1,len(subset),d.name,flush=True)
         info=create_empty_dataset_info("v2.1",FPS,"ur10e",features,False)
@@ -120,7 +122,11 @@ def main(raw,out,manifest):
         put_json(meta/"info.json",info);jsonlines(meta/"episodes.jsonl",episodes);jsonlines(meta/"episodes_stats.jsonl",ep_stats)
         jsonlines(meta/"tasks.jsonl",[{"task_index":0,"task":TASK}]);put_json(meta/"full_windows.json",starts)
         summary[split]={"episodes":len(subset),"frames":index,"starts":sum(r["valid_starts"] for r in starts)}
-    put_json(out/"norm_stats.json",{"norm_stats":{"state":normstats(np.concatenate(states)),"actions":normstats(np.concatenate(actions))}})
+    if write_norm_stats:
+        put_json(
+            out / "norm_stats.json",
+            {"norm_stats": {"state": normstats(np.concatenate(states)), "actions": normstats(np.concatenate(actions))}},
+        )
     put_json(out/"summary.json",{"splits":summary,"max_rotvec_step_before_after_rad":max_jumps,
                                 "manifest_sha256":hashlib.sha256(manifest.read_bytes()).hexdigest()})
     (out/"episode_manifest.json").write_bytes(manifest.read_bytes())
