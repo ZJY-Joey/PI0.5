@@ -1,0 +1,63 @@
+<mujoco model="UR10e vegetable basket">
+  <include file="../ur10e_slot/ur10e.xml"/>
+  <option timestep=".001" integrator="implicitfast">
+    <flag multiccd="enable"/>
+  </option>
+  <statistic center="-.54 .04 .28" extent="1.5"/>
+  <visual>
+    <headlight ambient=".48 .48 .48" diffuse=".40 .40 .40" specular=".10 .10 .10"/>
+    <global offwidth="640" offheight="480"/>
+    <map znear=".004"/>
+  </visual>
+  <default>
+    <!-- The arm include is shared with the slot scene. Its placeholder tool is replaced. -->
+    <default class="pad">
+      <geom type="box" size=".012 .003 .022"/>
+    </default>
+    <default class="basket">
+      <geom type="box" rgba=".93 .92 .87 1" friction=".51 .003 .0001"/>
+    </default>
+  </default>
+  <asset>
+    <texture name="grid" type="2d" builtin="flat" mark="edge" width="64" height="64"
+             rgb1=".31 .31 .30" rgb2=".31 .31 .30" markrgb=".72 .72 .71"/>
+    <material name="grid" texture="grid" texrepeat="38 33" texuniform="false" specular=".03"/>
+  </asset>
+  <worldbody>
+    <light pos="-.75 -.30 1.5" dir=".12 .12 -1" diffuse=".49 .49 .48" directional="true"/>
+    <light pos="-1.0 .42 1.0" dir=".5 -.1 -1" diffuse=".36 .36 .38" directional="true" castshadow="false"/>
+    <geom name="floor" type="plane" pos="0 0 -.76" size="3 3 .1" rgba=".17 .16 .15 1"/>
+    <geom name="tabletop" type="box" pos="-.583 .005 -.012" size=".567 .49 .026"
+          material="grid" friction=".68 .005 .0001"/>
+    <geom name="leg_near_left" type="box" pos="-1.07 .425 -.393" size=".033 .033 .367" rgba=".18 .19 .20 1"/>
+    <geom name="leg_near_right" type="box" pos="-1.07 -.415 -.393" size=".033 .033 .367" rgba=".18 .19 .20 1"/>
+    <geom name="leg_far_left" type="box" pos=".090 .425 -.393" size=".033 .033 .367" rgba=".18 .19 .20 1"/>
+    <geom name="leg_far_right" type="box" pos=".090 -.415 -.393" size=".033 .033 .367" rgba=".18 .19 .20 1"/>
+    <geom name="robot_plinth" type="box" pos=".015 0 -.031" size=".16 .49 .029" rgba=".31 .32 .33 1"/>
+    <geom name="curtain_back" type="box" pos=".17 0 .54" size=".015 .75 .57"
+          rgba=".047 .051 .061 1" contype="0" conaffinity="0"/>
+    <geom name="curtain_side" type="box" pos="-.50 -.53 .54" size=".69 .013 .57"
+          rgba=".036 .039 .050 1" contype="0" conaffinity="0"/>
+    <body name="work_area" pos="-.56 .015 .20"/>
+    <camera name="overview" pos="-1.47 .72 .91" mode="targetbody" target="work_area" fovy="49"/>
+    <camera name="opst_cam" pos="-1.2461253 .0892591 .6147099"
+            xyaxes="-.03504839 -.99924253 .01691109 .68485814 -.01169091 .72858263"
+            resolution="640 480" sensorsize="6.4 4.8" focalpixel="606.45 605.90" principalpixel="-3.53 9.35"/>
+    <body name="basket" pos="-.695 -.035 .014" childclass="basket">
+      <geom name="basket_floor" pos="0 0 .003" size=".110 .080 .003"/>
+    </body>
+    <body name="bok_choy" pos="-.755 .155 .038">
+      <freejoint name="bok_choy_free"/>
+      <geom name="stem_collision" type="box" size=".028 .017 .018" mass=".057"
+            rgba="0 0 0 0" friction="1.25 .008 .0004" condim="4"/>
+      <geom name="leaf_collision" type="ellipsoid" pos=".052 .001 -.008" size=".059 .048 .016"
+            mass=".036" rgba="0 0 0 0" friction="1.05 .005 .0003" condim="4"/>
+    </body>
+    <body name="apple" pos="-.863 .003 .049">
+      <freejoint/>
+      <geom name="apple_collision" type="ellipsoid" size=".036 .035 .035" mass=".13" rgba="0 0 0 0"/>
+      <geom type="capsule" fromto="0 0 .028 .008 .002 .047" size=".002" mass="0"
+            rgba=".24 .13 .045 1" contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+</mujoco>
