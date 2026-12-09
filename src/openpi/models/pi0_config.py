@@ -34,6 +34,12 @@ class Pi0Config(_model.BaseModelConfig):
 
     pytorch_compile_mode: str | None = "max-autotune"
 
+    # Training-time Real-Time Chunking (arXiv:2512.05964) settings.
+    rtc_training_max_delay: int = 0
+    rtc_training_zero_delay_prob: float = 0.2
+    # If set, compute flow-matching loss only on the first `action_loss_dim` dimensions.
+    action_loss_dim: int | None = None
+
     def __post_init__(self):
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
@@ -46,6 +52,18 @@ class Pi0Config(_model.BaseModelConfig):
                 "max-autotune",
                 "max-autotune-no-cudagraphs",
             ]
+        if not 0 <= self.rtc_training_max_delay < self.action_horizon:
+            raise ValueError(
+                f"rtc_training_max_delay ({self.rtc_training_max_delay}) must be in [0, {self.action_horizon})"
+            )
+        if not 0.0 <= self.rtc_training_zero_delay_prob <= 1.0:
+            raise ValueError(
+                f"rtc_training_zero_delay_prob ({self.rtc_training_zero_delay_prob}) must be in [0.0, 1.0]"
+            )
+        if self.rtc_training_max_delay > 0 and not self.pi05:
+            raise ValueError("Training-time RTC requires pi05=True")
+        if self.action_loss_dim is not None and not 0 < self.action_loss_dim <= self.action_dim:
+            raise ValueError(f"action_loss_dim ({self.action_loss_dim}) must be in (0, {self.action_dim}]")
 
     @property
     @override

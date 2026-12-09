@@ -592,6 +592,35 @@ _CONFIGS = [
         num_train_steps=2_000,
         max_train_steps=4_000,
     ),
+    TrainConfig(
+        name="pi05_ur10e_vegetable_all157_action_expert_rtc",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            rtc_training_max_delay=15,
+            rtc_training_zero_delay_prob=0.2,
+            action_loss_dim=7,
+        ),
+        data=LeRobotUr10eVegetableDataConfig(repo_id="vegetable_all157_h50/train"),
+        pytorch_train_action_expert_only=True,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=2.5e-5,
+            decay_steps=20_000,
+            decay_lr=2.5e-6,
+        ),
+        num_train_steps=20_000,
+        max_train_steps=20_000,
+        save_interval=5_000,
+        keep_period=5_000,
+        policy_metadata={
+            "action_horizon": 50,
+            "execution_horizon": 20,
+            "rtc_lead_steps": 10,
+            "rtc_denoise_steps": 6,
+            "rtc_training_max_delay": 15,
+            "rtc_training_zero_delay_prob": 0.2,
+        },
+    ),
     #
     # Inference Aloha configs.
     #

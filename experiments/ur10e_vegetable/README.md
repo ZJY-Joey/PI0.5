@@ -1,5 +1,26 @@
 # π0.5 · UR10e 蔬菜入篮
 
+## 全量 157 条轨迹 Action Expert + 训练时 RTC
+
+`pi05_ur10e_vegetable_all157_action_expert_rtc` 沿用 Stage 1 Action Expert 的架构、30 Hz 50 步动作块、全局 batch 32、AdamW 与仅微调动作专家策略，并将数据扩展到三个阶段的全部 157 条合格轨迹（Stage 1: 51、Stage 2: 54、Stage 3: 52），同时启用训练时 RTC（arXiv:2512.05964）：
+
+- 延迟采样：20% 概率 $d=0$，80% 概率 $d \sim \mathrm{Uniform}\{1, \dots, 15\}$；前 $d$ 步固定为干净前缀动作且 per-token 时间步 $t_i=0$，后缀 $i \ge d$ 正常加噪并仅在有效 7 维动作上计算 Masked MSE 损失。
+- 训练预算：20,000 步余弦衰减（warmup 1,000、peak lr `2.5e-5`、end lr `2.5e-6`），每 5,000 步保存检查点，归档 **10,000 / 15,000 / 20,000** 三份权重与归一化统计。
+- 部署默认约定：50 步预测、20 步执行、提前 10 步触发异步推理、6 步去噪（`sample_actions(..., num_steps=6, prefix_actions=..., prefix_delay=d)`）。
+
+```bash
+export HF_LEROBOT_HOME="$PI05_STORAGE/data/pi_recording/lerobot"
+cfg=pi05_ur10e_vegetable_all157_action_expert_rtc
+base_weights="$PI05_STORAGE/cache/openpi/openpi-assets/checkpoints/pi05_base_torch"
+
+python examples/ur10e_vegetable/prepare_all157.py \
+  --raw "$PI05_STORAGE/data/pi_recording/training_raw" \
+  --output "$HF_LEROBOT_HOME/vegetable_all157_h50"
+python scripts/compute_norm_stats.py --config-name "$cfg"
+torchrun --standalone --nnodes=1 --nproc_per_node=4 scripts/train_pytorch.py "$cfg" \
+  --exp-name all157-rtc --pytorch-weight-path "$base_weights" --no-wandb-enabled
+```
+
 ## 第一阶段固定布局 Action Expert
 
 `pi05_ur10e_vegetable_stage1_action_expert` 使用第一阶段场景组 0、1、2 的 50 条合格轨迹。录制频率由 LeRobot 元信息提供。使用 OpenPI 默认的 50 步动作窗口、图像增强、全局 batch 32 和 AdamW，仅训练动作专家、动作投影和时间 MLP。首轮 2,000 次更新，确认闭环效果后可续训到总计 4,000 步，学习率沿用同一条默认曲线。执行端自行决定每次使用多少步。

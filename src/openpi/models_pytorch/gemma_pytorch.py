@@ -8,6 +8,31 @@ from transformers.models.auto import CONFIG_MAPPING
 from transformers.models.gemma import modeling_gemma
 
 
+def _ensure_per_token_adarms_support() -> None:
+    """Ensure installed transformers GemmaRMSNorm supports 3D per-token adaRMS conditioning."""
+    rmsnorm_cls = modeling_gemma.GemmaRMSNorm
+    if getattr(rmsnorm_cls, "_supports_per_token_adarms", False):
+        return
+
+    def _forward_with_per_token_cond(self, x, cond=None):
+        dtype = x.dtype
+        normed_inputs = self._norm(x)
+        if cond is None or self.dense is None:
+            normed_inputs = normed_inputs * (1.0 + self.weight.float())
+            return normed_inputs.to(dtype), None
+        if cond.shape[-1] != self.cond_dim:
+            raise ValueError(f"Expected cond dimension {self.cond_dim}, got {cond.shape[-1]}")
+        modulation = self.dense(cond)
+        if x.ndim == 3 and modulation.ndim == 2:
+            modulation = modulation.unsqueeze(1)
+        scale, shift, gate = torch.chunk(modulation, 3, dim=-1)
+        normed_inputs = normed_inputs * (1 + scale.to(torch.float32)) + shift.to(torch.float32)
+        return normed_inputs.to(dtype), gate.to(dtype)
+
+    rmsnorm_cls.forward = _forward_with_per_token_cond
+    rmsnorm_cls._supports_per_token_adarms = True  # noqa: SLF001
+
+
 class PaliGemmaWithExpertModel(nn.Module):
     def __init__(
         self,
@@ -19,6 +44,8 @@ class PaliGemmaWithExpertModel(nn.Module):
         if use_adarms is None:
             use_adarms = [False, False]
         super().__init__()
+        if any(use_adarms):
+            _ensure_per_token_adarms_support()
 
         vlm_config_hf = CONFIG_MAPPING["paligemma"]()
         vlm_config_hf._vocab_size = 257152  # noqa: SLF001

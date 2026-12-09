@@ -29,8 +29,8 @@ def create_sinusoidal_pos_embedding(
     if dimension % 2 != 0:
         raise ValueError(f"dimension ({dimension}) must be divisible by 2")
 
-    if time.ndim != 1:
-        raise ValueError("The time tensor is expected to be of shape `(batch_size, )`.")
+    if time.ndim not in (1, 2):
+        raise ValueError("The time tensor is expected to be of shape `(batch_size,)` or `(batch_size, horizon)`.")
 
     dtype = get_safe_dtype(torch.float64, device.type)
     fraction = torch.linspace(0.0, 1.0, dimension // 2, dtype=dtype, device=device)
@@ -38,8 +38,8 @@ def create_sinusoidal_pos_embedding(
 
     # Compute the outer product
     scaling_factor = 1.0 / period * 2 * math.pi
-    sin_input = scaling_factor[None, :] * time[:, None]
-    return torch.cat([torch.sin(sin_input), torch.cos(sin_input)], dim=1)
+    sin_input = scaling_factor * time[..., None]
+    return torch.cat([torch.sin(sin_input), torch.cos(sin_input)], dim=-1)
 
 
 def sample_beta(alpha, beta, bsize, device):
@@ -198,6 +198,15 @@ class PI0Pytorch(nn.Module):
         time = time_beta * 0.999 + 0.001
         return time.to(dtype=torch.float32, device=device)
 
+    def sample_rtc_delay(self, bsize: int, device: torch.device) -> Tensor:
+        """Sample per-sample prefix delay d for training-time RTC (arXiv:2512.05964)."""
+        max_delay = self.config.rtc_training_max_delay
+        if max_delay <= 0:
+            return torch.zeros((bsize,), dtype=torch.long, device=device)
+        delays = torch.randint(1, max_delay + 1, (bsize,), device=device)
+        zero_mask = torch.rand((bsize,), device=device) < self.config.rtc_training_zero_delay_prob
+        return torch.where(zero_mask, torch.zeros_like(delays), delays)
+
     def embed_prefix(
         self, images, img_masks, lang_tokens, lang_masks
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -328,8 +337,8 @@ class PI0Pytorch(nn.Module):
 
         return embs, pad_masks, att_masks, adarms_cond
 
-    def forward(self, observation, actions, noise=None, time=None) -> Tensor:
-        """Do a full training forward pass and compute the loss (batch_size x num_steps x num_motors)"""
+    def forward(self, observation, actions, noise=None, time=None, delay=None) -> Tensor:
+        """Do a full training forward pass and compute the loss."""
         images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=True)
 
         if noise is None:
@@ -338,12 +347,34 @@ class PI0Pytorch(nn.Module):
         if time is None:
             time = self.sample_time(actions.shape[0], actions.device)
 
-        time_expanded = time[:, None, None]
+        bsize, horizon = actions.shape[:2]
+        use_rtc = self.config.rtc_training_max_delay > 0 or delay is not None
+        if use_rtc:
+            if not self.pi05:
+                raise ValueError("Training-time RTC requires pi05=True")
+            if delay is None:
+                delay = self.sample_rtc_delay(bsize, actions.device)
+            else:
+                delay = delay.to(device=actions.device, dtype=torch.long)
+            step_idx = torch.arange(horizon, device=actions.device)[None, :]
+            prefix_mask = step_idx < delay[:, None]
+            token_time = torch.where(
+                prefix_mask,
+                torch.zeros((bsize, horizon), dtype=time.dtype, device=actions.device),
+                time[:, None].expand(bsize, horizon),
+            )
+            time_expanded = token_time[:, :, None]
+            embed_time = token_time
+        else:
+            prefix_mask = None
+            time_expanded = time[:, None, None]
+            embed_time = time
+
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
-        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(state, x_t, time)
+        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(state, x_t, embed_time)
         if (
             self.paligemma_with_expert.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
             == torch.bfloat16
@@ -385,10 +416,25 @@ class PI0Pytorch(nn.Module):
 
         v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
 
-        return F.mse_loss(u_t, v_t, reduction="none")
+        losses = F.mse_loss(u_t, v_t, reduction="none")
+        if self.config.action_loss_dim is not None:
+            losses = losses[..., : self.config.action_loss_dim]
+        if prefix_mask is not None:
+            postfix_mask = (~prefix_mask).to(dtype=losses.dtype)
+            denom = (postfix_mask.sum(dim=1) * losses.shape[-1]).clamp_min(1.0)
+            return (losses * postfix_mask[:, :, None]).sum(dim=(1, 2)) / denom
+        return losses
 
     @torch.no_grad()
-    def sample_actions(self, device, observation, noise=None, num_steps=10) -> Tensor:
+    def sample_actions(
+        self,
+        device,
+        observation,
+        noise=None,
+        num_steps=10,
+        prefix_actions=None,
+        prefix_delay: int = 0,
+    ) -> Tensor:
         """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
         bsize = observation.state.shape[0]
         if noise is None:
@@ -417,9 +463,34 @@ class PI0Pytorch(nn.Module):
         dt = torch.tensor(dt, dtype=torch.float32, device=device)
 
         x_t = noise
+        use_prefix_rtc = prefix_actions is not None and prefix_delay > 0
+        if use_prefix_rtc:
+            if not self.pi05:
+                raise ValueError("Trained-RTC prefix conditioning requires pi05=True")
+            prefix_len = min(int(prefix_delay), self.config.action_horizon)
+            prefix_tensor = torch.as_tensor(prefix_actions, dtype=torch.float32, device=device)
+            if prefix_tensor.ndim == 2:
+                prefix_tensor = prefix_tensor[None, ...]
+            prefix_chunk = torch.zeros_like(x_t)
+            prefix_chunk[:, :prefix_len, : prefix_tensor.shape[-1]] = prefix_tensor[:, :prefix_len]
+            prefix_mask = (torch.arange(self.config.action_horizon, device=device)[None, :] < prefix_len).expand(
+                bsize, -1
+            )
+            x_t = torch.where(prefix_mask[:, :, None], prefix_chunk, x_t)
+        else:
+            prefix_chunk = None
+            prefix_mask = None
+
         time = torch.tensor(1.0, dtype=torch.float32, device=device)
         while time >= -dt / 2:
-            expanded_time = time.expand(bsize)
+            if prefix_mask is not None:
+                expanded_time = torch.where(
+                    prefix_mask,
+                    torch.zeros((bsize, self.config.action_horizon), dtype=torch.float32, device=device),
+                    time.expand(bsize, self.config.action_horizon),
+                )
+            else:
+                expanded_time = time.expand(bsize)
             v_t = self.denoise_step(
                 state,
                 prefix_pad_masks,
@@ -430,6 +501,8 @@ class PI0Pytorch(nn.Module):
 
             # Euler step - use new tensor assignment instead of in-place operation
             x_t = x_t + dt * v_t
+            if prefix_mask is not None:
+                x_t = torch.where(prefix_mask[:, :, None], prefix_chunk, x_t)
             time += dt
         return x_t
 
