@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import secrets
+from dataclasses import replace
 import threading
 import time
 from typing import Optional
@@ -11,6 +14,7 @@ from teleop_ur10e_rtde.driver import RobotiqGripperConfig
 from teleop_ur10e_rtde.driver import RtdeServoConfig
 from teleop_ur10e_rtde.execution_feedback import AppliedActionFeedbackTracker
 from teleop_ur10e_rtde.math_utils import quat_angle_rad_wxyz
+from scipy.spatial.transform import Rotation
 from teleop_ur10e_rtde.math_utils import quat_wxyz_to_rotvec
 from teleop_ur10e_rtde.math_utils import rotvec_to_quat_wxyz
 from teleop_ur10e_rtde.ros2_node import LatestTarget
@@ -84,6 +88,13 @@ def main() -> None:
     rclpy, PoseStamped, Float32, Int64MultiArray, String, Trigger = _require_ros2()
     from rclpy.node import Node
 
+    policy_period = 1 / 30
+    policy_max_tracking_error_m = float(
+        os.environ.get("POLICY_MAX_TRACKING_ERROR_M", f"{max(args.max_position_delta * 2.5, 0.12):.3f}")
+    )
+    if not np.isfinite(policy_max_tracking_error_m) or policy_max_tracking_error_m <= 0:
+        raise ValueError("POLICY_MAX_TRACKING_ERROR_M must be a positive finite number")
+
     gello_joint_gains = np.array([float(os.environ.get(f"GELLO_J{i}_GAIN", "1")) for i in range(1, 7)])
     if not np.isfinite(gello_joint_gains).all() or np.any(gello_joint_gains <= 0):
         raise ValueError("GELLO 六轴增量倍率必须为正的有限值")
@@ -122,6 +133,17 @@ def main() -> None:
             self.capture_init_seq = 0
             self.capture_init_state = "idle"
             self.capture_init_error = ""
+            self.policy_session = None
+            self.policy_block = None
+            self.policy_next = None
+            self.policy_prefetch = None
+            self.policy_sequence = 0
+            self.policy_stop = False
+            self.policy_final = False
+            self.policy_ack = self.create_publisher(String, "Policy_Execution/ack", 10)
+            self.create_subscription(String, "Policy_Execution/command", self._on_policy_command, 10)
+            self.create_service(Trigger, "Policy_Execution/start", self._start_policy)
+            self.create_service(Trigger, "Policy_Execution/state", self._read_policy_state)
             self.create_subscription(PoseStamped, args.topic, self._on_pose, 10)
             if args.enable_gripper:
                 self.create_subscription(Float32, args.gripper_topic, self._on_gripper, 10)
@@ -250,6 +272,10 @@ def main() -> None:
 
         def _on_capture_init_request(self, request, response, *, source="avp", recording=False):
             del request
+            if self.policy_session is not None:
+                response.success = False
+                response.message = "Stop policy execution before requesting initialization"
+                return response
             if self.capture_init_requested or self.capture_init_state == "moving":
                 response.success = False
                 response.message = f"capture initialization busy: {self.capture_init_state}"
@@ -269,6 +295,271 @@ def main() -> None:
             self.capture_init_state = "moving"
             self.capture_init_error = ""
             return True
+
+        def _policy_feedback(self):
+            receiver = driver._rtde_receive
+            if receiver is None or not receiver.isConnected() or receiver.getSafetyMode() not in (1, 2):
+                raise RuntimeError("UR feedback disconnected or safety mode disallows motion")
+            stamp = receiver.getTimestamp()
+            pose = np.asarray(receiver.getActualTCPPose(), dtype=float)
+            if not np.isfinite(stamp) or pose.shape != (6,) or not np.isfinite(pose).all():
+                raise RuntimeError("Invalid UR pose feedback")
+            return stamp, pose
+
+        def _start_policy(self, request, response):
+            if (self.policy_session is not None or self.capture_init_requested
+                    or self.capture_init_state != "waiting_for_leader"):
+                response.message = "Run init.sh with GELLO input stopped before starting policy execution"
+                return response
+            try:
+                self._policy_feedback()
+                applied = driver.read_applied_action()["gripper_status"]
+                if applied["STA"] != 3 or applied["FLT"] != 0:
+                    raise RuntimeError("Gripper must be activated and fault-free")
+                driver.stop_servo()
+            except Exception as exc:
+                response.message = str(exc)
+                return response
+            self.disarm_for_initialization()
+            self.teleop_source = "policy"
+            self.capture_init_state = "policy"
+            self.policy_session = secrets.token_hex(16)
+            self.policy_sequence = 0
+            self.policy_stop = False
+            self.policy_final = False
+            self.policy_previous_stamp = -np.inf
+            self.policy_grip = int(applied["PRE"])
+            self.policy_idle_deadline = time.monotonic() + 3
+            self.policy_original_servo = driver.servo
+            driver.servo = replace(driver.servo, dt=policy_period)
+            response.success = True
+            response.message = json.dumps({
+                "version": 2,
+                "session": self.policy_session,
+                "rtc_prefix": True,
+                "rtc_scheduled_handoff": True,
+                "policy_final_block": True,
+            })
+            return response
+
+        def _read_policy_state(self, request, response):
+            if self.policy_session is None or self.policy_block is not None:
+                response.message = "Policy session is not waiting for an observation"
+                return response
+            try:
+                _, pose = self._policy_feedback()
+                capture = time.monotonic()
+                grip = driver.read_gripper_actual_position()["open_positive"]
+                response.message = json.dumps({"state": [*pose, grip], "capture": capture}, allow_nan=False)
+                response.success = True
+            except Exception as exc:
+                response.message = str(exc)
+            return response
+
+        def _reply_policy(self, sequence, *, kind, **data):
+            msg = String()
+            msg.data = json.dumps(
+                {"session": self.policy_session, "seq": sequence, "kind": kind, **data},
+                allow_nan=False,
+            )
+            self.policy_ack.publish(msg)
+
+        def _activate_policy_plan(self, plan, now, *, handoff):
+            seq, capture, anchor, horizon, steps, lead, workspace, handoff_delay, final = plan
+            elapsed = now - anchor
+            if handoff_delay is not None:
+                if not handoff or self.policy_prefetch != (anchor, handoff_delay):
+                    raise RuntimeError("RTC prediction does not match the scheduled handoff")
+                if abs(elapsed - handoff_delay * policy_period) > policy_period:
+                    raise RuntimeError("RTC handoff missed the scheduled action tick")
+                # The old block executed these committed actions while inference ran.
+                offset = handoff_delay
+            else:
+                if not 0 <= now - capture <= args.stale_after or elapsed < 0:
+                    raise RuntimeError("Policy observation expired at the handoff")
+                offset = math.floor(elapsed / policy_period) if handoff else 0
+            block = horizon[offset:offset + steps]
+            if len(block) != steps:
+                raise RuntimeError("Policy horizon does not contain enough steps after time alignment")
+            if workspace is not None and (
+                np.any(block[:, :3] < workspace[:, 0]) or np.any(block[:, :3] > workspace[:, 1])
+            ):
+                raise RuntimeError("Policy waypoint exceeds the requested workspace")
+            self.policy_sequence = seq
+            self.policy_block = block
+            self.policy_prefetch = None
+            self.policy_horizon = horizon
+            self.policy_offset = offset
+            self.policy_lead = lead
+            self.policy_final = final
+            self.policy_workspace = workspace
+            self.policy_index = 0
+            self.policy_due = now
+            self.policy_capture = capture
+            self._reply_policy(seq, kind="started", offset=offset, steps=steps)
+
+        def _on_policy_command(self, msg):
+            try:
+                command = json.loads(msg.data)
+            except ValueError:
+                return
+            if (not isinstance(command, dict) or self.policy_session is None
+                    or command.get("session") != self.policy_session):
+                return
+            now = time.monotonic()
+            kind = command.get("kind")
+            if kind == "stop":
+                self.policy_stop = True
+            elif kind == "heartbeat":
+                self.policy_heartbeat = now
+            elif kind == "execute":
+                seq = command.get("seq")
+                if self.policy_stop or self.policy_next is not None or seq != self.policy_sequence + 1:
+                    return
+                try:
+                    capture = float(command["capture"])
+                    anchor = float(command["anchor"])
+                    actions = np.asarray(command["actions"], dtype=float)
+                    steps = command["steps"]
+                    lead = command["lead"]
+                    final = bool(command.get("final", False))
+                    handoff_delay = command.get("handoff_delay")
+                    bounds = command.get("workspace")
+                    workspace = None if bounds is None else np.asarray(bounds, dtype=float)
+                    min_lead = 0 if final else 1
+                    if (actions.shape != (50, 7) or not np.isfinite(actions).all()
+                            or type(steps) is not int or type(lead) is not int
+                            or not 1 <= steps <= 50 or not min_lead <= lead <= steps):
+                        raise ValueError("Invalid policy action horizon or execution length")
+                    if workspace is not None and (workspace.shape != (3, 2) or not np.isfinite(workspace).all()
+                                                  or np.any(workspace[:, 0] >= workspace[:, 1])):
+                        raise ValueError("Invalid policy workspace")
+                    if not 0 <= now - anchor <= now - capture <= args.stale_after:
+                        raise ValueError("Policy observation expired before backend execution")
+                    if handoff_delay is not None and (
+                        type(handoff_delay) is not int or not 1 <= handoff_delay <= len(actions) - steps
+                        or self.policy_block is None or self.policy_prefetch != (anchor, handoff_delay)
+                    ):
+                        raise ValueError("RTC prediction does not match the scheduled handoff")
+                    plan = (seq, capture, anchor, actions, steps, lead, workspace, handoff_delay, final)
+                    if self.policy_block is None:
+                        self._activate_policy_plan(plan, now, handoff=False)
+                        self.policy_heartbeat = now
+                    else:
+                        self.policy_next = plan
+                except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+                    self._reply_policy(seq, kind="error", error=str(exc))
+                    self.policy_stop = True
+
+        def _end_policy(self):
+            try:
+                driver.stop_servo()
+            finally:
+                driver.servo = self.policy_original_servo
+                self.policy_session = None
+                self.policy_block = None
+                self.policy_next = None
+                self.policy_prefetch = None
+                self.policy_final = False
+                self.capture_init_state = "idle"
+
+        def tick_policy(self):
+            now = time.monotonic()
+            if self.policy_stop:
+                self._end_policy()
+                return
+            if self.policy_block is None:
+                if now >= self.policy_idle_deadline:
+                    self._end_policy()
+                return
+            try:
+                if now - self.policy_heartbeat > args.stale_after:
+                    raise RuntimeError("Policy command heartbeat lost")
+                if now < self.policy_due:
+                    return
+                if now - self.policy_due > policy_period:
+                    raise RuntimeError("Policy backend missed a servo deadline")
+                if self.policy_index == len(self.policy_block):
+                    self._reply_policy(self.policy_sequence, kind="complete", steps=len(self.policy_block))
+                    if self.policy_final:
+                        self.get_logger().info(
+                            f"Policy execution finished final block ({len(self.policy_block)} steps); stopping cleanly."
+                        )
+                        self._end_policy()
+                        return
+                    if self.policy_next is None:
+                        raise RuntimeError("Next policy prediction was not ready at the handoff")
+                    self._activate_policy_plan(self.policy_next, now, handoff=True)
+                    self.policy_next = None
+                if now - self.policy_capture >= 50 * policy_period:
+                    raise RuntimeError("Policy action horizon expired")
+                stamp, actual = self._policy_feedback()
+                if stamp <= self.policy_previous_stamp:
+                    raise RuntimeError("Stale UR feedback")
+                self.policy_previous_stamp = stamp
+                if not self.policy_final and len(self.policy_block) - self.policy_index == self.policy_lead:
+                    capture = time.monotonic()
+                    grip = driver.read_gripper_actual_position()["open_positive"]
+                    # The first prefix point is the next command on the active plan's timeline.
+                    delay = len(self.policy_block) - self.policy_index
+                    self.policy_prefetch = (capture, delay)
+                    start = self.policy_offset + self.policy_index
+                    overlap = max(delay, len(self.policy_horizon) - len(self.policy_block))
+                    previous = self.policy_horizon[start:start + overlap]
+                    self._reply_policy(
+                        self.policy_sequence, kind="prefetch", state=[*actual, grip], capture=capture,
+                        previous_actions=previous.tolist(), inference_delay=delay,
+                    )
+                action = self.policy_block[self.policy_index]
+                workspace = self.policy_workspace
+                if workspace is not None and (np.any(actual[:3] < workspace[:, 0])
+                                              or np.any(actual[:3] > workspace[:, 1])):
+                    raise RuntimeError("Actual TCP is outside the requested workspace")
+                command = driver.commanded_tcp_pose()
+                delta = action[:3] - command[:3]
+                rotation = Rotation.from_rotvec(action[3:6]) * Rotation.from_rotvec(command[3:6]).inv()
+                # Use the backend's motion envelope, rejecting rather than clipping absolute targets.
+                xyz_limit = min(args.max_target_step, args.max_position_delta) if args.max_target_step > 0 else args.max_position_delta
+                rot_limit = min(args.max_angular_step, args.max_angular_delta) if args.max_angular_step > 0 else args.max_angular_delta
+                if args.max_target_speed > 0:
+                    xyz_limit = min(xyz_limit, args.max_target_speed * policy_period)
+                if args.max_angular_speed > 0:
+                    rot_limit = min(rot_limit, args.max_angular_speed * policy_period)
+                step_err = float(np.linalg.norm(delta))
+                rot_err = float(rotation.magnitude())
+                if step_err > xyz_limit or rot_err > rot_limit:
+                    raise RuntimeError(
+                        f"Policy waypoint exceeds the backend's per-step motion envelope "
+                        f"(step={step_err * 1000:.1f} mm > {xyz_limit * 1000:.1f} mm or "
+                        f"rot={rot_err:.3f} rad > {rot_limit:.3f} rad)"
+                    )
+                tracking_err = float(np.linalg.norm(action[:3] - actual[:3]))
+                if tracking_err > policy_max_tracking_error_m:
+                    raise RuntimeError(
+                        f"UR TCP tracking error exceeds the backend's tracking envelope "
+                        f"({tracking_err * 1000:.1f} mm > {policy_max_tracking_error_m * 1000:.1f} mm; "
+                        f"target={np.round(action[:3], 4).tolist()}, actual={np.round(actual[:3], 4).tolist()})"
+                    )
+                dispatch = time.monotonic()
+                if dispatch - self.policy_due > policy_period:
+                    raise RuntimeError("Policy backend missed a servo deadline")
+                if not driver.send_relative_pose(delta, rotation.as_quat()[[3, 0, 1, 2]]):
+                    raise RuntimeError(driver.last_safety_rejection_reason or "UR rejected policy waypoint")
+                target = driver.commanded_tcp_pose()
+                error = Rotation.from_rotvec(action[3:6]) * Rotation.from_rotvec(target[3:6]).inv()
+                if np.linalg.norm(action[:3] - target[:3]) > 1e-6 or error.magnitude() > 1e-6:
+                    raise RuntimeError("Backend limited the requested policy waypoint")
+                closure = float(np.clip((1 - action[6]) / 2, 0, 1))
+                device = round(closure * 255)
+                if abs(device - self.policy_grip) >= 3:
+                    driver.send_gripper(closure)
+                    self.policy_grip = device
+                self.policy_index += 1
+                self.policy_due = dispatch + policy_period
+            except Exception as exc:
+                self.get_logger().error(f"Policy execution stopped: {exc}")
+                self._reply_policy(self.policy_sequence, kind="error", error=str(exc))
+                self._end_policy()
 
         def _on_pose(self, msg) -> None:
             if self.teleop_source != "avp":
@@ -536,7 +827,10 @@ def main() -> None:
                         node.get_logger().warn(f"Action application feedback unavailable: {exc}")
                         last_telemetry_warning_time = time.monotonic()
 
-            rclpy.spin_once(node, timeout_sec=args.dt)
+            rclpy.spin_once(node, timeout_sec=0.002 if node.policy_session is not None else args.dt)
+            if node.policy_session is not None:
+                node.tick_policy()
+                continue
             if node.take_capture_init_request():
                 last_gello_limit_report_time = None
                 node.get_logger().warn(
