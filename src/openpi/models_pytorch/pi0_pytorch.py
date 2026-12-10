@@ -434,8 +434,20 @@ class PI0Pytorch(nn.Module):
         num_steps=10,
         prefix_actions=None,
         prefix_delay: int = 0,
+        *,
+        rtc_guidance: tuple[Tensor, int] | None = None,
+        rtc_prefix_attention_schedule: str = "exp",
     ) -> Tensor:
-        """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
+        """Do a full inference forward and compute the action (batch_size x num_steps x num_motors).
+
+        Supports two mutually exclusive Real-Time Chunking (RTC) inference paths:
+        - V1 (`rtc_guidance=(prefix, delay)`): inference-time gradient guidance (Black et al., 2025).
+        - V2 (`prefix_actions`, `prefix_delay > 0`): training-time prefix conditioning at t_i = 0 (arXiv:2512.05964).
+        """
+        use_prefix_rtc = prefix_actions is not None and prefix_delay > 0
+        if use_prefix_rtc and rtc_guidance is not None:
+            raise ValueError("Cannot combine V1 rtc_guidance with V2 prefix_actions conditioning")
+
         bsize = observation.state.shape[0]
         if noise is None:
             actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
@@ -463,10 +475,14 @@ class PI0Pytorch(nn.Module):
         dt = torch.tensor(dt, dtype=torch.float32, device=device)
 
         x_t = noise
-        use_prefix_rtc = prefix_actions is not None and prefix_delay > 0
+        prefix_chunk = None
+        prefix_mask = None
+        v1_prefix = None
+        v1_weights = None
+
         if use_prefix_rtc:
             if not self.pi05:
-                raise ValueError("Trained-RTC prefix conditioning requires pi05=True")
+                raise ValueError("V2 trained-RTC prefix conditioning requires pi05=True")
             prefix_len = min(int(prefix_delay), self.config.action_horizon)
             prefix_tensor = torch.as_tensor(prefix_actions, dtype=torch.float32, device=device)
             if prefix_tensor.ndim == 2:
@@ -477,9 +493,11 @@ class PI0Pytorch(nn.Module):
                 bsize, -1
             )
             x_t = torch.where(prefix_mask[:, :, None], prefix_chunk, x_t)
-        else:
-            prefix_chunk = None
-            prefix_mask = None
+        elif rtc_guidance is not None:
+            v1_prefix, v1_delay = rtc_guidance
+            v1_weights = self._rtc_guidance_weights(
+                v1_prefix.shape[1], v1_delay, rtc_prefix_attention_schedule, device
+            )
 
         time = torch.tensor(1.0, dtype=torch.float32, device=device)
         while time >= -dt / 2:
@@ -491,13 +509,14 @@ class PI0Pytorch(nn.Module):
                 )
             else:
                 expanded_time = time.expand(bsize)
-            v_t = self.denoise_step(
-                state,
-                prefix_pad_masks,
-                past_key_values,
-                x_t,
-                expanded_time,
-            )
+
+            def velocity(actions, timestep=expanded_time):
+                return self.denoise_step(state, prefix_pad_masks, past_key_values, actions, timestep)
+
+            if v1_prefix is not None:
+                v_t = self._rtc_velocity(velocity, x_t, time, v1_prefix, v1_weights)
+            else:
+                v_t = velocity(x_t)
 
             # Euler step - use new tensor assignment instead of in-place operation
             x_t = x_t + dt * v_t
@@ -505,6 +524,35 @@ class PI0Pytorch(nn.Module):
                 x_t = torch.where(prefix_mask[:, :, None], prefix_chunk, x_t)
             time += dt
         return x_t
+
+    @staticmethod
+    def _rtc_guidance_weights(length: int, delay: int, schedule: str, device) -> Tensor:
+        """Compute V1 inference-time RTC overlap weights with full weight on the committed prefix."""
+        offsets = torch.arange(length, device=device, dtype=torch.float32)
+        ramp = ((length - offsets) / (length - delay + 1)).clamp(max=1)
+        if schedule == "linear":
+            return ramp
+        if schedule == "exp":
+            return ramp * torch.expm1(ramp) / math.expm1(1)
+        raise ValueError(f"Unknown RTC prefix attention schedule: {schedule}")
+
+    @staticmethod
+    def _rtc_velocity(velocity, actions, time, prefix, weights):
+        """V1 inference-time RTC of Black et al. (2025), applied to OpenPI's reverse-time flow.
+
+        Reference: https://github.com/Physical-Intelligence/real-time-chunking-kinetix/blob/main/src/model.py
+        """
+        with torch.enable_grad():
+            noisy = actions.detach().requires_grad_(requires_grad=True)
+            base_velocity = velocity(noisy)
+            clean = (noisy - time * base_velocity)[:, : prefix.shape[1], : prefix.shape[2]]
+            error = (prefix - clean) * weights[None, :, None]
+            (correction,) = torch.autograd.grad(clean, noisy, grad_outputs=error)
+
+        # Kinetix moves from t=0 to t=1; OpenPI integrates backwards. The guidance term flips sign.
+        reverse = 1 - time
+        strength = ((time.square() + reverse.square()) / (time * reverse).clamp_min(1e-6)).clamp_max(5)
+        return base_velocity.detach() - strength * correction
 
     def denoise_step(
         self,

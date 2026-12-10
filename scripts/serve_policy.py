@@ -50,6 +50,14 @@ class Args:
     port: int = 8000
     # Record the policy's behavior for debugging.
     record: bool = False
+    # Enable Real-Time Chunking (RTC) for a PyTorch pi0.5 checkpoint.
+    rtc: bool = False
+    # RTC inference implementation: "v2" (training-time prefix conditioning, default) or "v1" (inference-time guided).
+    rtc_version: _policy.RtcMode = "v2"
+    # Number of denoising steps when --rtc is enabled; defaults to policy_metadata["rtc_denoise_steps"] (or 6).
+    rtc_denoise_steps: int | None = None
+    # Overlap decay profile for V1 inference-time guided RTC ("exp" or "linear").
+    rtc_prefix_attention_schedule: _policy.RtcPrefixAttentionSchedule = "exp"
 
     # Specifies how to load the policy. If not provided, the default policy for the environment will be used.
     policy: Checkpoint | Default = dataclasses.field(default_factory=Default)
@@ -85,20 +93,61 @@ def create_default_policy(env: EnvMode, *, default_prompt: str | None = None) ->
     raise ValueError(f"Unsupported environment mode: {env}")
 
 
+def _resolve_rtc_denoise_steps(args: Args, config: _config.TrainConfig) -> int:
+    if args.rtc_denoise_steps is not None:
+        return args.rtc_denoise_steps
+    return int((config.policy_metadata or {}).get("rtc_denoise_steps", 6))
+
+
 def create_policy(args: Args) -> _policy.Policy:
     """Create a policy from the given arguments."""
     match args.policy:
         case Checkpoint():
+            config = _config.get_config(args.policy.config)
+            rtc_mode = None
+            rtc_denoise_steps = None
+            if args.rtc:
+                if args.rtc_version == "v2" and getattr(config.model, "rtc_training_max_delay", 0) <= 0:
+                    raise ValueError(
+                        f"--rtc --rtc-version v2 requires a training-time RTC config (rtc_training_max_delay > 0), "
+                        f"got {config.name}. Use --rtc-version v1 for inference-time guided RTC."
+                    )
+                rtc_mode = args.rtc_version
+                rtc_denoise_steps = _resolve_rtc_denoise_steps(args, config)
+                config = dataclasses.replace(config, model=dataclasses.replace(config.model, pytorch_compile_mode=None))
             return _policy_config.create_trained_policy(
-                _config.get_config(args.policy.config), args.policy.dir, default_prompt=args.default_prompt
+                config,
+                args.policy.dir,
+                default_prompt=args.default_prompt,
+                rtc_mode=rtc_mode,
+                rtc_denoise_steps=rtc_denoise_steps,
+                rtc_prefix_attention_schedule=args.rtc_prefix_attention_schedule,
             )
         case Default():
+            if args.rtc:
+                raise ValueError("--rtc requires an explicit PyTorch pi0.5 checkpoint")
             return create_default_policy(args.env, default_prompt=args.default_prompt)
+
+
+def build_policy_metadata(args: Args, policy: _policy.Policy) -> dict | None:
+    if not args.rtc:
+        return policy.metadata
+    assert isinstance(args.policy, Checkpoint)
+    config = _config.get_config(args.policy.config)
+    metadata = {
+        **(policy.metadata or {}),
+        "rtc": True,
+        "rtc_mode": args.rtc_version,
+        "rtc_denoise_steps": _resolve_rtc_denoise_steps(args, config),
+    }
+    if args.rtc_version == "v1":
+        metadata["rtc_prefix_attention_schedule"] = args.rtc_prefix_attention_schedule
+    return metadata
 
 
 def main(args: Args) -> None:
     policy = create_policy(args)
-    policy_metadata = policy.metadata
+    policy_metadata = build_policy_metadata(args, policy)
 
     # Record the policy's behavior.
     if args.record:

@@ -22,6 +22,9 @@ def create_trained_policy(
     default_prompt: str | None = None,
     norm_stats: dict[str, transforms.NormStats] | None = None,
     pytorch_device: str | None = None,
+    rtc_mode: _policy.RtcMode | None = None,
+    rtc_denoise_steps: int | None = None,
+    rtc_prefix_attention_schedule: _policy.RtcPrefixAttentionSchedule = "exp",
 ) -> _policy.Policy:
     """Create a policy from a trained checkpoint.
 
@@ -37,10 +40,13 @@ def create_trained_policy(
             from the checkpoint directory.
         pytorch_device: Device to use for PyTorch models (e.g., "cpu", "cuda", "cuda:0").
                       If None and is_pytorch=True, will use "cuda" if available, otherwise "cpu".
+        rtc_mode: Optional Real-Time Chunking mode ("v1" inference-time guided or "v2" training-time conditioned).
+        rtc_denoise_steps: Number of denoising steps to use when rtc_mode is enabled.
+        rtc_prefix_attention_schedule: Overlap decay profile used by V1 RTC ("exp" or "linear").
 
     Note:
         The function automatically detects whether the model is PyTorch-based by checking for the
-        presence of "model.safensors" in the checkpoint directory.
+        presence of "model.safetensors" in the checkpoint directory.
     """
     repack_transforms = repack_transforms or transforms.Group()
     checkpoint_dir = download.maybe_download(str(checkpoint_dir))
@@ -48,6 +54,17 @@ def create_trained_policy(
     # Check if this is a PyTorch model by looking for model.safetensors
     weight_path = os.path.join(checkpoint_dir, "model.safetensors")
     is_pytorch = os.path.exists(weight_path)
+    if rtc_mode is not None:
+        if rtc_mode not in ("v1", "v2"):
+            raise ValueError(f"Unsupported rtc_mode: {rtc_mode!r} (expected 'v1' or 'v2')")
+        if not is_pytorch or train_config.model.model_type != _model.ModelType.PI05:
+            raise ValueError(f"RTC {rtc_mode} requires a PyTorch pi0.5 checkpoint")
+        if rtc_mode == "v2" and getattr(train_config.model, "rtc_training_max_delay", 0) <= 0:
+            raise ValueError("V2 training-time RTC requires a config with rtc_training_max_delay > 0")
+        if rtc_denoise_steps is None or rtc_denoise_steps < 1:
+            raise ValueError("RTC denoising steps must be positive")
+    elif rtc_denoise_steps is not None:
+        raise ValueError("rtc_denoise_steps requires rtc_mode ('v1' or 'v2')")
 
     logging.info("Loading model...")
     if is_pytorch:
@@ -90,5 +107,8 @@ def create_trained_policy(
         sample_kwargs=sample_kwargs,
         metadata=train_config.policy_metadata,
         is_pytorch=is_pytorch,
+        rtc_mode=rtc_mode,
+        rtc_denoise_steps=rtc_denoise_steps,
+        rtc_prefix_attention_schedule=rtc_prefix_attention_schedule,
         pytorch_device=pytorch_device if is_pytorch else None,
     )
