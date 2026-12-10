@@ -669,7 +669,7 @@ def train_loop(config: _config.TrainConfig):
                     logging.info("Step %d validation: %s", global_step, metrics)
                     if config.wandb_enabled:
                         wandb.log(metrics, step=global_step)
-                    if metrics["val_loss_rtc"] < best_val_rtc:
+                    if config.pytorch_save_best_on_validation and metrics["val_loss_rtc"] < best_val_rtc:
                         save_checkpoint(
                             model, optim, global_step, config, is_main, data_config, validation_metrics=metrics
                         )

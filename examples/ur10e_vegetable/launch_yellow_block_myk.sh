@@ -11,6 +11,7 @@ run_root="$project/runs/yellow_block_slot_20261210"
 run_name=yellow-block-slot1-20261210
 checkpoint_base="$run_root/checkpoints"
 baseline_checkpoint="$checkpoint_base/$baseline_config/$run_name/4000"
+baseline_final="$checkpoint_base/$baseline_config/$run_name/6000"
 case "${1:-ppu06}" in
     ppu06)
         gpu=6
@@ -95,16 +96,23 @@ if (splits["val"]["episodes"], splits["test"]["episodes"]) != (24, 24) or splits
     raise SystemExit("Expected 24 validation episodes, 24 test episodes, and a nonempty train split")
 PY
 
+compute_stats() {
+    local config_name=$1 stats_path=$2
+    if [[ ! -s "$stats_path" ]]; then
+        CUDA_VISIBLE_DEVICES='' python -u "$repo/scripts/compute_norm_stats.py" --config-name "$config_name"
+    fi
+    test -s "$stats_path"
+}
+
 phase=normalization
 write_status "$phase"
-if [[ ! -s "$stats" ]]; then
-    CUDA_VISIBLE_DEVICES='' python -u "$repo/scripts/compute_norm_stats.py" --config-name "$baseline_config"
+compute_stats "$baseline_config" "$stats"
+if [[ "$gpu" == 7 ]]; then
+    if [[ ! -L "$run_root/assets/$config" ]]; then
+        ln -s -- "$baseline_config" "$run_root/assets/$config"
+    fi
+    test "$run_root/assets/$config/$dataset_name/train/norm_stats.json" -ef "$stats"
 fi
-test -s "$stats"
-if [[ ! -L "$run_root/assets/$config" ]]; then
-    ln -s -- "$baseline_config" "$run_root/assets/$config"
-fi
-test "$run_root/assets/$config/$dataset_name/train/norm_stats.json" -ef "$stats"
 exec 7>&-
 
 phase="waiting_for_ppu0$gpu"
@@ -150,14 +158,31 @@ train() {
 
 source_weights="$base_weights"
 if [[ "$gpu" == 6 ]]; then
-    if [[ ! -s "$baseline_checkpoint/model.safetensors" ]]; then
-        phase=training_action_expert_4000
+    if [[ ! -s "$baseline_final/model.safetensors" ]]; then
+        phase=training_action_expert_6000
         write_status "$phase"
         train "$baseline_config" "$base_weights"
     fi
+    test -s "$baseline_final/model.safetensors"
+    test -s "$baseline_final/metadata.pt"
     test -s "$baseline_checkpoint/model.safetensors"
     test -s "$baseline_checkpoint/metadata.pt"
     source_weights="$baseline_checkpoint"
+
+    all_dataset_name="${dataset_name}_all"
+    all_dataset="$HF_LEROBOT_HOME/$all_dataset_name"
+    phase=exporting_all_train
+    write_status "$phase"
+    if [[ ! -s "$all_dataset/COMPLETE" ]]; then
+        CUDA_VISIBLE_DEVICES='' python -u "$repo/examples/ur10e_vegetable/prepare_yellow_block.py" \
+            --raw "$raw" --output "$all_dataset" --all-train
+    fi
+    test -s "$all_dataset/COMPLETE"
+    cat "$all_dataset/summary.json"
+
+    phase=normalization_all_train
+    write_status "$phase"
+    compute_stats "$config" "$run_root/assets/$config/$all_dataset_name/train/norm_stats.json"
 fi
 phase="training_lora_$final_step"
 write_status "$phase"

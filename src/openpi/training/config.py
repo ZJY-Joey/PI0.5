@@ -563,6 +563,7 @@ class TrainConfig:
     pytorch_save_steps: tyro.conf.Suppress[tuple[int, ...] | None] = None
     # Evaluate the UR10e validation split at this interval.
     ur10e_rtc_validation_interval: tyro.conf.Suppress[int | None] = None
+    pytorch_save_best_on_validation: tyro.conf.Suppress[bool] = True
     # If set, any existing checkpoints matching step % keep_period == 0 will not be deleted.
     keep_period: int | None = 5000
 
@@ -682,20 +683,23 @@ _CONFIGS = [
         model=pi0_config.Pi0Config(pi05=True, pytorch_image_augmentation=False),
         data=_YELLOW_BLOCK_DATA,
         pytorch_train_action_expert_only=True,
-        num_train_steps=4_000,
-        max_train_steps=4_000,
+        num_train_steps=6_000,
+        max_train_steps=6_000,
+        pytorch_save_steps=(3_000, 4_000, 5_000, 6_000),
     ),
     dataclasses.replace(
         _UR10E_V3_LORA,
         name="pi05_ur10e_yellow_block_slot1_vlm_lora",
         model=dataclasses.replace(_UR10E_V3_LORA.model),
-        data=_YELLOW_BLOCK_DATA,
+        data=dataclasses.replace(_YELLOW_BLOCK_DATA, repo_id="ur10e_yellow_block_slot_20261210_all/train"),
+        ur10e_rtc_validation_interval=None,
     ),
     dataclasses.replace(
         _UR10E_V3_LORA_FROM_BASE,
         name="pi05_ur10e_yellow_block_slot1_vlm_lora_from_base",
         model=dataclasses.replace(_UR10E_V3_LORA_FROM_BASE.model),
         data=_YELLOW_BLOCK_DATA,
+        pytorch_save_best_on_validation=False,
     ),
     TrainConfig(
         name="pi05_ur10e_vegetable_stage1_action_expert",

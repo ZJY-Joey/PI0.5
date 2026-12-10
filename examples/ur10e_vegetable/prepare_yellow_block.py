@@ -16,7 +16,7 @@ CAPTURE_OBJECT = "yellow_rectangular_block"
 HOLDOUT_SIZE = 24
 
 
-def build_manifest(raw: Path, *, horizon: int, prompt: str, seed: int) -> dict:
+def build_manifest(raw: Path, *, horizon: int, prompt: str, seed: int, all_train: bool = False) -> dict:
     episodes = []
     skipped = {}
     for directory in sorted(raw.glob("episode_*")):
@@ -43,9 +43,11 @@ def build_manifest(raw: Path, *, horizon: int, prompt: str, seed: int) -> dict:
             continue
         episodes.append({"episode": directory.name, "n": frames, "start": 0, "stop": frames, "gaps": []})
 
-    if len(episodes) <= 2 * HOLDOUT_SIZE:
+    if not episodes:
+        raise ValueError("Found no eligible successful episodes")
+    if not all_train and len(episodes) <= 2 * HOLDOUT_SIZE:
         raise ValueError(f"Found {len(episodes)} eligible successes; need more than {2 * HOLDOUT_SIZE} to split")
-    held_out = random.Random(seed).sample([row["episode"] for row in episodes], 2 * HOLDOUT_SIZE)
+    held_out = [] if all_train else random.Random(seed).sample([row["episode"] for row in episodes], 2 * HOLDOUT_SIZE)
     validation_ids = set(held_out[:HOLDOUT_SIZE])
     test_ids = set(held_out[HOLDOUT_SIZE:])
     for row in episodes:
@@ -63,6 +65,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--raw", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--all-train", action="store_true", help="Export every eligible episode in train")
     args = parser.parse_args()
     if not args.raw.is_dir():
         raise FileNotFoundError(args.raw)
@@ -71,7 +74,9 @@ def main() -> None:
 
     config = get_config(CONFIG_NAME)
     prompt = config.data.default_prompt
-    manifest = build_manifest(args.raw, horizon=config.model.action_horizon, prompt=prompt, seed=config.seed)
+    manifest = build_manifest(
+        args.raw, horizon=config.model.action_horizon, prompt=prompt, seed=config.seed, all_train=args.all_train
+    )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".yellow-block-export-", dir=args.output.parent) as directory:
         staging = Path(directory)
@@ -82,6 +87,7 @@ def main() -> None:
             args.raw,
             dataset,
             manifest_path,
+            splits=("train",) if args.all_train else ("train", "val", "test"),
             write_norm_stats=False,
             capture_task=CAPTURE_TASK,
             capture_object=CAPTURE_OBJECT,

@@ -45,7 +45,7 @@ GELLO 的反馈用新的 RTDE `target_q` 样本和 Robotiq `PRE` 检查。遥测
 
 导出只纳入带 `READY`、通过校验并标为成功的回合。按固定种子整条留出各 24 条验证和测试轨迹，其余用于训练。导出会检查双路帧的哈希，并写出 `episode_manifest.json`、`summary.json` 和 `COMPLETE`。任务指令统一为 `Insert the yellow block into the first slot of the tray.`。
 
-- PPU 06 从 π0.5 Base 训练动作专家、动作投影和时间 MLP 4,000 步，再从 4,000 步权重出发，联合训练动作专家和 VLM LoRA 2,000 步。联合阶段保留 1,000 步和 2,000 步权重。
+- PPU 06 从 π0.5 Base 训练动作专家、动作投影和时间 MLP 6,000 步，保留 3,000、4,000、5,000 和 6,000 步权重。该阶段结束后，从 4,000 步权重出发，用全部合格轨迹联合训练动作专家和 VLM LoRA 2,000 步。联合阶段保留 1,000 步和 2,000 步权重。
 - PPU 07 从 π0.5 Base 直接联合训练动作专家和 VLM LoRA，4,000 步停止，保留 2,000 步和 4,000 步权重。
 
 在 `myk` 打开 `devel/pi05-yellow-block-slot` 的独立 checkout，从仓库根目录运行以下命令。
@@ -63,4 +63,4 @@ nohup bash examples/ur10e_vegetable/launch_yellow_block_myk.sh ppu07 </dev/null 
 touch /mnt/data/nas/B_zone_nas/mayukai/jiayi/pi05_ur10e_vegetable/data/ur10e_yellow_block_slot_20261210/TRANSFER_COMPLETE
 ```
 
-两路共用同一份划分。导出完成后只用训练集计算归一化统计，再分别等待对应的物理 PPU 空闲。联合训练每 500 步用验证集评估，测试集留待最终评估。状态、日志和 checkpoint 位于项目根目录的 `runs/yellow_block_slot_20261210/`。PPU 06 用 `status` 和 `launcher.log`，PPU 07 用 `ppu07.status` 和 `ppu07.log`。
+PPU 06 的动作专家阶段与 PPU 07 共用同一份划分和训练集归一化统计。PPU 07 每 500 步用验证集评估，测试集留待最终评估。PPU 06 的联合阶段单独导出全量训练集并计算归一化统计。状态、日志和 checkpoint 位于项目根目录的 `runs/yellow_block_slot_20261210/`。PPU 06 用 `status` 和 `launcher.log`，PPU 07 用 `ppu07.status` 和 `ppu07.log`。
