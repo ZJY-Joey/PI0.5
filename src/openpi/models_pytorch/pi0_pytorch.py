@@ -164,7 +164,11 @@ class PI0Pytorch(nn.Module):
         """Helper method to apply gradient checkpointing if enabled."""
         if self.gradient_checkpointing_enabled and self.training:
             return torch.utils.checkpoint.checkpoint(
-                func, *args, use_reentrant=False, preserve_rng_state=False, **kwargs
+                func,
+                *args,
+                use_reentrant=False,
+                preserve_rng_state=self.paligemma_with_expert.preserve_checkpoint_rng,
+                **kwargs,
             )
         return func(*args, **kwargs)
 

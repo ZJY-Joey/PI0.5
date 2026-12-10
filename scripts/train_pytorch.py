@@ -468,6 +468,25 @@ def train_loop(config: _config.TrainConfig):
         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128,expandable_segments:True"
         logging.info("Enabled memory optimizations for 8+ GPU training")
 
+    # Load the dense checkpoint before replacing its VLM linear layers with adapters.
+    if config.pytorch_weight_path is not None:
+        model_path = os.path.join(config.pytorch_weight_path, "model.safetensors")
+        load_pretrained_weights(model, model_path)
+        logging.info(f"Loaded PyTorch weights from {config.pytorch_weight_path}")
+
+    vlm_lora = config.pytorch_vlm_lora
+    if vlm_lora is not None:
+        lora_parameters = model.paligemma_with_expert.add_vlm_lora(vlm_lora.rank, vlm_lora.alpha, vlm_lora.dropout)
+        if not lora_parameters:
+            raise RuntimeError("No VLM LoRA target layers were found")
+        if is_main:
+            logging.info(
+                "VLM LoRA: %d layers, %s trainable parameters, peak_lr=%.2e",
+                len(lora_parameters) // 2,
+                f"{sum(p.numel() for p in lora_parameters):,}",
+                vlm_lora.peak_lr,
+            )
+
     if use_ddp:
         model = torch.nn.parallel.DistributedDataParallel(
             model,
@@ -476,15 +495,6 @@ def train_loop(config: _config.TrainConfig):
             gradient_as_bucket_view=True,  # Enable for memory efficiency
             static_graph=world_size >= 8,  # Enable for 8+ GPUs
         )
-
-    # Load weights from weight_loader if specified (for fine-tuning)
-    if config.pytorch_weight_path is not None:
-        logging.info(f"Loading weights from: {config.pytorch_weight_path}")
-
-        model_path = os.path.join(config.pytorch_weight_path, "model.safetensors")
-        model_to_load = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
-        load_pretrained_weights(model_to_load, model_path)
-        logging.info(f"Loaded PyTorch weights from {config.pytorch_weight_path}")
 
     # Optimizer + learning rate schedule from config
     warmup_steps = config.lr_schedule.warmup_steps
@@ -496,6 +506,12 @@ def train_loop(config: _config.TrainConfig):
     parameters = model.parameters()
     if config.pytorch_train_action_expert_only:
         parameters = (parameter for parameter in parameters if parameter.requires_grad)
+    if vlm_lora is not None:
+        lora_ids = {id(parameter) for parameter in lora_parameters}
+        parameters = [
+            {"params": [parameter for parameter in parameters if id(parameter) not in lora_ids]},
+            {"params": lora_parameters, "lr_scale": vlm_lora.peak_lr / peak_lr},
+        ]
     optim = torch.optim.AdamW(
         parameters,
         lr=peak_lr,
@@ -563,8 +579,9 @@ def train_loop(config: _config.TrainConfig):
             actions = actions.to(device)  # noqa: PLW2901
 
             # Update LR
+            lr = lr_schedule(global_step)
             for pg in optim.param_groups:
-                pg["lr"] = lr_schedule(global_step)
+                pg["lr"] = lr * pg.get("lr_scale", 1.0)
 
             # Forward pass
             losses = model(observation, actions)

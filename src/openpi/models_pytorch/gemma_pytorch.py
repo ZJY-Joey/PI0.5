@@ -7,6 +7,8 @@ from transformers import PaliGemmaForConditionalGeneration
 from transformers.models.auto import CONFIG_MAPPING
 from transformers.models.gemma import modeling_gemma
 
+from openpi.models_pytorch.lora import LoRALinear
+
 
 def _ensure_per_token_adarms_support() -> None:
     """Ensure installed transformers GemmaRMSNorm supports 3D per-token adaRMS conditioning."""
@@ -83,6 +85,7 @@ class PaliGemmaWithExpertModel(nn.Module):
         self.paligemma = PaliGemmaForConditionalGeneration(config=vlm_config_hf)
         self.gemma_expert = GemmaForCausalLM(config=action_expert_config_hf)
         self.gemma_expert.model.embed_tokens = None
+        self.preserve_checkpoint_rng = False
 
         self.to_bfloat16_for_selected_params(precision)
 
@@ -107,6 +110,23 @@ class PaliGemmaWithExpertModel(nn.Module):
         for name, param in self.named_parameters():
             if any(selector in name for selector in params_to_keep_float32):
                 param.data = param.data.to(dtype=torch.float32)
+
+    def add_vlm_lora(self, rank: int, alpha: float, dropout: float) -> list[nn.Parameter]:
+        vlm = self.paligemma
+        targets = (
+            (vlm.language_model, {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"}),
+            (vlm.vision_tower, {"q_proj", "k_proj", "v_proj", "out_proj"}),
+            (vlm.multi_modal_projector, {"linear"}),
+        )
+        parameters = []
+        for root, names in targets:
+            for name, module in list(root.named_modules()):
+                if isinstance(module, nn.Linear) and name.rsplit(".", 1)[-1] in names:
+                    lora = LoRALinear(module, rank, alpha, dropout)
+                    root.set_submodule(name, lora)
+                    parameters.extend((lora.down.weight, lora.up.weight))
+        self.preserve_checkpoint_rng = dropout > 0
+        return parameters
 
     def embed_image(self, image: torch.Tensor):
         return self.paligemma.model.get_image_features(image)
@@ -274,7 +294,7 @@ class PaliGemmaWithExpertModel(nn.Module):
                         position_ids,
                         adarms_cond,
                         use_reentrant=False,
-                        preserve_rng_state=False,
+                        preserve_rng_state=self.preserve_checkpoint_rng,
                     )
                 else:
                     inputs_embeds = compute_layer_complete(

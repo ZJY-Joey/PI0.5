@@ -490,6 +490,14 @@ class LeRobotUr10eVegetableDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class PytorchVlmLoraConfig:
+    rank: int = 16
+    alpha: float = 32.0
+    dropout: float = 0.05
+    peak_lr: float = 5e-5
+
+
+@dataclasses.dataclass(frozen=True)
 class TrainConfig:
     # Name of the config. Must be unique. Will be used to reference this config.
     name: tyro.conf.Suppress[str]
@@ -514,6 +522,7 @@ class TrainConfig:
 
     # For PyTorch π0.5, train the action expert, action projections, and time conditioning only.
     pytorch_train_action_expert_only: tyro.conf.Suppress[bool] = False
+    pytorch_vlm_lora: tyro.conf.Suppress[PytorchVlmLoraConfig | None] = None
 
     lr_schedule: _optimizer.LRScheduleConfig = dataclasses.field(default_factory=_optimizer.CosineDecaySchedule)
     optimizer: _optimizer.OptimizerConfig = dataclasses.field(default_factory=_optimizer.AdamW)
@@ -592,6 +601,44 @@ class TrainConfig:
             raise ValueError("Cannot resume and overwrite at the same time.")
         if self.max_train_steps is not None and not 0 < self.num_train_steps <= self.max_train_steps:
             raise ValueError(f"num_train_steps must be between 1 and {self.max_train_steps}")
+        if self.pytorch_vlm_lora is not None and not self.pytorch_train_action_expert_only:
+            raise ValueError("VLM LoRA requires the action-expert training configuration")
+
+
+_UR10E_V3 = TrainConfig(
+    name="pi05_ur10e_vegetable_v3_finetune_from_cbr",
+    model=pi0_config.Pi0Config(
+        pi05=True,
+        pytorch_compile_mode=None,
+        pytorch_image_augmentation=False,
+        rtc_training_max_delay=15,
+        rtc_training_zero_delay_prob=0.2,
+        action_loss_dim=7,
+    ),
+    data=LeRobotUr10eVegetableDataConfig(
+        repo_id="vegetable_v21_h10/train",
+        github_preprocessing=True,
+    ),
+    pytorch_train_action_expert_only=True,
+    lr_schedule=_optimizer.CosineDecaySchedule(
+        warmup_steps=1_000,
+        peak_lr=5e-5,
+        decay_steps=6_000,
+        decay_lr=2.5e-6,
+    ),
+    optimizer=_optimizer.AdamW(weight_decay=0.01),
+    batch_size=32,
+    num_train_steps=6_000,
+    max_train_steps=6_000,
+    pytorch_save_steps=(3_000, 4_000, 5_000, 6_000),
+    ur10e_rtc_validation_interval=500,
+    policy_metadata={
+        "action_horizon": 50,
+        "execution_horizon": 20,
+        "rtc_denoise_steps": 10,
+        "rtc_training_max_delay": 15,
+    },
+)
 
 
 # Use `get_config` if you need to get a config by name in your code.
@@ -633,39 +680,21 @@ _CONFIGS = [
             "rtc_training_zero_delay_prob": 0.2,
         },
     ),
-    TrainConfig(
-        name="pi05_ur10e_vegetable_v3_finetune_from_cbr",
-        model=pi0_config.Pi0Config(
-            pi05=True,
-            pytorch_compile_mode=None,
-            pytorch_image_augmentation=False,
-            rtc_training_max_delay=15,
-            rtc_training_zero_delay_prob=0.2,
-            action_loss_dim=7,
-        ),
-        data=LeRobotUr10eVegetableDataConfig(
-            repo_id="vegetable_v21_h10/train",
-            github_preprocessing=True,
-        ),
-        pytorch_train_action_expert_only=True,
+    _UR10E_V3,
+    dataclasses.replace(
+        _UR10E_V3,
+        name="pi05_ur10e_vegetable_v3_vlm_lora",
+        model=dataclasses.replace(_UR10E_V3.model),
+        pytorch_vlm_lora=PytorchVlmLoraConfig(),
         lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=1_000,
-            peak_lr=5e-5,
-            decay_steps=6_000,
+            warmup_steps=200,
+            peak_lr=2.5e-5,
+            decay_steps=2_000,
             decay_lr=2.5e-6,
         ),
-        optimizer=_optimizer.AdamW(weight_decay=0.01),
-        batch_size=32,
-        num_train_steps=6_000,
-        max_train_steps=6_000,
-        pytorch_save_steps=(3_000, 4_000, 5_000, 6_000),
-        ur10e_rtc_validation_interval=500,
-        policy_metadata={
-            "action_horizon": 50,
-            "execution_horizon": 20,
-            "rtc_denoise_steps": 10,
-            "rtc_training_max_delay": 15,
-        },
+        num_train_steps=2_000,
+        max_train_steps=2_000,
+        pytorch_save_steps=(1_000, 2_000),
     ),
     #
     # Inference Aloha configs.
