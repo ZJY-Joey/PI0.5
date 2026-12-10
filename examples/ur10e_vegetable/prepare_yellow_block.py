@@ -13,7 +13,7 @@ from openpi.training.config import get_config
 CONFIG_NAME = "pi05_ur10e_yellow_block_slot1_action_expert"
 CAPTURE_TASK = "place_yellow_block_in_empty_slot"
 CAPTURE_OBJECT = "yellow_rectangular_block"
-HOLDOUT_SIZE = 10
+HOLDOUT_SIZE = 24
 
 
 def build_manifest(raw: Path, *, horizon: int, prompt: str, seed: int) -> dict:

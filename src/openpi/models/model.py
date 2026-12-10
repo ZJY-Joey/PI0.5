@@ -243,6 +243,9 @@ class BaseModelConfig(abc.ABC):
     def load_pytorch(self, train_config, weight_path: str):
         logger.info(f"train_config: {train_config}")
         model = pi0_pytorch.PI0Pytorch(config=train_config.model)
+        vlm_lora = train_config.pytorch_vlm_lora
+        if vlm_lora is not None:
+            model.paligemma_with_expert.add_vlm_lora(vlm_lora.rank, vlm_lora.alpha, vlm_lora.dropout)
         safetensors.torch.load_model(model, weight_path)
         return model
 

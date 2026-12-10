@@ -41,14 +41,18 @@ GELLO 的反馈用新的 RTDE `target_q` 样本和 Robotiq `PRE` 检查。遥测
 
 ## 黄块第一槽 π0.5 微调
 
-`pi05_ur10e_yellow_block_slot1_action_expert` 从 π0.5 Base 初始化，只训练动作专家、动作投影和时间 MLP。沿用 30 Hz 双相机、7 维绝对 TCP／夹爪动作和 50 步预测窗口。固定执行首轮 2,000 步，保留弱颜色增强。
+训练沿用 30 Hz 双相机、7 维绝对 TCP／夹爪动作和 50 步预测窗口。联合训练复用蔬菜 V3 的训练时 RTC、弱颜色增强和 VLM LoRA 配置，LoRA rank 为 16、alpha 为 32、dropout 为 0.05。
 
-导出只纳入带 `READY`、通过校验并标为成功的回合。按固定种子整条留出各 10 条验证和测试轨迹，其余用于训练。导出会检查双路帧的哈希，并写出 `episode_manifest.json`、`summary.json` 和 `COMPLETE`。任务指令统一为 `Insert the yellow block into the first slot of the tray.`。
+导出只纳入带 `READY`、通过校验并标为成功的回合。按固定种子整条留出各 24 条验证和测试轨迹，其余用于训练。导出会检查双路帧的哈希，并写出 `episode_manifest.json`、`summary.json` 和 `COMPLETE`。任务指令统一为 `Insert the yellow block into the first slot of the tray.`。
 
-在 `myk` 打开 `devel/pi05-yellow-block-slot` 的独立 checkout，从仓库根目录运行：
+- PPU 06 从 π0.5 Base 训练动作专家、动作投影和时间 MLP 4,000 步，再从 4,000 步权重出发，联合训练动作专家和 VLM LoRA 2,000 步。联合阶段保留 1,000 步和 2,000 步权重。
+- PPU 07 从 π0.5 Base 直接联合训练动作专家和 VLM LoRA，4,000 步停止，保留 2,000 步和 4,000 步权重。
+
+在 `myk` 打开 `devel/pi05-yellow-block-slot` 的独立 checkout，从仓库根目录运行以下命令。
 
 ```bash
-nohup bash examples/ur10e_vegetable/launch_yellow_block_myk.sh </dev/null >/dev/null 2>&1 &
+nohup bash examples/ur10e_vegetable/launch_yellow_block_myk.sh ppu06 </dev/null >/dev/null 2>&1 &
+nohup bash examples/ur10e_vegetable/launch_yellow_block_myk.sh ppu07 </dev/null >/dev/null 2>&1 &
 ```
 
 可以用 `mark_yellow_block_transfer.py snapshot` 在源端生成清单，把清单交给 `myk` 上的 `mark_yellow_block_transfer.py wait`。它核对最终 `training_raw/` 的回合、文件路径、大小和录制元数据，匹配后写出 `TRANSFER_COMPLETE`。
@@ -59,4 +63,4 @@ nohup bash examples/ur10e_vegetable/launch_yellow_block_myk.sh </dev/null >/dev/
 touch /mnt/data/nas/B_zone_nas/mayukai/jiayi/pi05_ur10e_vegetable/data/ur10e_yellow_block_slot_20261210/TRANSFER_COMPLETE
 ```
 
-导出完成后只用训练集计算归一化统计。启动器等待 `myk` 的物理 PPU 06（设备编号 `6`）空闲，然后启动训练。状态、日志和 checkpoint 位于项目根目录的 `runs/yellow_block_slot_20261210/`。
+两路共用同一份划分。导出完成后只用训练集计算归一化统计，再分别等待对应的物理 PPU 空闲。联合训练每 500 步用验证集评估，测试集留待最终评估。状态、日志和 checkpoint 位于项目根目录的 `runs/yellow_block_slot_20261210/`。PPU 06 用 `status` 和 `launcher.log`，PPU 07 用 `ppu07.status` 和 `ppu07.log`。

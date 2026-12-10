@@ -91,7 +91,7 @@ def _evaluate(model, dataset, episodes, norm_stats, device, *, batch_size):
 
     rollout = []
     for stage in (1, 2, 3):
-        selected = [ep for ep in episodes if ep["stage"] == stage][:2]
+        selected = [ep for ep in episodes if ep.get("stage", 1) == stage][:2]
         for episode in selected:
             length = episode["length"]
             if length < horizon + execute + 10:
