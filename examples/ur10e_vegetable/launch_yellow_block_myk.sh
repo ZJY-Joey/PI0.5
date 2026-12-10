@@ -11,7 +11,7 @@ run_root="$project/runs/yellow_block_slot_20261210"
 run_name=yellow-block-slot1-20261210
 checkpoint_base="$run_root/checkpoints"
 final_checkpoint="$checkpoint_base/$config/$run_name/2000"
-gpu=5
+gpu=6
 
 mkdir -p -- "$run_root"
 exec 8>"$run_root/launcher.lock"
@@ -72,7 +72,7 @@ if [[ ! -s "$stats" ]]; then
 fi
 test -s "$stats"
 
-phase=waiting_for_ppu05
+phase=waiting_for_ppu06
 write_status "$phase"
 exec 9>"$project/datasets/.action_expert_ppu_${gpu}.lock"
 smi=$(command -v nvidia-smi || printf '%s\n' /usr/local/cuda/bin/nvidia-smi)
@@ -88,7 +88,7 @@ while true; do
     sleep 30
 done
 export CUDA_VISIBLE_DEVICES="$gpu"
-phase=ppu05_preflight
+phase=ppu06_preflight
 write_status "$phase"
 python - <<'PY'
 import torch

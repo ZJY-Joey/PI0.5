@@ -59,4 +59,4 @@ nohup bash examples/ur10e_vegetable/launch_yellow_block_myk.sh </dev/null >/dev/
 touch /mnt/data/nas/B_zone_nas/mayukai/jiayi/pi05_ur10e_vegetable/data/ur10e_yellow_block_slot_20261210/TRANSFER_COMPLETE
 ```
 
-导出完成后只用训练集计算归一化统计。启动器等待 `myk` 的物理 PPU 05（设备编号 `5`）空闲，然后启动训练。状态、日志和 checkpoint 位于项目根目录的 `runs/yellow_block_slot_20261210/`。
+导出完成后只用训练集计算归一化统计。启动器等待 `myk` 的物理 PPU 06（设备编号 `6`）空闲，然后启动训练。状态、日志和 checkpoint 位于项目根目录的 `runs/yellow_block_slot_20261210/`。
