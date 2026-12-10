@@ -1,6 +1,9 @@
 """Map the UR10e vegetable demonstration and deployment fields to OpenPI."""
 
+import dataclasses
+
 import numpy as np
+from PIL import Image
 
 from openpi import transforms
 
@@ -17,14 +20,20 @@ def _rgb_image(value) -> np.ndarray:
     return image
 
 
+@dataclasses.dataclass(frozen=True)
 class VegetableInputs(transforms.DataTransformFn):
+    letterbox: bool = False
+
     def __call__(self, data: dict) -> dict:
         external = _rgb_image(data["image"])
+        wrist = _rgb_image(data["wrist_image"])
+        if self.letterbox:
+            external, wrist = (_letterbox_rgb224(image) for image in (external, wrist))
         inputs = {
             "state": np.asarray(data["state"]),
             "image": {
                 "base_0_rgb": external,
-                "left_wrist_0_rgb": _rgb_image(data["wrist_image"]),
+                "left_wrist_0_rgb": wrist,
                 "right_wrist_0_rgb": np.zeros_like(external),
             },
             "image_mask": {"base_0_rgb": np.True_, "left_wrist_0_rgb": np.True_, "right_wrist_0_rgb": np.False_},
@@ -34,6 +43,37 @@ class VegetableInputs(transforms.DataTransformFn):
         if "prompt" in data:
             inputs["prompt"] = data["prompt"]
         return inputs
+
+
+def _letterbox_rgb224(image: np.ndarray) -> np.ndarray:
+    if image.shape == (224, 224, 3):
+        return image
+    rgb = Image.fromarray(image).convert("RGB")
+    scale = max(rgb.width / 224, rgb.height / 224)
+    width, height = int(rgb.width / scale), int(rgb.height / scale)
+    canvas = Image.new("RGB", (224, 224))
+    canvas.paste(rgb.resize((width, height), Image.Resampling.BILINEAR), ((224 - width) // 2, (224 - height) // 2))
+    return np.asarray(canvas)
+
+
+class WeakPairedPhotometric(transforms.DataTransformFn):
+    """Match the CBR training augmentation and preserve the 4:3 cameras' letterbox."""
+
+    def __call__(self, data: dict) -> dict:
+        brightness = np.random.uniform(0.93, 1.07)
+        contrast = np.random.uniform(0.93, 1.07)
+        saturation = np.random.uniform(0.95, 1.05)
+        images = dict(data["image"])
+        for key in ("base_0_rgb", "left_wrist_0_rgb"):
+            image = images[key].copy()
+            roi = image[28:196].astype(np.float32)
+            mean = roi.mean(axis=(0, 1), keepdims=True)
+            roi = mean + (roi - mean) * contrast
+            gray = roi.mean(axis=-1, keepdims=True)
+            roi = gray + (roi - gray) * saturation
+            image[28:196] = np.clip(np.rint(roi * brightness), 0, 255).astype(np.uint8)
+            images[key] = image
+        return {**data, "image": images}
 
 
 class VegetableOutputs(transforms.DataTransformFn):

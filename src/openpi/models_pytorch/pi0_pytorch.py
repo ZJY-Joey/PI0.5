@@ -337,9 +337,11 @@ class PI0Pytorch(nn.Module):
 
         return embs, pad_masks, att_masks, adarms_cond
 
-    def forward(self, observation, actions, noise=None, time=None, delay=None) -> Tensor:
+    def forward(self, observation, actions, noise=None, time=None, delay=None, *, return_per_token_loss=False) -> Tensor:
         """Do a full training forward pass and compute the loss."""
-        images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=True)
+        images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(
+            observation, train=self.training and self.config.pytorch_image_augmentation
+        )
 
         if noise is None:
             noise = self.sample_noise(actions.shape, actions.device)
@@ -419,6 +421,8 @@ class PI0Pytorch(nn.Module):
         losses = F.mse_loss(u_t, v_t, reduction="none")
         if self.config.action_loss_dim is not None:
             losses = losses[..., : self.config.action_loss_dim]
+        if return_per_token_loss:
+            return losses
         if prefix_mask is not None:
             postfix_mask = (~prefix_mask).to(dtype=losses.dtype)
             denom = (postfix_mask.sum(dim=1) * losses.shape[-1]).clamp_min(1.0)

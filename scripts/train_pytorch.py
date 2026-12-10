@@ -25,6 +25,7 @@ Multi-Node Training:
 
 import dataclasses
 import gc
+import json
 import logging
 import os
 import platform
@@ -45,6 +46,7 @@ import openpi.models_pytorch.pi0_pytorch
 import openpi.shared.normalize as _normalize
 import openpi.training.config as _config
 import openpi.training.data_loader as _data
+import openpi.training.ur10e_rtc_validation as _rtc_validation
 
 
 def init_logging():
@@ -124,7 +126,7 @@ def set_seed(seed: int, local_rank: int):
 
 def build_datasets(config: _config.TrainConfig):
     # Use the unified data loader with PyTorch framework
-    data_loader = _data.create_data_loader(config, framework="pytorch", shuffle=True)
+    data_loader = _data.create_data_loader(config, framework="pytorch", shuffle=True, training=True)
     return data_loader, data_loader.data_config()
 
 
@@ -166,16 +168,21 @@ def load_pretrained_weights(model, path):
             tensor.data = tensor.data.to(dtype=dtype)
 
 
-def save_checkpoint(model, optimizer, global_step, config, is_main, data_config):
+def save_checkpoint(model, optimizer, global_step, config, is_main, data_config, *, validation_metrics=None):
     """Save a checkpoint with model state, optimizer state, and metadata."""
     if not is_main:
         return
 
-    # Only save if it's time to save or if it's the final step
-    if (global_step % config.save_interval == 0 and global_step > 0) or global_step == config.num_train_steps:
+    scheduled = (
+        global_step in config.pytorch_save_steps
+        if config.pytorch_save_steps is not None
+        else global_step > 0 and global_step % config.save_interval == 0
+    )
+    if validation_metrics is not None or scheduled or global_step == config.num_train_steps:
         # Create temporary directory for atomic checkpoint saving
-        final_ckpt_dir = config.checkpoint_dir / f"{global_step}"
-        tmp_ckpt_dir = config.checkpoint_dir / f"tmp_{global_step}"
+        name = "best" if validation_metrics is not None else str(global_step)
+        final_ckpt_dir = config.checkpoint_dir / name
+        tmp_ckpt_dir = config.checkpoint_dir / f"tmp_{name}"
 
         # Remove any existing temp directory and create new one
         if tmp_ckpt_dir.exists():
@@ -186,8 +193,10 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
         model_to_save = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
         safetensors.torch.save_model(model_to_save, tmp_ckpt_dir / "model.safetensors")
 
-        # Save optimizer state using PyTorch format
-        torch.save(optimizer.state_dict(), tmp_ckpt_dir / "optimizer.pt")
+        if validation_metrics is None:
+            torch.save(optimizer.state_dict(), tmp_ckpt_dir / "optimizer.pt")
+        else:
+            (tmp_ckpt_dir / "validation.json").write_text(json.dumps(validation_metrics, indent=2) + "\n")
 
         # Save training metadata (avoid saving full config to prevent JAX/Flax compatibility issues)
         metadata = {
@@ -380,6 +389,11 @@ def train_loop(config: _config.TrainConfig):
 
     # Pass the original batch size to data loader - it will handle DDP splitting internally
     loader, data_config = build_datasets(config)
+    eval_interval = config.ur10e_rtc_validation_interval
+    if is_main and eval_interval is not None:
+        val_dataset, val_episodes = _rtc_validation.load_split(config, data_config)
+        best_file = config.checkpoint_dir / "best" / "validation.json"
+        best_val_rtc = json.loads(best_file.read_text())["val_loss_rtc"] if resuming and best_file.is_file() else np.inf
 
     # Log sample images to wandb on first batch
     if is_main and config.wandb_enabled and not resuming:
@@ -628,6 +642,23 @@ def train_loop(config: _config.TrainConfig):
                 infos = []  # Reset stats collection
 
             global_step += 1
+            if eval_interval is not None and (global_step % eval_interval == 0 or global_step == config.num_train_steps):
+                if is_main:
+                    eval_model = model.module if use_ddp else model
+                    metrics = _rtc_validation.evaluate(eval_model, val_dataset, val_episodes, data_config.norm_stats, device)
+                    metrics["step"] = global_step
+                    with (config.checkpoint_dir / "validation.jsonl").open("a") as log:
+                        log.write(json.dumps(metrics) + "\n")
+                    logging.info("Step %d validation: %s", global_step, metrics)
+                    if config.wandb_enabled:
+                        wandb.log(metrics, step=global_step)
+                    if metrics["val_loss_rtc"] < best_val_rtc:
+                        save_checkpoint(
+                            model, optim, global_step, config, is_main, data_config, validation_metrics=metrics
+                        )
+                        best_val_rtc = metrics["val_loss_rtc"]
+                if use_ddp:
+                    dist.barrier()
             # Save checkpoint using the new mechanism
             save_checkpoint(model, optim, global_step, config, is_main, data_config)
 

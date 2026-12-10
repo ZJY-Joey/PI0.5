@@ -1,5 +1,24 @@
 # π0.5 · UR10e 蔬菜入篮
 
+## V3 finetune from CBR
+
+`pi05_ur10e_vegetable_v3_finetune_from_cbr` 从 π0.5 Base 初始化。使用
+`vegetable_v21_h10` 的 109/24/24 轨迹划分，由 OpenPI LeRobot loader 取 50 步动作窗口。
+训练集使用逐帧 q01/q99 和双相机弱颜色增强，保留 OpenPI 的按帧分布式 shuffle。
+全局 batch 32，1,000 步 warmup 到 `5e-5`，余弦衰减到第 6,000 步的 `2.5e-6`，
+AdamW weight decay `0.01`。训练保留 all157 的 Action Expert 冻结范围和 RTC loss。
+
+```bash
+# HF_LEROBOT_HOME 下包含 vegetable_v21_h10/{train,val,test}。
+cfg=pi05_ur10e_vegetable_v3_finetune_from_cbr
+python scripts/compute_norm_stats.py --config-name "$cfg"
+torchrun --standalone --nproc_per_node=4 scripts/train_pytorch.py "$cfg" \
+  --exp-name ur10e-v3 --pytorch-weight-path "$PI05_BASE" --no-wandb-enabled
+```
+
+每 500 步在固定验证窗口上评估 flow loss 和离线换块。最低 `val_loss_rtc` 的模型保存到
+`best/`，第 3k、4k、5k、6k 步各保存一个可恢复的训练 checkpoint。
+
 ## 全量 157 条轨迹 Action Expert + 训练时 RTC
 
 `pi05_ur10e_vegetable_all157_action_expert_rtc` 沿用 Stage 1 Action Expert 的架构、30 Hz 50 步动作块、全局 batch 32、AdamW 与仅微调动作专家策略，并将数据扩展到三个阶段的全部 157 条合格轨迹（Stage 1: 51、Stage 2: 54、Stage 3: 52），同时启用训练时 RTC（arXiv:2512.05964）：

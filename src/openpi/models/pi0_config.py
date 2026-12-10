@@ -33,6 +33,7 @@ class Pi0Config(_model.BaseModelConfig):
     discrete_state_input: bool = None  # type: ignore
 
     pytorch_compile_mode: str | None = "max-autotune"
+    pytorch_image_augmentation: bool = True
 
     # Training-time Real-Time Chunking (arXiv:2512.05964) settings.
     rtc_training_max_delay: int = 0

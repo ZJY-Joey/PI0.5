@@ -78,6 +78,8 @@ class DataConfig:
     # before the data is normalized. See `model.Observation` and `model.Actions` to learn about the
     # normalized data.
     data_transforms: _transforms.Group = dataclasses.field(default_factory=_transforms.Group)
+    training_transforms: Sequence[_transforms.DataTransformFn] = ()
+    norm_stats_from_raw_frames: bool = False
     # Model specific transforms. Will be applied after the data is normalized.
     model_transforms: _transforms.Group = dataclasses.field(default_factory=_transforms.Group)
     # If true, will use quantile normalization. Otherwise, normal z-score normalization will be used.
@@ -468,15 +470,21 @@ class LeRobotDROIDDataConfig(DataConfigFactory):
 
 @dataclasses.dataclass(frozen=True)
 class LeRobotUr10eVegetableDataConfig(DataConfigFactory):
+    github_preprocessing: bool = False
+
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
             prompt_from_task=True,
             data_transforms=_transforms.Group(
-                inputs=[ur10e_vegetable_policy.VegetableInputs()],
+                inputs=[ur10e_vegetable_policy.VegetableInputs(letterbox=self.github_preprocessing)],
                 outputs=[ur10e_vegetable_policy.VegetableOutputs()],
             ),
+            training_transforms=(
+                (ur10e_vegetable_policy.WeakPairedPhotometric(),) if self.github_preprocessing else ()
+            ),
+            norm_stats_from_raw_frames=self.github_preprocessing,
             model_transforms=ModelTransformFactory(default_prompt=ur10e_vegetable_policy.PROMPT)(model_config),
         )
 
@@ -538,6 +546,10 @@ class TrainConfig:
     log_interval: int = 100
     # How often (in steps) to save checkpoints.
     save_interval: int = 1000
+    # Explicit PyTorch checkpoint milestones. When set, these replace the regular interval.
+    pytorch_save_steps: tyro.conf.Suppress[tuple[int, ...] | None] = None
+    # Evaluate the original UR10e vegetable held-out split at this interval.
+    ur10e_rtc_validation_interval: tyro.conf.Suppress[int | None] = None
     # If set, any existing checkpoints matching step % keep_period == 0 will not be deleted.
     keep_period: int | None = 5000
 
@@ -619,6 +631,40 @@ _CONFIGS = [
             "rtc_denoise_steps": 6,
             "rtc_training_max_delay": 15,
             "rtc_training_zero_delay_prob": 0.2,
+        },
+    ),
+    TrainConfig(
+        name="pi05_ur10e_vegetable_v3_finetune_from_cbr",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            pytorch_compile_mode=None,
+            pytorch_image_augmentation=False,
+            rtc_training_max_delay=15,
+            rtc_training_zero_delay_prob=0.2,
+            action_loss_dim=7,
+        ),
+        data=LeRobotUr10eVegetableDataConfig(
+            repo_id="vegetable_v21_h10/train",
+            github_preprocessing=True,
+        ),
+        pytorch_train_action_expert_only=True,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=6_000,
+            decay_lr=2.5e-6,
+        ),
+        optimizer=_optimizer.AdamW(weight_decay=0.01),
+        batch_size=32,
+        num_train_steps=6_000,
+        max_train_steps=6_000,
+        pytorch_save_steps=(3_000, 4_000, 5_000, 6_000),
+        ur10e_rtc_validation_interval=500,
+        policy_metadata={
+            "action_horizon": 50,
+            "execution_horizon": 20,
+            "rtc_denoise_steps": 10,
+            "rtc_training_max_delay": 15,
         },
     ),
     #

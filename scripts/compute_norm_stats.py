@@ -5,7 +5,9 @@ will compute the mean and standard deviation of the data in the dataset and save
 to the config assets directory.
 """
 
+from lerobot.common.datasets.lerobot_dataset import HF_LEROBOT_HOME
 import numpy as np
+import pyarrow.parquet as pq
 import tqdm
 import tyro
 
@@ -89,6 +91,28 @@ def create_rlds_dataloader(
 def main(config_name: str, max_frames: int | None = None):
     config = _config.get_config(config_name)
     data_config = config.data.create(config.assets_dirs, config.model)
+
+    if data_config.norm_stats_from_raw_frames:
+        if max_frames is not None:
+            raise ValueError("The V3 normalization uses every raw training frame; omit --max-frames.")
+        files = sorted((HF_LEROBOT_HOME / data_config.repo_id / "data").glob("chunk-*/*.parquet"))
+        if not files:
+            raise FileNotFoundError(f"No training Parquet files found for {data_config.repo_id} in {HF_LEROBOT_HOME}")
+        columns = ("state", "actions")
+        frames = {key: [] for key in columns}
+        for path in files:
+            table = pq.read_table(path, columns=list(columns))
+            for key in columns:
+                frames[key].append(np.asarray(table[key].to_pylist(), dtype=np.float32))
+        norm_stats = {}
+        for key, values in frames.items():
+            raw = np.concatenate(values).astype(np.float64)
+            low, high = np.quantile(raw, [0.01, 0.99], axis=0)
+            norm_stats[key] = normalize.NormStats(mean=raw.mean(axis=0), std=raw.std(axis=0), q01=low, q99=high)
+        output_path = config.assets_dirs / data_config.asset_id
+        print(f"Writing raw-frame stats to: {output_path}")
+        normalize.save(output_path, norm_stats)
+        return
 
     if data_config.rlds_data_dir is not None:
         data_loader, num_batches = create_rlds_dataloader(
