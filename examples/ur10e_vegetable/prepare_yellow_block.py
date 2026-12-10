@@ -1,0 +1,94 @@
+"""Export successful UR10e first-slot demonstrations into LeRobot v2.1 splits."""
+
+import argparse
+import json
+from pathlib import Path
+import random
+from tempfile import TemporaryDirectory
+
+import export
+
+from openpi.training.config import get_config
+
+CONFIG_NAME = "pi05_ur10e_yellow_block_slot1_action_expert"
+CAPTURE_TASK = "place_yellow_block_in_empty_slot"
+CAPTURE_OBJECT = "yellow_rectangular_block"
+HOLDOUT_SIZE = 10
+
+
+def build_manifest(raw: Path, *, horizon: int, prompt: str, seed: int) -> dict:
+    episodes = []
+    skipped = {}
+    for directory in sorted(raw.glob("episode_*")):
+        if not directory.is_dir():
+            continue
+        if not (directory / "READY").is_file():
+            skipped[directory.name] = "missing READY"
+            continue
+        metadata = json.loads((directory / "metadata.json").read_text())
+        validation = json.loads((directory / "validation.json").read_text())
+        if (metadata.get("task"), metadata.get("object")) != (CAPTURE_TASK, CAPTURE_OBJECT):
+            raise ValueError(f"Unexpected capture task or object in {directory.name}")
+        if metadata.get("outcome") != "success":
+            skipped[directory.name] = f"outcome: {metadata.get('outcome')}"
+            continue
+        if not metadata.get("eligible_for_training_export") or not validation.get("valid") or validation.get("errors"):
+            skipped[directory.name] = "capture did not pass export validation"
+            continue
+        frames = metadata["num_frames"]
+        if metadata["capture_fps"] != export.FPS or frames != validation["num_frames"]:
+            raise ValueError(f"Frame rate or count does not match the capture contract in {directory.name}")
+        if frames < horizon:
+            skipped[directory.name] = f"fewer than {horizon} frames"
+            continue
+        episodes.append({"episode": directory.name, "n": frames, "start": 0, "stop": frames, "gaps": []})
+
+    if len(episodes) <= 2 * HOLDOUT_SIZE:
+        raise ValueError(f"Found {len(episodes)} eligible successes; need more than {2 * HOLDOUT_SIZE} to split")
+    held_out = random.Random(seed).sample([row["episode"] for row in episodes], 2 * HOLDOUT_SIZE)
+    validation_ids = set(held_out[:HOLDOUT_SIZE])
+    test_ids = set(held_out[HOLDOUT_SIZE:])
+    for row in episodes:
+        episode = row["episode"]
+        if episode in validation_ids:
+            row["split"] = "val"
+        elif episode in test_ids:
+            row["split"] = "test"
+        else:
+            row["split"] = "train"
+    return {"fps": export.FPS, "task": prompt, "horizon": horizon, "seed": seed, "episodes": episodes, "skipped": skipped}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--raw", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if not args.raw.is_dir():
+        raise FileNotFoundError(args.raw)
+    if args.output.exists():
+        raise FileExistsError(args.output)
+
+    config = get_config(CONFIG_NAME)
+    prompt = config.data.default_prompt
+    manifest = build_manifest(args.raw, horizon=config.model.action_horizon, prompt=prompt, seed=config.seed)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".yellow-block-export-", dir=args.output.parent) as directory:
+        staging = Path(directory)
+        manifest_path = staging / "manifest.json"
+        export.put_json(manifest_path, manifest)
+        dataset = staging / "dataset"
+        export.main(
+            args.raw,
+            dataset,
+            manifest_path,
+            write_norm_stats=False,
+            capture_task=CAPTURE_TASK,
+            capture_object=CAPTURE_OBJECT,
+            task_prompt=prompt,
+        )
+        dataset.rename(args.output)
+
+
+if __name__ == "__main__":
+    main()

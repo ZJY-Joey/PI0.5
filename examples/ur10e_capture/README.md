@@ -38,3 +38,25 @@ USB 输入节点读取六轴舵机初值，程序启用跟随时重新取零。�
 原 Vision Pro 流程继续在 `~/code/teleopration/scripts/` 使用相机、UR 后端、AVP 输入和 collect 四个入口。
 
 GELLO 的反馈用新的 RTDE `target_q` 样本和 Robotiq `PRE` 检查。遥测记录关节目标命中、向目标推进和超时三种情况；视频对应的动作标签仍取控制器读回的目标 TCP 和 `PRE`。关节目标推进表示控制器轨迹在跟随请求，实际关节位置单独记录在 `extended_state.actual_q`。
+
+## 黄块第一槽 π0.5 微调
+
+`pi05_ur10e_yellow_block_slot1_action_expert` 从 π0.5 Base 初始化，只训练动作专家、动作投影和时间 MLP。沿用 30 Hz 双相机、7 维绝对 TCP／夹爪动作和 50 步预测窗口。固定执行首轮 2,000 步，保留弱颜色增强。
+
+导出只纳入带 `READY`、通过校验并标为成功的回合。按固定种子整条留出各 10 条验证和测试轨迹，其余用于训练。导出会检查双路帧的哈希，并写出 `episode_manifest.json`、`summary.json` 和 `COMPLETE`。任务指令统一为 `Insert the yellow block into the first slot of the tray.`。
+
+在 `myk` 打开 `devel/pi05-yellow-block-slot` 的独立 checkout，从仓库根目录运行：
+
+```bash
+nohup bash examples/ur10e_vegetable/launch_yellow_block_myk.sh </dev/null >/dev/null 2>&1 &
+```
+
+可以用 `mark_yellow_block_transfer.py snapshot` 在源端生成清单，把清单交给 `myk` 上的 `mark_yellow_block_transfer.py wait`。它核对最终 `training_raw/` 的回合、文件路径、大小和录制元数据，匹配后写出 `TRANSFER_COMPLETE`。
+
+也可以让传输工具成功退出后直接写整批完成标记。接收端已有的 `training_raw/` 位于该目录下。
+
+```bash
+touch /mnt/data/nas/B_zone_nas/mayukai/jiayi/pi05_ur10e_vegetable/data/ur10e_yellow_block_slot_20261210/TRANSFER_COMPLETE
+```
+
+导出完成后只用训练集计算归一化统计。启动器等待 `myk` 的物理 PPU 05（设备编号 `5`）空闲，然后启动训练。状态、日志和 checkpoint 位于项目根目录的 `runs/yellow_block_slot_20261210/`。

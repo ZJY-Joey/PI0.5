@@ -49,16 +49,26 @@ def encode_pair(args):
         images[field]=(im,{"bytes":encoded.getvalue(),"path":None})
     return images
 
-def main(raw, out, manifest, *, splits=("train", "val", "test"), write_norm_stats=True):
+def main(
+    raw,
+    out,
+    manifest,
+    *,
+    splits=("train", "val", "test"),
+    write_norm_stats=True,
+    capture_task="place_in_basket",
+    capture_object="vegetable",
+    task_prompt=TASK,
+):
     out.mkdir(parents=True,exist_ok=True)
     if (out/"COMPLETE").exists():raise FileExistsError(out/"COMPLETE")
     spec=json.loads(manifest.read_text())
     horizon = spec["horizon"]
-    assert (spec["fps"], spec["task"]) == (FPS, TASK) and horizon > 0
+    assert (spec["fps"], spec["task"]) == (FPS, task_prompt) and horizon > 0
     accepted=[r for r in spec["episodes"] if "split" in r]
     assert len({r["episode"] for r in accepted})==len(accepted)
-    groups={r["scene_group"]:r["split"] for r in accepted}
-    assert all(groups[r["scene_group"]]==r["split"] for r in accepted)
+    groups={r["scene_group"]:r["split"] for r in accepted if "scene_group" in r}
+    assert all(groups[r["scene_group"]]==r["split"] for r in accepted if "scene_group" in r)
     dimensions=["x_m","y_m","z_m","rx_rad","ry_rad","rz_rad","gripper_open_positive"]
     vec={"dtype":"float32","shape":(7,),"names":dimensions}
     image={"dtype":"image","shape":(224,224,3),"names":["height","width","channel"]}
@@ -74,7 +84,9 @@ def main(raw, out, manifest, *, splits=("train", "val", "test"), write_norm_stat
             for idx,entry in enumerate(subset):
                 d=raw/entry["episode"]
                 m=json.loads((d/"metadata.json").read_text())
-                assert (d/"READY").exists() and m["task"]=="place_in_basket" and m["object"]=="vegetable" and m["outcome"]=="success"
+                assert (d/"READY").exists() and (m["task"], m["object"], m["outcome"]) == (
+                    capture_task, capture_object, "success"
+                )
                 rows=[json.loads(l) for l in (d/"records.jsonl").read_text().splitlines()]
                 assert len(rows)==entry["n"]
                 rows=rows[entry["start"]:entry["stop"]]
@@ -108,9 +120,10 @@ def main(raw, out, manifest, *, splits=("train", "val", "test"), write_norm_stat
                     imstats.update({key:np.array(imstats[key]).reshape(3,1,1).tolist() for key in ("min","max","mean","std")})
                     imstats["count"]=[len(pix)];estats[k]=imstats
                 ep_stats.append({"episode_index":idx,"stats":estats})
-                episodes.append({"episode_index":idx,"tasks":[TASK],"length":n})
-                starts.append(dict(episode_index=idx,raw_episode=d.name,scene_group=entry["scene_group"],
-                                   stage=entry["stage"],global_start=index,valid_starts=count,raw_first=entry["start"],raw_stop=entry["stop"]))
+                episodes.append({"episode_index":idx,"tasks":[task_prompt],"length":n})
+                starts.append(dict(episode_index=idx,raw_episode=d.name,global_start=index,valid_starts=count,
+                                   raw_first=entry["start"],raw_stop=entry["stop"],
+                                   **{key: entry[key] for key in ("scene_group", "stage") if key in entry}))
                 if split == "train" and write_norm_stats:
                     states.append(s[:count])
                     # Match the actions visible across all complete training windows.
@@ -120,7 +133,7 @@ def main(raw, out, manifest, *, splits=("train", "val", "test"), write_norm_stat
         info=create_empty_dataset_info("v2.1",FPS,"ur10e",features,False)
         info.update(total_episodes=len(subset),total_frames=index,total_tasks=1,total_chunks=1,splits={split:f"0:{len(subset)}"})
         put_json(meta/"info.json",info);jsonlines(meta/"episodes.jsonl",episodes);jsonlines(meta/"episodes_stats.jsonl",ep_stats)
-        jsonlines(meta/"tasks.jsonl",[{"task_index":0,"task":TASK}]);put_json(meta/"full_windows.json",starts)
+        jsonlines(meta/"tasks.jsonl",[{"task_index":0,"task":task_prompt}]);put_json(meta/"full_windows.json",starts)
         summary[split]={"episodes":len(subset),"frames":index,"starts":sum(r["valid_starts"] for r in starts)}
     if write_norm_stats:
         put_json(

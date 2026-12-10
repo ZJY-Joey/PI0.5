@@ -471,6 +471,8 @@ class LeRobotDROIDDataConfig(DataConfigFactory):
 @dataclasses.dataclass(frozen=True)
 class LeRobotUr10eVegetableDataConfig(DataConfigFactory):
     github_preprocessing: bool = False
+    default_prompt: str = ur10e_vegetable_policy.PROMPT
+    weak_photometric_augmentation: bool = False
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
@@ -482,10 +484,12 @@ class LeRobotUr10eVegetableDataConfig(DataConfigFactory):
                 outputs=[ur10e_vegetable_policy.VegetableOutputs()],
             ),
             training_transforms=(
-                (ur10e_vegetable_policy.WeakPairedPhotometric(),) if self.github_preprocessing else ()
+                (ur10e_vegetable_policy.WeakPairedPhotometric(),)
+                if self.github_preprocessing or self.weak_photometric_augmentation
+                else ()
             ),
             norm_stats_from_raw_frames=self.github_preprocessing,
-            model_transforms=ModelTransformFactory(default_prompt=ur10e_vegetable_policy.PROMPT)(model_config),
+            model_transforms=ModelTransformFactory(default_prompt=self.default_prompt)(model_config),
         )
 
 
@@ -596,6 +600,18 @@ class TrainConfig:
 
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
+    TrainConfig(
+        name="pi05_ur10e_yellow_block_slot1_action_expert",
+        model=pi0_config.Pi0Config(pi05=True, pytorch_image_augmentation=False),
+        data=LeRobotUr10eVegetableDataConfig(
+            repo_id="ur10e_yellow_block_slot_20261210/train",
+            default_prompt="Insert the yellow block into the first slot of the tray.",
+            weak_photometric_augmentation=True,
+        ),
+        pytorch_train_action_expert_only=True,
+        num_train_steps=2_000,
+        max_train_steps=4_000,
+    ),
     TrainConfig(
         name="pi05_ur10e_vegetable_stage1_action_expert",
         model=pi0_config.Pi0Config(pi05=True),
