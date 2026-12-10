@@ -696,6 +696,16 @@ _CONFIGS = [
         max_train_steps=2_000,
         pytorch_save_steps=(1_000, 2_000),
     ),
+    dataclasses.replace(
+        _UR10E_V3,
+        name="pi05_ur10e_vegetable_v3_vlm_lora_from_base",
+        model=dataclasses.replace(_UR10E_V3.model),
+        pytorch_vlm_lora=PytorchVlmLoraConfig(),
+        lr_schedule=dataclasses.replace(_UR10E_V3.lr_schedule, warmup_steps=300, decay_steps=4_000),
+        num_train_steps=4_000,
+        max_train_steps=4_000,
+        pytorch_save_steps=(2_000, 4_000),
+    ),
     #
     # Inference Aloha configs.
     #

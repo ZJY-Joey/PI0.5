@@ -19,6 +19,15 @@ torchrun --standalone --nproc_per_node=4 scripts/train_pytorch.py "$cfg" \
 每 500 步在固定验证窗口上评估 flow loss 和离线换块。最低 `val_loss_rtc` 的模型保存到
 `best/`，第 3k、4k、5k、6k 步各保存一个可恢复的训练 checkpoint。
 
+### V3 Action Expert + VLM LoRA
+
+- PPU 04 从正在运行的 all157 基线第 4,000 步接力。基线写完 checkpoint 后释放 PPU 04，
+  `launch_lora_after_4000.sh` 继承其权重和归一化统计，联合训练 2,000 步。
+- PPU 05 用 `launch_lora_from_base.sh` 从 π0.5 Base 直接联合训练 4,000 步，保留 2k 和 4k。
+  使用 `vegetable_v21_h10` 的 109/24/24 划分，仅用训练集计算归一化。验证集用于选 `best`。
+- 两边全局 batch 都为 32，VLM LoRA 的 rank/alpha/dropout 为 16/32/0.05。
+  Expert 和 LoRA 的峰值 LR 在 PPU 04 分别为 `2.5e-5` 和 `5e-5`，在 PPU 05 均为 `5e-5`。
+
 ## 全量 157 条轨迹 Action Expert + 训练时 RTC
 
 `pi05_ur10e_vegetable_all157_action_expert_rtc` 沿用 Stage 1 Action Expert 的架构、30 Hz 50 步动作块、全局 batch 32、AdamW 与仅微调动作专家策略，并将数据扩展到三个阶段的全部 157 条合格轨迹（Stage 1: 51、Stage 2: 54、Stage 3: 52），同时启用训练时 RTC（arXiv:2512.05964）：
