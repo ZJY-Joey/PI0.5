@@ -28,6 +28,9 @@ torchrun --standalone --nproc_per_node=4 scripts/train_pytorch.py "$cfg" \
 - 两边全局 batch 都为 32，VLM LoRA 的 rank/alpha/dropout 为 16/32/0.05。
   Expert 和 LoRA 的峰值 LR 在 PPU 04 分别为 `2.5e-5` 和 `5e-5`，在 PPU 05 均为 `5e-5`。
 
+已启动的 V3 任务可以用 `tensorboard_from_logs.py --logdir "$PI05_CODE/tensorboard/ur10e_vegetable/v3" <run-dir> ...`
+补写并持续更新 TensorBoard。每个任务单独记录每步 loss、学习率、梯度范数和验证指标。
+
 ## 全量 157 条轨迹 Action Expert + 训练时 RTC
 
 `pi05_ur10e_vegetable_all157_action_expert_rtc` 沿用 Stage 1 Action Expert 的架构、30 Hz 50 步动作块、全局 batch 32、AdamW 与仅微调动作专家策略，并将数据扩展到三个阶段的全部 157 条合格轨迹（Stage 1: 51、Stage 2: 54、Stage 3: 52），同时启用训练时 RTC（arXiv:2512.05964）：
