@@ -81,8 +81,12 @@ run_pane() {
             validate_checkpoint
             export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-/home/changan/code/PI0.5/examples/ur10e_slot/.venv}"
             export TORCH_COMPILE_DISABLE=1 OMP_NUM_THREADS=4
+            rtc_args=()
+            if [[ $rtc_version == v2 ]]; then
+                rtc_args=(--rtc-denoise-steps "${PI05_RTC_DENOISE_STEPS:-10}")
+            fi
             printf '启动 RTC %s 推理服务:\n  config:     %s\n  checkpoint: %s\n' "${rtc_version^^}" "$policy_config" "$checkpoint"
-            exec ./run-python scripts/serve_policy.py --port 8765 --rtc --rtc-version "$rtc_version" policy:checkpoint \
+            exec ./run-python scripts/serve_policy.py --port 8765 --rtc --rtc-version "$rtc_version" "${rtc_args[@]}" policy:checkpoint \
                 --policy.config="$policy_config" --policy.dir="$checkpoint"
             ;;
         backend)

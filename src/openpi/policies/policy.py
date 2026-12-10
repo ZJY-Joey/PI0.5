@@ -129,6 +129,15 @@ class Policy(BasePolicy):
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
         rtc_request = inputs.pop("rtc", None)
+        if "prefix_actions" in inputs or "prefix_delay" in inputs:
+            if self._rtc_mode != "v2" or rtc_request is not None:
+                raise ValueError("prefix_actions and prefix_delay require --rtc --rtc-version v2 without a legacy rtc payload")
+            prefix = inputs.pop("prefix_actions", None)
+            prefix_delay = inputs.pop("prefix_delay", None)
+            if type(prefix_delay) is int and prefix_delay == 0 and (prefix is None or np.asarray(prefix).size == 0):
+                rtc_request = None
+            else:
+                rtc_request = {"previous_actions": prefix, "inference_delay": prefix_delay}
         expected_action_dim = getattr(self._model.config, "action_loss_dim", None) or 7
         delay = None
         if rtc_request is not None:

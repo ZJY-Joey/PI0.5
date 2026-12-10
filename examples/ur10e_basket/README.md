@@ -98,7 +98,7 @@ cd /media/changan/RTL9210C/VLA/pi05/openpi
 cd /media/changan/RTL9210C/VLA/pi05/openpi
 export UV_PROJECT_ENVIRONMENT=/home/changan/code/PI0.5/examples/ur10e_slot/.venv
 # V2 RTC（默认 --rtc-version v2）
-TORCH_COMPILE_DISABLE=1 OMP_NUM_THREADS=4 ./run-python scripts/serve_policy.py --port 8765 --rtc --rtc-version v2 \
+TORCH_COMPILE_DISABLE=1 OMP_NUM_THREADS=4 ./run-python scripts/serve_policy.py --port 8765 --rtc --rtc-version v2 --rtc-denoise-steps 10 \
   policy:checkpoint \
   --policy.config=pi05_ur10e_vegetable_all157_action_expert_rtc \
   --policy.dir='/media/changan/RTL9210C/pi0.5微调权重/pi05-all157-rtc-action-expert-20261209T155326Z/20000'
@@ -127,14 +127,14 @@ python examples/ur10e_basket/manual_chunk_ur10e.py robot --direct --rtc --init-f
 
 `--init-first` 先调用原来的初始化程序。第一次按 Enter 确认打开夹爪并回位，回位成功后再按一次 Enter 才开始本轮推理和下发。按 Ctrl+C 取消。也可以单独运行 `./examples/ur10e_capture/init.sh` 回位，再运行客户端并省略 `--init-first`。
 
-直接模式下，OpenPI 每次预测 50 个点，采集 backend 按 30 Hz 执行每组 20 个点，单轮默认最大执行 900 步（约 30 s，可通过 `--max-steps N` 调整，设为 `0` 表示不限制），到达上限后自动平缓停机。当前组还在执行时客户端会预取下一组。新预测没及时到达、观测过期或客户端断流时，backend 停止伺服。按 Ctrl+C 停止。可用 `--workspace XMIN XMAX YMIN YMAX ZMIN ZMAX` 指定额外工作区。
+直接模式下，OpenPI 每次预测 50 个点，采集 backend 按 30 Hz 执行，目标每组 20 步。单轮默认最多执行 900 步，可用 `--max-steps N` 调整，`0` 表示不限制。当前组还在执行时客户端会预取下一组。可用 `--workspace XMIN XMAX YMIN YMAX ZMIN ZMAX` 指定工作区。
 
 ### RTC 异步换组（V2 与 V1）
 
-- **V2 RTC（训练时前缀条件，arXiv:2512.05964，默认）**：首块按 `d=0` 无前缀去噪；后续预取块由客户端根据最近 5 次端到端推理延迟的滑动最大值（快升慢降）加 `+2` 步安全裕量，在 `[4, min(rtc_training_max_delay=15, 20)]` 范围内自动决定提前步数 `d`，backend 在本组剩余 `d` 步时携带已承诺执行的动作前缀触发异步推理；服务端使用 checkpoint 自带 `norm_stats.json` 归一化前 `d` 步并以 `prefix_actions` + `prefix_delay=d` 固定为干净前缀（per-token 时间步 `t_i=0`），对其余步执行 6 步去噪（无需反向传播）。
+- **V2 训练时 RTC**。首块发送 `prefix_delay=0`。后续用最近 16 次 WebSocket 往返耗时的中位数估计 `d_est`，按 30 Hz 向上取整，最多 15 步。到目标换块前 `d_est` 步时，客户端从当前游标取对应的 7D 物理动作发给服务端。服务端用当前 checkpoint 的 `norm_stats.json` 归一化，再调用硬前缀推理。响应到达后，backend 从新块的 `d_actual` 下标继续执行，其中 `d_actual` 是预取后实际执行的旧动作步数。
 - **V1 RTC（推理时梯度引导，Black et al. 2025）**：适用于未做训练时 RTC 的 PyTorch π0.5 权重（如 Stage 1）。默认提前 10 步触发预取，服务端在 6 步去噪过程中利用完整重叠前缀和衰减权重（`--rtc-prefix-attention-schedule exp|linear`）对速度场做梯度修正。
 
-RTC 默认使用 6 个去噪积分步，可用服务器的 `--rtc-denoise-steps` 调整。每次预测 50 个动作目标，每组执行 20 步，换组时新组跳过已承诺由旧组执行的前 `d` 个点。预测迟到或切换时序不匹配时，backend 停止伺服。服务端和客户端都需显式开启 RTC。
+V2 启动器默认使用 10 步去噪。加 `--rtc-no-prefix` 可在同一套 V2 预取和换块逻辑下测试无前缀基线。客户端的 `RTC handoff` 日志记录 `d_est`、`d_actual`、超出步数、位置和旋转换块跳变，以及观测到首条新指令下发的耗时。
 
 ### MuJoCo 真机预览
 

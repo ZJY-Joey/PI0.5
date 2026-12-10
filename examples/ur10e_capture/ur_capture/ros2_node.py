@@ -27,6 +27,7 @@ from ur_capture.gello_capture import GELLO_QUEUE_DEPTH
 from ur_capture.gello_capture import MAX_DELTA_TICKS
 from ur_capture.gello_capture import RADIANS_PER_TICK
 from ur_capture.gello_capture import trigger_closure
+from ur_capture.policy_timing import aligned_offset
 from ur_capture.recording_gate import RecordingGate
 
 
@@ -328,6 +329,8 @@ def main() -> None:
             self.policy_stop = False
             self.policy_final = False
             self.policy_previous_stamp = -np.inf
+            self.policy_executed = 0
+            self.policy_max_steps = None
             self.policy_grip = int(applied["PRE"])
             self.policy_idle_deadline = time.monotonic() + 3
             self.policy_original_servo = driver.servo
@@ -338,6 +341,7 @@ def main() -> None:
                 "session": self.policy_session,
                 "rtc_prefix": True,
                 "rtc_scheduled_handoff": True,
+                "rtc_adaptive_handoff": True,
                 "policy_final_block": True,
             })
             return response
@@ -365,10 +369,12 @@ def main() -> None:
             self.policy_ack.publish(msg)
 
         def _activate_policy_plan(self, plan, now, *, handoff):
-            seq, capture, anchor, horizon, steps, lead, workspace, handoff_delay, final = plan
+            seq, capture, anchor, horizon, steps, lead, workspace, handoff_delay, final, adaptive = plan
             elapsed = now - anchor
-            if handoff_delay is not None:
-                if not handoff or self.policy_prefetch != (anchor, handoff_delay):
+            if adaptive and handoff:
+                offset = aligned_offset(self.policy_prefetch[2], self.policy_index, len(horizon))
+            elif handoff_delay is not None:
+                if not handoff or self.policy_prefetch is None or self.policy_prefetch[:2] != (anchor, handoff_delay):
                     raise RuntimeError("RTC prediction does not match the scheduled handoff")
                 if abs(elapsed - handoff_delay * policy_period) > policy_period:
                     raise RuntimeError("RTC handoff missed the scheduled action tick")
@@ -378,25 +384,47 @@ def main() -> None:
                 if not 0 <= now - capture <= args.stale_after or elapsed < 0:
                     raise RuntimeError("Policy observation expired at the handoff")
                 offset = math.floor(elapsed / policy_period) if handoff else 0
-            block = horizon[offset:offset + steps]
-            if len(block) != steps:
+            block = horizon[offset:] if adaptive else horizon[offset:offset + steps]
+            if adaptive and self.policy_max_steps is not None:
+                remaining = self.policy_max_steps - self.policy_executed
+                block = block[:remaining]
+                final = remaining <= min(steps, len(block))
+            if (adaptive and not len(block)) or (not adaptive and len(block) != steps):
                 raise RuntimeError("Policy horizon does not contain enough steps after time alignment")
             if workspace is not None and (
                 np.any(block[:, :3] < workspace[:, 0]) or np.any(block[:, :3] > workspace[:, 1])
             ):
                 raise RuntimeError("Policy waypoint exceeds the requested workspace")
+            start_event = None
+            if adaptive:
+                expected = handoff_delay or 0
+                start_event = {
+                    "d_est": expected,
+                    "d_actual": offset,
+                    "delay_underestimated": offset > expected,
+                    "delay_overrun_ticks": max(0, offset - expected),
+                }
+                if handoff and self.policy_index:
+                    previous = self.policy_block[self.policy_index - 1]
+                    start_event["jump_mm"] = float(np.linalg.norm(block[0, :3] - previous[:3]) * 1000)
+                    rotation = Rotation.from_rotvec(block[0, 3:6]) * Rotation.from_rotvec(previous[3:6]).inv()
+                    start_event["jump_deg"] = float(np.rad2deg(rotation.magnitude()))
             self.policy_sequence = seq
             self.policy_block = block
             self.policy_prefetch = None
             self.policy_horizon = horizon
             self.policy_offset = offset
             self.policy_lead = lead
+            self.policy_target_steps = min(steps, len(block))
+            self.policy_adaptive = adaptive
+            self.policy_start_event = start_event
             self.policy_final = final
             self.policy_workspace = workspace
             self.policy_index = 0
             self.policy_due = now
             self.policy_capture = capture
-            self._reply_policy(seq, kind="started", offset=offset, steps=steps)
+            if not adaptive:
+                self._reply_policy(seq, kind="started", offset=offset, steps=steps)
 
         def _on_policy_command(self, msg):
             try:
@@ -424,6 +452,12 @@ def main() -> None:
                     lead = command["lead"]
                     final = bool(command.get("final", False))
                     handoff_delay = command.get("handoff_delay")
+                    adaptive = command.get("adaptive_handoff", False)
+                    max_steps = command.get("max_steps")
+                    if type(adaptive) is not bool or (
+                        self.policy_block is not None and adaptive != self.policy_adaptive
+                    ):
+                        raise ValueError("Invalid or changed policy handoff mode")
                     bounds = command.get("workspace")
                     workspace = None if bounds is None else np.asarray(bounds, dtype=float)
                     min_lead = 0 if final else 1
@@ -434,14 +468,28 @@ def main() -> None:
                     if workspace is not None and (workspace.shape != (3, 2) or not np.isfinite(workspace).all()
                                                   or np.any(workspace[:, 0] >= workspace[:, 1])):
                         raise ValueError("Invalid policy workspace")
-                    if not 0 <= now - anchor <= now - capture <= args.stale_after:
-                        raise ValueError("Policy observation expired before backend execution")
                     if handoff_delay is not None and (
-                        type(handoff_delay) is not int or not 1 <= handoff_delay <= len(actions) - steps
-                        or self.policy_block is None or self.policy_prefetch != (anchor, handoff_delay)
+                        type(handoff_delay) is not int or not 1 <= handoff_delay <= len(actions) - (0 if adaptive else steps)
+                        or self.policy_prefetch is None or self.policy_prefetch[:2] != (anchor, handoff_delay)
                     ):
                         raise ValueError("RTC prediction does not match the scheduled handoff")
-                    plan = (seq, capture, anchor, actions, steps, lead, workspace, handoff_delay, final)
+                    if adaptive:
+                        if max_steps is not None and (type(max_steps) is not int or max_steps < 1):
+                            raise ValueError("Invalid policy step limit")
+                        if self.policy_block is None:
+                            self.policy_max_steps = max_steps
+                        elif handoff_delay is None or not self.policy_adaptive or max_steps != self.policy_max_steps:
+                            raise ValueError("Adaptive handoff must match the active policy session")
+                    is_adaptive_handoff = adaptive and self.policy_block is not None
+                    # An adaptive result is aligned by executed ticks and expires with the action horizon.
+                    max_age = len(actions) * policy_period if is_adaptive_handoff else args.stale_after
+                    if not 0 <= now - anchor <= now - capture < max_age:
+                        if is_adaptive_handoff:
+                            self.policy_prefetch = None
+                            self._reply_policy(seq, kind="discarded", reason="stale_observation")
+                            return
+                        raise ValueError("Policy observation expired before backend execution")
+                    plan = (seq, capture, anchor, actions, steps, lead, workspace, handoff_delay, final, adaptive)
                     if self.policy_block is None:
                         self._activate_policy_plan(plan, now, handoff=False)
                         self.policy_heartbeat = now
@@ -479,8 +527,8 @@ def main() -> None:
                     return
                 if now - self.policy_due > policy_period:
                     raise RuntimeError("Policy backend missed a servo deadline")
-                if self.policy_index == len(self.policy_block):
-                    self._reply_policy(self.policy_sequence, kind="complete", steps=len(self.policy_block))
+                if self.policy_index == len(self.policy_block) or (self.policy_adaptive and self.policy_next is not None):
+                    self._reply_policy(self.policy_sequence, kind="complete", steps=self.policy_index)
                     if self.policy_final:
                         self.get_logger().info(
                             f"Policy execution finished final block ({len(self.policy_block)} steps); stopping cleanly."
@@ -497,14 +545,21 @@ def main() -> None:
                 if stamp <= self.policy_previous_stamp:
                     raise RuntimeError("Stale UR feedback")
                 self.policy_previous_stamp = stamp
-                if not self.policy_final and len(self.policy_block) - self.policy_index == self.policy_lead:
+                if self.policy_adaptive:
+                    prefetch_due = (
+                        self.policy_prefetch is None
+                        and self.policy_index >= max(0, self.policy_target_steps - self.policy_lead)
+                    )
+                else:
+                    prefetch_due = len(self.policy_block) - self.policy_index == self.policy_lead
+                if not self.policy_final and prefetch_due:
                     capture = time.monotonic()
                     grip = driver.read_gripper_actual_position()["open_positive"]
                     # The first prefix point is the next command on the active plan's timeline.
-                    delay = len(self.policy_block) - self.policy_index
-                    self.policy_prefetch = (capture, delay)
+                    delay = min(self.policy_lead, len(self.policy_block) - self.policy_index)
+                    self.policy_prefetch = (capture, delay, self.policy_index)
                     start = self.policy_offset + self.policy_index
-                    overlap = max(delay, len(self.policy_horizon) - len(self.policy_block))
+                    overlap = delay if self.policy_adaptive else max(delay, len(self.policy_horizon) - len(self.policy_block))
                     previous = self.policy_horizon[start:start + overlap]
                     self._reply_policy(
                         self.policy_sequence, kind="prefetch", state=[*actual, grip], capture=capture,
@@ -554,7 +609,14 @@ def main() -> None:
                 if abs(device - self.policy_grip) >= 3:
                     driver.send_gripper(closure)
                     self.policy_grip = device
+                if self.policy_start_event is not None:
+                    self._reply_policy(
+                        self.policy_sequence, kind="started", offset=self.policy_offset, steps=self.policy_target_steps,
+                        capture_to_dispatch_ms=(dispatch - self.policy_capture) * 1000, **self.policy_start_event,
+                    )
+                    self.policy_start_event = None
                 self.policy_index += 1
+                self.policy_executed += 1
                 self.policy_due = dispatch + policy_period
             except Exception as exc:
                 self.get_logger().error(f"Policy execution stopped: {exc}")

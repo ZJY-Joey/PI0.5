@@ -115,6 +115,12 @@ def test_v2_trained_rtc_infer_d0_and_prefix_conditioning():
     expected_norm = (raw_prev[:10] - 1.0) / 2.0
     np.testing.assert_allclose(prefix_tensor[0].numpy(), expected_norm, atol=1e-6)
     np.testing.assert_allclose(out1["actions"][:10], raw_prev[:10], atol=1e-5)
+    request = {**_make_obs(), "prefix_actions": raw_prev[:5], "prefix_delay": 5}
+    out2 = policy.infer(request)
+    assert model.calls[-1]["kwargs"]["prefix_delay"] == 5
+    np.testing.assert_allclose(out2["actions"][:5], raw_prev[:5], atol=1e-5)
+    policy.infer({**_make_obs(), "prefix_delay": 0})
+    assert model.calls[-1]["kwargs"] == {"num_steps": 6}
 
 
 def test_v1_guided_rtc_infer_full_overlap():
@@ -256,7 +262,7 @@ def test_serve_policy_create_policy_v1_and_v2_wiring(monkeypatch):
     assert "rtc_prefix_attention_schedule" not in meta_v2
 
 
-def test_adaptive_rtc_v2_lead_fast_up_slow_down():
+def test_adaptive_rtc_v2_uses_median_websocket_latency():
     client_path = Path(__file__).resolve().parents[3] / "examples" / "ur10e_basket" / "manual_chunk_ur10e.py"
     spec = importlib.util.spec_from_file_location("manual_chunk_ur10e_under_test", client_path)
     assert spec is not None
@@ -264,24 +270,24 @@ def test_adaptive_rtc_v2_lead_fast_up_slow_down():
     client = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(client)
 
-    window = deque(maxlen=5)
-    assert client.compute_rtc_lead(window, min_lead=4, max_lead=15) == 4
+    window = deque(maxlen=16)
+    assert client.compute_rtc_lead(window, min_lead=1, max_lead=15) == 1
+    window.extend([0.125, 0.139, 0.300])
+    assert client.compute_rtc_lead(window, min_lead=1, max_lead=15) == 5
+    assert client.compute_rtc_lead([0.020], min_lead=1, max_lead=15) == 1
+    assert client.compute_rtc_lead([0.600], min_lead=1, max_lead=15) == 15
 
-    # Normal ~125-139 ms latency at 30 Hz -> ceil(0.139*30)=5, +2 margin => 7 steps.
-    window.extend([0.125, 0.139])
-    assert client.compute_rtc_lead(window, min_lead=4, max_lead=15) == 7
 
-    # Latency spike to 300 ms -> fast scale-up: ceil(0.300*30)=9, +2 margin => 11 steps.
-    window.append(0.300)
-    assert client.compute_rtc_lead(window, min_lead=4, max_lead=15) == 11
+def test_adaptive_rtc_aligns_to_executed_ticks():
+    path = Path(__file__).resolve().parents[3] / "examples" / "ur10e_capture" / "ur_capture" / "policy_timing.py"
+    spec = importlib.util.spec_from_file_location("policy_timing_under_test", path)
+    assert spec is not None and spec.loader is not None
+    timing = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(timing)
 
-    # Slow scale-down: stays at 11 until 5 fast chunks push the spike out of the window.
-    for _ in range(4):
-        window.append(0.090)
-        assert client.compute_rtc_lead(window, min_lead=4, max_lead=15) == 11
-    window.append(0.090)
-    assert client.compute_rtc_lead(window, min_lead=4, max_lead=15) == 5
-
-    # Clamping at floor (min_lead=4) and ceiling (max_lead=15).
-    assert client.compute_rtc_lead([0.020], min_lead=4, max_lead=15) == 4
-    assert client.compute_rtc_lead([0.600], min_lead=4, max_lead=15) == 15
+    predicted_delay = 5
+    request_index = 20 - predicted_delay
+    chunk = np.arange(50)
+    assert chunk[timing.aligned_offset(request_index, 21, len(chunk))] == 6
+    with pytest.raises(ValueError, match="outside the action horizon"):
+        timing.aligned_offset(request_index, request_index + len(chunk), len(chunk))

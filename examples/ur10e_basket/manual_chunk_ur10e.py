@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import socket
+import statistics
 import struct
 import subprocess
 import sys
@@ -24,8 +25,7 @@ STAGE1_HORIZON = 50
 STAGE1_EXECUTE_STEPS = 20
 STAGE1_DEFAULT_MAX_STEPS = 900
 STAGE1_V1_RTC_PREFETCH_LEAD = 10
-STAGE1_RTC_MIN_LEAD = 4
-STAGE1_RTC_LEAD_MARGIN = 2
+STAGE1_RTC_MIN_LEAD = 1
 STAGE1_RTC_DEFAULT_MAX_DELAY = 15
 DEMO_STEPS = 4
 PERIOD_S = 1 / 30
@@ -1024,6 +1024,7 @@ class PolicyBackendClient:
             raise RuntimeError("Async policy support requires restarting the updated start_ur10e_backend.sh")
         self.session = handshake["session"]
         self.supports_final_block = bool(handshake.get("policy_final_block", False))
+        self.supports_adaptive_handoff = bool(handshake.get("rtc_adaptive_handoff", False))
         stack.callback(self.stop)
         if rtc and (handshake.get("rtc_prefix") is not True or handshake.get("rtc_scheduled_handoff") is not True):
             raise RuntimeError("RTC needs the updated UR backend. Restart start_ur10e_backend.sh.")
@@ -1031,6 +1032,8 @@ class PolicyBackendClient:
     def _on_ack(self, msg):
         ack = json.loads(msg.data)
         if ack.get("session") == self.session:
+            if ack["kind"] == "discarded" and ack["seq"] == self.sequence:
+                self.sequence -= 1
             self.events.append(ack)
             self.last_event = time.monotonic()
 
@@ -1055,7 +1058,10 @@ class PolicyBackendClient:
         state = json.loads(self._call(self.state_client))
         return np.asarray(state["state"], dtype=float), float(state["capture"])
 
-    def submit(self, actions, capture, anchor, steps, lead, workspace, *, handoff_delay=None, final=False):
+    def submit(
+        self, actions, capture, anchor, steps, lead, workspace, *, handoff_delay=None, final=False,
+        adaptive_handoff=False, max_steps=None,
+    ):
         if self.sequence == 0:
             self.last_event = time.monotonic()
         self.sequence += 1
@@ -1069,6 +1075,8 @@ class PolicyBackendClient:
             steps=steps,
             lead=lead,
             handoff_delay=handoff_delay,
+            adaptive_handoff=adaptive_handoff,
+            max_steps=max_steps,
             workspace=None if workspace is None else workspace.tolist(),
             **extra,
         )
@@ -1095,20 +1103,23 @@ class PolicyBackendClient:
         self.publisher.wait_for_all_acked(Duration(seconds=0.2))
 
 
-def compute_rtc_lead(latencies, *, min_lead, max_lead, period_s=PERIOD_S, margin=STAGE1_RTC_LEAD_MARGIN):
-    """Compute adaptive RTC prefetch lead from recent end-to-end latencies (fast scale-up, slow scale-down)."""
+def compute_rtc_lead(latencies, *, min_lead, max_lead, period_s=PERIOD_S):
+    """Estimate the next inference latency in control ticks from recent WebSocket round trips."""
     if not latencies:
         return min_lead
-    needed = math.ceil(max(latencies) / period_s) + margin
+    needed = math.ceil(statistics.median(latencies) / period_s)
     return max(min_lead, min(max_lead, needed))
 
 
 def run_openpi_stage1(
     request_actions, observe, verify_offset, backend, steps, workspace,
-    *, rtc_prefix=None, rtc_mode="v2", rtc_max_delay=None, max_steps=None,
+    *, rtc_prefix=None, rtc_mode="v2", rtc_max_delay=None, max_steps=None, rtc_no_prefix=False,
 ):
     """Overlap inference with the current block, leaving the 30 Hz handoff to the UR backend."""
-    latencies = deque(maxlen=5)
+    adaptive = rtc_prefix is not None and rtc_mode == "v2"
+    if adaptive and not backend.supports_adaptive_handoff:
+        raise RuntimeError("RTC V2 adaptive handoff requires the updated UR backend.")
+    latencies = deque(maxlen=16 if adaptive else 5)
     max_lead = min(steps, 6)
     v1_lead = None
     rtc_min_lead = None
@@ -1136,17 +1147,21 @@ def run_openpi_stage1(
     def predict(snapshot=None, rtc=None):
         started = time.monotonic() if snapshot is None else snapshot[1]
         observation, capture = observe(started, snapshot=snapshot)
-        if rtc is not None:
+        if adaptive:
+            observation.update(rtc if rtc is not None else {"prefix_delay": 0})
+        elif rtc is not None:
             observation["rtc"] = rtc
+        requested = time.monotonic()
         actions = request_actions(observation)
-        return actions, capture, capture if snapshot is None else snapshot[1], time.monotonic() - started
+        latency = time.monotonic() - (requested if adaptive else started)
+        return actions, capture, capture if snapshot is None else snapshot[1], latency
 
     def submit(result, *, handoff_delay=None):
         nonlocal last_reported_lead, submitted_steps
         actions, capture, anchor, latency = result
         verify_offset()
         latencies.append(latency)
-        if step_limit is not None and supports_final:
+        if step_limit is not None and supports_final and not adaptive:
             remaining = step_limit - submitted_steps
             if remaining <= 0:
                 return
@@ -1157,12 +1172,12 @@ def run_openpi_stage1(
             is_final = False
         if is_final:
             lead = 0
-        elif rtc_prefix is not None and rtc_mode == "v2":
+        elif adaptive:
             lead = compute_rtc_lead(latencies, min_lead=rtc_min_lead, max_lead=rtc_max_lead)
             if lead != last_reported_lead:
                 print(
                     f"RTC V2 auto-lead: {lead} steps ({lead * PERIOD_S * 1000:.0f} ms budget; "
-                    f"latest={latency * 1000:.0f} ms, max5={max(latencies) * 1000:.0f} ms)",
+                    f"latest={latency * 1000:.0f} ms, median={statistics.median(latencies) * 1000:.0f} ms)",
                     flush=True,
                 )
                 last_reported_lead = lead
@@ -1173,6 +1188,8 @@ def run_openpi_stage1(
             lead = min(max_lead, math.ceil(max(latencies) / PERIOD_S) + 1)
         submitted_steps += block_steps
         extra = {"final": True} if is_final else {}
+        if adaptive:
+            extra.update(adaptive_handoff=True, max_steps=step_limit)
         backend.submit(
             actions, capture, anchor, block_steps, lead, workspace,
             handoff_delay=handoff_delay, **extra,
@@ -1182,25 +1199,7 @@ def run_openpi_stage1(
         pending = None
         prefetch_timing = None
         try:
-            if rtc_prefix is not None and rtc_mode == "v2":
-                # Warm both the d=0 initial path and the d>0 trained-RTC prefix path before motion.
-                initial_actions, _, _, init_latency = predict()
-                warmup_delay = compute_rtc_lead((init_latency,), min_lead=rtc_min_lead, max_lead=rtc_max_lead)
-                _, _, _, rtc_latency = predict(rtc={
-                    "previous_actions": rtc_prefix(initial_actions[:warmup_delay]),
-                    "inference_delay": warmup_delay,
-                })
-                # Seed rolling window with warm RTC latency (exclude cold-start init spike).
-                latencies.append(rtc_latency)
-                initial_lead = compute_rtc_lead(latencies, min_lead=rtc_min_lead, max_lead=rtc_max_lead)
-                print(
-                    f"RTC V2 trained warm-up: d=0 {init_latency * 1000:.0f} ms, "
-                    f"d={warmup_delay} {rtc_latency * 1000:.0f} ms; "
-                    f"auto-lead starts at {initial_lead} steps "
-                    f"(range {rtc_min_lead}..{rtc_max_lead}, +{STAGE1_RTC_LEAD_MARGIN} margin)",
-                    flush=True,
-                )
-            elif rtc_prefix is not None and rtc_mode == "v1":
+            if rtc_prefix is not None and rtc_mode == "v1":
                 # Warm the V1 inference-time guided path over the full overlap window before motion.
                 initial_actions, _, _, init_latency = predict()
                 overlap = max(v1_lead, STAGE1_HORIZON - steps)
@@ -1245,12 +1244,26 @@ def run_openpi_stage1(
                                 flush=True,
                             )
                             break
+                    if adaptive and kind in ("started", "discarded"):
+                        print(
+                            "RTC handoff " + json.dumps(
+                                {key: value for key, value in event.items() if key != "session"}
+                                | {"prefix_enabled": not rtc_no_prefix}
+                            ),
+                            flush=True,
+                        )
                     if kind == "prefetch":
                         if pending is not None:
                             raise RuntimeError("Previous policy inference was still outstanding")
                         snapshot = np.asarray(event["state"], dtype=float), float(event["capture"])
                         rtc = None
-                        if rtc_prefix is not None:
+                        if adaptive and not rtc_no_prefix:
+                            delay = event["inference_delay"]
+                            rtc = {
+                                "prefix_actions": np.asarray(rtc_prefix(event["previous_actions"][:delay]), dtype=np.float32),
+                                "prefix_delay": delay,
+                            }
+                        elif rtc_prefix is not None and not adaptive:
                             rtc = {
                                 "previous_actions": rtc_prefix(event["previous_actions"]),
                                 "inference_delay": event["inference_delay"],
@@ -1314,6 +1327,8 @@ def run_robot(args):
             rtc_mode = metadata.get("rtc_mode", "v2")
             if rtc_mode not in ("v1", "v2"):
                 raise RuntimeError(f"Unsupported server RTC mode: {rtc_mode!r} (expected 'v1' or 'v2')")
+            if args.rtc_no_prefix and rtc_mode != "v2":
+                raise ValueError("--rtc-no-prefix requires a V2 RTC server")
             if rtc_mode == "v2":
                 rtc_max_delay = int(metadata.get("rtc_training_max_delay", STAGE1_RTC_DEFAULT_MAX_DELAY))
                 rtc_max_lead = min(rtc_max_delay, args.execute_steps, STAGE1_HORIZON - args.execute_steps)
@@ -1323,7 +1338,7 @@ def run_robot(args):
                 print(
                     f"Policy RTC V2 (trained, auto-lead), horizon={STAGE1_HORIZON}, "
                     f"execute_steps={args.execute_steps}, lead=auto[{rtc_min_lead}..{rtc_max_lead}] "
-                    f"(+{STAGE1_RTC_LEAD_MARGIN} margin), max_delay={rtc_max_delay}, "
+                    f"max_delay={rtc_max_delay}, prefix_enabled={not args.rtc_no_prefix}, "
                     f"denoise_steps={metadata.get('rtc_denoise_steps')}, max_steps={max_steps_desc}",
                     flush=True,
                 )
@@ -1514,6 +1529,7 @@ def run_robot(args):
                 rtc_mode=rtc_mode or "v2",
                 rtc_max_delay=rtc_max_delay,
                 max_steps=args.max_steps,
+                rtc_no_prefix=args.rtc_no_prefix,
             )
             return
 
@@ -1615,6 +1631,7 @@ def main():
     robot.add_argument("--execute", action="store_true", help="Start continuous policy control after one Space; default is preview only")
     robot.add_argument("--direct", action="store_true", help="Execute through the running capture backend without a GUI. Ctrl+C stops.")
     robot.add_argument("--rtc", action="store_true", help="Use V2 (trained) or V1 (guided) RTC advertised by serve_policy.py (direct mode)")
+    robot.add_argument("--rtc-no-prefix", action="store_true", help="Use the V2 scheduler with d=0 for the A/B baseline")
     robot.add_argument("--init-first", action="store_true",
                        help="Confirm homing through the backend, then wait for Enter before policy execution")
     robot.add_argument("--openpi-stage1", action="store_true", help=argparse.SUPPRESS)  # Previous commands.
@@ -1661,6 +1678,8 @@ def main():
 
     if args.rtc and not args.direct:
         parser.error("--rtc requires --direct")
+    if args.rtc_no_prefix and not args.rtc:
+        parser.error("--rtc-no-prefix requires --rtc")
     if args.init_first and not args.direct:
         parser.error("--init-first requires --direct")
     if args.init_first and not sys.stdin.isatty():
