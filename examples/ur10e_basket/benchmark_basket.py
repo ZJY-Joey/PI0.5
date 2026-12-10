@@ -12,6 +12,8 @@ import time
 
 import mujoco
 import numpy as np
+from run_basket import DEFAULT_ACTION_HORIZON
+from run_basket import DEFAULT_EXECUTE_STEPS
 from run_basket import BasketScene
 from run_basket import checkpoint_norm_stats_path
 from run_basket import load_policy
@@ -106,8 +108,8 @@ def main():
     parser.add_argument("--trials", type=int, default=50, help="number of shared scenes per stage")
     parser.add_argument("--seed", type=int, default=1208)
     parser.add_argument("--steps", type=int, default=360)
-    parser.add_argument("--horizon", type=int, default=50)
-    parser.add_argument("--chunk", type=int, default=8)
+    parser.add_argument("--horizon", type=int, default=DEFAULT_ACTION_HORIZON)
+    parser.add_argument("--chunk", type=int, default=DEFAULT_EXECUTE_STEPS)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--tokenized-state", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--videos-per-stage", type=int, default=1)

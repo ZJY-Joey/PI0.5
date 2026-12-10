@@ -50,9 +50,9 @@ MUJOCO_GL=egl XLA_PYTHON_CLIENT_PREALLOCATE=false \
 
 将 `full` 换成旧的 `action_expert` 或 `lora_qv` 导出目录，可以测对应的旧权重。评测[新 Stage 1 权重](../../experiments/ur10e_vegetable/README.md#第一阶段固定布局-action-expert)时，将 `--checkpoint` 指向具体步数目录，例如 `<stage1_checkpoints>/pi05_ur10e_vegetable_stage1_action_expert/stage1-50/2000`，并使用 `--stage 1 --scene-seed 42` 测固定位置场景。脚本自动用 Stage 1 训练配置和 checkpoint 自带的 `assets/vegetable_stage1_50/train/norm_stats.json` 加载策略。每轮使用新的输出目录。
 
-输入为双路 RGB、UR 基坐标系下的实测 TCP 位姿和夹爪开合度。Stage 1 使用训练配置中的提示词和 TCP 旋转向量分支，旧导出沿用原来的输入处理和顶层 `norm_stats.json`。策略输出为基坐标系下的**绝对** TCP XYZ（米）、旋转向量（弧度）和夹爪开合度（+1 开，−1 闭），再通过逆运动学和关节伺服在 30 Hz 下执行。
+输入为双路 RGB、UR 基坐标系下的实测 TCP 位姿和夹爪开合度。Stage 1 使用训练配置中的提示词和 TCP 旋转向量分支，旧导出使用训练提示词 `Place the vegetable in the basket.`、对齐到训练分支的 TCP 旋转向量和顶层 `norm_stats.json` 做分位数归一化与反归一化。策略输出为基坐标系下的**绝对** TCP XYZ（米）、旋转向量（弧度）和夹爪开合度（+1 开，−1 闭），再通过逆运动学和关节伺服在 30 Hz 下执行。
 
-默认执行 360 帧（12 秒），每 8 帧重新推理。Stage 1 使用训练时的 50 步动作块和状态 token。旧导出可用 `--horizon` 或 `--no-tokenized-state` 对齐各自的训练设置。
+默认执行 360 帧（12 秒），每 4 帧重新推理，可用 `--chunk` 调整执行步数。Stage 1 使用训练时的 50 步动作块和状态 token。旧导出默认预测 10 步，可用 `--horizon` 或 `--no-tokenized-state` 对齐各自的训练设置。
 
 - `rollout.mp4` 左侧为固定相机，右侧为腕部相机。
 - `trace.npz` 包含状态、动作块、执行动作、伺服目标、IK 残差和接触轨迹。
@@ -73,6 +73,72 @@ MUJOCO_GL=egl XLA_PYTHON_CLIENT_PREALLOCATE=false OMP_NUM_THREADS=4 \
 要在批量评测中使用新训练的 Stage 1 权重，用 `--action-expert-checkpoint <步数目录>` 指定 `action_expert` 的 checkpoint。
 
 `protocol.json` 记录运行参数和每轮种子。每轮写入 `result.json` 与 `trace.npz`。每阶段保留第一轮视频，`--videos-per-stage` 可调整。`summary.csv` 随进度更新，分别汇总抓起和放入篮子的计数及比例。用相同参数和输出目录重新运行即可继续未完成的轮次。
+
+## UR10e 真机 RTC 推理（V2 默认 / 兼容 V1）
+
+从零启动时可用一个命令打开四窗格并启动相机、模型和 backend（默认启用 **V2 RTC** 并加载 `pi05_ur10e_vegetable_all157_action_expert_rtc` 的 `20000` 步权重，默认单轮最大执行 `900` 步 ≈ 30 s）：
+
+```bash
+cd /media/changan/RTL9210C/VLA/pi05/openpi
+# V2 RTC（训练时前缀条件 + 延迟自适应，默认 20000 步）
+./examples/ur10e_basket/start_tmux.sh
+./examples/ur10e_basket/start_tmux.sh --step 10000
+./examples/ur10e_basket/start_tmux.sh --step 15000
+./examples/ur10e_basket/start_tmux.sh --step 20000
+
+# V1 RTC（推理时梯度引导，兼容 Stage 1 权重）
+./examples/ur10e_basket/start_tmux.sh --rtc-version v1
+```
+
+在「回位与推理确认」窗格先按 Enter 回位，回位成功后再按 Enter 开始 RTC 推理和下发。按 Ctrl+C 停止当前窗格的进程。程序退出后，输入 `restart` 即可重启该窗格（保留当前选定的 RTC 版本、权重与步数上限）。再次运行启动器会进入同一个会话；如需切换版本或权重，先执行 `tmux kill-session -t pi05-ur10e` 再重新启动。
+
+手动启动时，保持双相机服务运行。在模型窗口用 OpenPI 的 `serve_policy.py` 加载 checkpoint（模型预测 50 步，客户端默认执行前 20 步）：
+
+```bash
+cd /media/changan/RTL9210C/VLA/pi05/openpi
+export UV_PROJECT_ENVIRONMENT=/home/changan/code/PI0.5/examples/ur10e_slot/.venv
+# V2 RTC（默认 --rtc-version v2）
+TORCH_COMPILE_DISABLE=1 OMP_NUM_THREADS=4 ./run-python scripts/serve_policy.py --port 8765 --rtc --rtc-version v2 \
+  policy:checkpoint \
+  --policy.config=pi05_ur10e_vegetable_all157_action_expert_rtc \
+  --policy.dir='/media/changan/RTL9210C/pi0.5微调权重/pi05-all157-rtc-action-expert-20261209T155326Z/20000'
+
+# V1 RTC（推理时梯度引导）
+TORCH_COMPILE_DISABLE=1 OMP_NUM_THREADS=4 ./run-python scripts/serve_policy.py --port 8765 --rtc --rtc-version v1 \
+  policy:checkpoint \
+  --policy.config=pi05_ur10e_vegetable_stage1_action_expert \
+  --policy.dir='/media/changan/RTL9210C/pi0.5微调权重/pi05-stage1-action-expert-20261208T153205Z/5000'
+```
+
+用 `curl -fsS http://127.0.0.1:8765/healthz` 确认服务返回 `OK`。在已加载 ROS 2 和 `fast` 的终端启动原有采集 backend：
+
+```bash
+cd /media/changan/RTL9210C/VLA/pi05/openpi/examples/ur10e_capture
+./start_ur10e_backend.sh
+```
+
+保持 backend 运行，并停止 GELLO 输入发布。在另一个同样加载了 ROS 2 和 `fast` 的交互终端运行客户端（客户端会自动读取服务端广播的 `rtc_mode` 切换 V2 / V1 逻辑）：
+
+```bash
+cd /media/changan/RTL9210C/VLA/pi05/openpi
+export PYTHONPATH="$PWD/.venv/ur10e-client-deps:$PWD/src:$PWD/packages/openpi-client/src:/home/changan/code/teleopration-gello:/home/changan/code/teleopration-gello/robots/ur10e_rtde${PYTHONPATH:+:$PYTHONPATH}"
+python examples/ur10e_basket/manual_chunk_ur10e.py robot --direct --rtc --init-first --max-steps 900
+```
+
+`--init-first` 先调用原来的初始化程序。第一次按 Enter 确认打开夹爪并回位，回位成功后再按一次 Enter 才开始本轮推理和下发。按 Ctrl+C 取消。也可以单独运行 `./examples/ur10e_capture/init.sh` 回位，再运行客户端并省略 `--init-first`。
+
+直接模式下，OpenPI 每次预测 50 个点，采集 backend 按 30 Hz 执行每组 20 个点，单轮默认最大执行 900 步（约 30 s，可通过 `--max-steps N` 调整，设为 `0` 表示不限制），到达上限后自动平缓停机。当前组还在执行时客户端会预取下一组。新预测没及时到达、观测过期或客户端断流时，backend 停止伺服。按 Ctrl+C 停止。可用 `--workspace XMIN XMAX YMIN YMAX ZMIN ZMAX` 指定额外工作区。
+
+### RTC 异步换组（V2 与 V1）
+
+- **V2 RTC（训练时前缀条件，arXiv:2512.05964，默认）**：首块按 `d=0` 无前缀去噪；后续预取块由客户端根据最近 5 次端到端推理延迟的滑动最大值（快升慢降）加 `+2` 步安全裕量，在 `[4, min(rtc_training_max_delay=15, 20)]` 范围内自动决定提前步数 `d`，backend 在本组剩余 `d` 步时携带已承诺执行的动作前缀触发异步推理；服务端使用 checkpoint 自带 `norm_stats.json` 归一化前 `d` 步并以 `prefix_actions` + `prefix_delay=d` 固定为干净前缀（per-token 时间步 `t_i=0`），对其余步执行 6 步去噪（无需反向传播）。
+- **V1 RTC（推理时梯度引导，Black et al. 2025）**：适用于未做训练时 RTC 的 PyTorch π0.5 权重（如 Stage 1）。默认提前 10 步触发预取，服务端在 6 步去噪过程中利用完整重叠前缀和衰减权重（`--rtc-prefix-attention-schedule exp|linear`）对速度场做梯度修正。
+
+RTC 默认使用 6 个去噪积分步，可用服务器的 `--rtc-denoise-steps` 调整。每次预测 50 个动作目标，每组执行 20 步，换组时新组跳过已承诺由旧组执行的前 `d` 个点。预测迟到或切换时序不匹配时，backend 停止伺服。服务端和客户端都需显式开启 RTC。
+
+### MuJoCo 真机预览
+
+使用同一个 OpenPI 服务。客户端去掉 `--direct` 即可打开预览窗口，显示当前机械臂和预测的动作前缀。可用 `--execute-steps 4` 只看前 4 步。如需使用预览窗口的旧执行模式，先退出采集 backend，再加 `--execute` 并按一次空格。日常部署使用上述直接模式。按 Esc 或 Ctrl+C 停止。动作通过原有的单步平移、旋转和工作区检查。若要逐组确认，加 `--confirm-each-chunk`。用 `--no-mujoco` 可关闭 3D 窗口。
 
 ## 回放一条录制
 

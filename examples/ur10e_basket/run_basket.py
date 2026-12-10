@@ -7,6 +7,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import secrets
+import sys
 import time
 
 import cv2
@@ -21,8 +22,15 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-PROMPT = "Place the vege in the basket."
+_VEGETABLE_DIR = str(Path(__file__).resolve().parents[1] / "ur10e_vegetable")
+if _VEGETABLE_DIR not in sys.path:
+    sys.path.insert(0, _VEGETABLE_DIR)
+from contract import TASK as PROMPT
+from contract import pose_on_home_branch
+
 FPS = 30
+DEFAULT_ACTION_HORIZON = 10
+DEFAULT_EXECUTE_STEPS = 4
 WIDTH, HEIGHT = 640, 480
 CAMERAS = ("opst_cam", "wrist_cam")
 ARM_JOINTS = ("shoulder_pan", "shoulder_lift", "elbow", "wrist_1", "wrist_2", "wrist_3")
@@ -83,7 +91,7 @@ class BasketScene:
         rotation = Rotation.from_matrix(self.data.site_xmat[self.tcp].reshape(3, 3)).as_rotvec()
         # Estimate Robotiq POS from the measured tendon length using its actuator scale.
         grip = 1 - 2 * np.clip(self.data.actuator_length[self.jaw] / 0.8, 0, 1)
-        return np.array([*pos, *rotation, grip], dtype=np.float32)
+        return pose_on_home_branch(np.array([*pos, *rotation, grip], dtype=np.float32))
 
     def inverse_kinematics(self, action):
         pos = action[:3]
@@ -407,8 +415,8 @@ def main():
     placement.add_argument("--stage", type=int, choices=(1, 2, 3), help="randomize props at launch")
     parser.add_argument("--scene-seed", type=int, help="reuse a random placement seed from an earlier run")
     parser.add_argument("--steps", type=int, default=360)
-    parser.add_argument("--horizon", type=int, default=50)
-    parser.add_argument("--chunk", type=int, default=8)
+    parser.add_argument("--horizon", type=int, default=DEFAULT_ACTION_HORIZON)
+    parser.add_argument("--chunk", type=int, default=DEFAULT_EXECUTE_STEPS)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--tokenized-state", action=argparse.BooleanOptionalAction, default=True)

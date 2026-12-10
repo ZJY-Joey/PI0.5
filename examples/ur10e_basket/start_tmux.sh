@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+script="$script_dir/start_tmux.sh"
+repo="$(cd -- "$script_dir/../.." && pwd -P)"
+session="${PI05_TMUX_SESSION:-pi05-ur10e}"
+
+v2_checkpoint_root='/media/changan/RTL9210C/pi0.5微调权重/pi05-all157-rtc-action-expert-20261209T155326Z'
+v1_default_checkpoint='/media/changan/RTL9210C/pi0.5微调权重/pi05-stage1-action-expert-20261208T153205Z/5000'
+
+rtc_version="${PI05_RTC_VERSION:-v2}"
+checkpoint_step="${PI05_CHECKPOINT_STEP:-20000}"
+checkpoint="${PI05_CHECKPOINT:-}"
+policy_config="${PI05_POLICY_CONFIG:-}"
+max_steps="${PI05_MAX_STEPS:-900}"
+
+resolve_defaults() {
+    case "$rtc_version" in
+        v2)
+            checkpoint="${checkpoint:-$v2_checkpoint_root/$checkpoint_step}"
+            policy_config="${policy_config:-pi05_ur10e_vegetable_all157_action_expert_rtc}"
+            ;;
+        v1)
+            checkpoint="${checkpoint:-$v1_default_checkpoint}"
+            policy_config="${policy_config:-pi05_ur10e_vegetable_stage1_action_expert}"
+            ;;
+        *)
+            printf '不支持的 RTC 版本：%s（仅支持 v2 或 v1）\n' "$rtc_version" >&2
+            exit 2
+            ;;
+    esac
+}
+
+usage() {
+    cat <<EOF
+用法：$script [--rtc-version v2|v1] [--step 10000|15000|20000] [--checkpoint DIR] [--config NAME] [--max-steps N] [--detach]
+
+默认使用 V2 RTC（训练时前缀条件 + 延迟自适应）：
+  rtc_version: v2
+  config:      pi05_ur10e_vegetable_all157_action_expert_rtc
+  checkpoint:  $v2_checkpoint_root/20000（可用 --step 10000|15000|20000 切换）
+  max_steps:   $max_steps（30 Hz 下约 30 s；设为 0 表示不限制）
+
+兼容 V1 RTC（推理时梯度引导，Stage 1 权重）：
+  $script --rtc-version v1
+EOF
+}
+
+validate_checkpoint() {
+    if [[ ! -f "$checkpoint/model.safetensors" ]]; then
+        printf '未找到权重文件：%s/model.safetensors\n' "$checkpoint" >&2
+        if [[ $rtc_version == v2 && -d "$v2_checkpoint_root" ]]; then
+            printf '可用 V2 权重目录（%s）：\n' "$v2_checkpoint_root" >&2
+            ls -1 "$v2_checkpoint_root" >&2 || true
+        fi
+        exit 1
+    fi
+}
+
+load_robot_environment() {
+    set +u
+    source /opt/ros/humble/setup.bash
+    source /home/changan/miniforge3/etc/profile.d/conda.sh
+    conda activate fast
+    set -u
+}
+
+listening() {
+    [[ -n "$(ss -H -ltn "sport = :$1")" ]]
+}
+
+run_pane() {
+    case "$1" in
+        camera)
+            load_robot_environment
+            exec ./examples/ur10e_capture/start_camera_service.sh
+            ;;
+        model)
+            resolve_defaults
+            validate_checkpoint
+            export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-/home/changan/code/PI0.5/examples/ur10e_slot/.venv}"
+            export TORCH_COMPILE_DISABLE=1 OMP_NUM_THREADS=4
+            printf '启动 RTC %s 推理服务:\n  config:     %s\n  checkpoint: %s\n' "${rtc_version^^}" "$policy_config" "$checkpoint"
+            exec ./run-python scripts/serve_policy.py --port 8765 --rtc --rtc-version "$rtc_version" policy:checkpoint \
+                --policy.config="$policy_config" --policy.dir="$checkpoint"
+            ;;
+        backend)
+            load_robot_environment
+            exec ./examples/ur10e_capture/start_ur10e_backend.sh
+            ;;
+        rollout)
+            load_robot_environment
+            export PYTHONPATH="$repo/.venv/ur10e-client-deps:$repo/src:$repo/packages/openpi-client/src:/home/changan/code/teleopration-gello${PYTHONPATH:+:$PYTHONPATH}"
+            printf '%s\n' "等待相机和 OpenPI 模型服务就绪…"
+            deadline=$((SECONDS + 240))
+            until listening 8023 && curl --noproxy 127.0.0.1 -fsS --max-time 1 http://127.0.0.1:8765/healthz >/dev/null 2>&1; do
+                if (( SECONDS >= deadline )); then
+                    printf '%s\n' "相机或模型服务未就绪，请查看对应窗格。" >&2
+                    exit 1
+                fi
+                sleep 1
+            done
+            exec python examples/ur10e_basket/manual_chunk_ur10e.py robot --direct --rtc --init-first --max-steps "$max_steps"
+            ;;
+        *)
+            printf '%s\n' "未知窗格：$1" >&2
+            exit 2
+            ;;
+    esac
+}
+
+if [[ ${1:-} == --pane || ${1:-} == --shell ]]; then
+    role=${2:-}
+    case "$role" in
+        camera|model|backend|rollout) ;;
+        *) printf '未知窗格：%s\n' "$role" >&2; exit 2 ;;
+    esac
+    resolve_defaults
+    cd "$repo"
+    if [[ $1 == --pane ]]; then
+        # Ctrl+C reaches the service. Keep the parent alive to open a usable prompt.
+        trap ':' INT
+        set +e
+        (set -e; run_pane "$role")
+        status=$?
+        set -e
+        trap - INT
+        printf '\n当前进程已退出（状态 %s）。输入 restart 重启这个窗格。\n' "$status"
+    else
+        printf '%s\n' '这个窗格已恢复。输入 restart 启动。'
+    fi
+
+    export PI05_PANE_LAUNCHER="$script" PI05_PANE_ROLE="$role"
+    export PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" PI05_MAX_STEPS="$max_steps"
+    restart() {
+        exec bash "$PI05_PANE_LAUNCHER" --pane "$PI05_PANE_ROLE"
+    }
+    export -f restart
+    exec bash --noprofile --norc -i
+fi
+
+detach=0
+override_requested=0
+while (( $# > 0 )); do
+    case "$1" in
+        --detach)
+            detach=1
+            shift
+            ;;
+        --rtc-version)
+            if (( $# < 2 )); then
+                printf '参数 --rtc-version 需要 v2 或 v1\n' >&2
+                exit 2
+            fi
+            rtc_version="$2"
+            override_requested=1
+            shift 2
+            ;;
+        --step)
+            if (( $# < 2 )); then
+                printf '参数 --step 需要一个步数（如 10000 / 15000 / 20000）\n' >&2
+                exit 2
+            fi
+            checkpoint_step="$2"
+            checkpoint="$v2_checkpoint_root/$checkpoint_step"
+            override_requested=1
+            shift 2
+            ;;
+        --checkpoint)
+            if (( $# < 2 )); then
+                printf '参数 --checkpoint 需要一个权重目录路径\n' >&2
+                exit 2
+            fi
+            checkpoint="$2"
+            override_requested=1
+            shift 2
+            ;;
+        --config)
+            if (( $# < 2 )); then
+                printf '参数 --config 需要一个训练配置名\n' >&2
+                exit 2
+            fi
+            policy_config="$2"
+            override_requested=1
+            shift 2
+            ;;
+        --max-steps)
+            if (( $# < 2 )) || [[ ! "$2" =~ ^[0-9]+$ ]]; then
+                printf '参数 --max-steps 需要一个非负整数（例如 900 表示 30 s，0 表示不限制）\n' >&2
+                exit 2
+            fi
+            max_steps="$2"
+            override_requested=1
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+resolve_defaults
+validate_checkpoint
+model_title="OpenPI RTC ${rtc_version^^}"
+
+if ! tmux has-session -t "=$session" 2>/dev/null; then
+    if listening 8023 || listening 8765; then
+        printf '%s\n' "已有相机或模型服务占用 8023/8765。请继续使用原会话，或停止对应服务后再启动四窗格。" >&2
+        exit 1
+    fi
+
+    camera=$(tmux new-session -d -s "$session" -n stage1 -c "$repo" -P -F '#{pane_id}')
+    tmux set-option -w -t "$camera" remain-on-exit on
+    tmux set-option -w -t "$camera" pane-border-status top
+    tmux set-option -w -t "$camera" pane-border-format '#{@stage1_title}'
+    model=$(tmux split-window -hd -t "$camera" -P -F '#{pane_id}' -c "$repo")
+    backend=$(tmux split-window -vd -t "$camera" -P -F '#{pane_id}' -c "$repo")
+    rollout=$(tmux split-window -vd -t "$model" -P -F '#{pane_id}' -c "$repo")
+
+    tmux set-option -p -t "$camera" @stage1_title '双相机'
+    tmux set-option -p -t "$model" @stage1_title "$model_title"
+    tmux set-option -p -t "$backend" @stage1_title 'UR10e backend'
+    tmux set-option -p -t "$rollout" @stage1_title '回位与推理确认'
+    tmux respawn-pane -k -t "$camera" bash "$script" --pane camera
+    tmux respawn-pane -k -t "$model" env PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" bash "$script" --pane model
+    tmux respawn-pane -k -t "$backend" bash "$script" --pane backend
+    tmux respawn-pane -k -t "$rollout" env PI05_MAX_STEPS="$max_steps" bash "$script" --pane rollout
+    tmux select-pane -t "$rollout"
+else
+    if (( override_requested )); then
+        printf '警告：tmux 会话 %s 已存在，将直接复用原会话。若需切换版本或权重，请先关闭旧会话（tmux kill-session -t %s）再重新启动。\n' "$session" "$session" >&2
+    fi
+    # Restore panes from older launchers without starting their services automatically.
+    while IFS='|' read -r pane dead title; do
+        [[ $dead == 1 ]] || continue
+        case "$title" in
+            双相机) role=camera ;;
+            'OpenPI RTC V2'|'OpenPI RTC V1'|'OpenPI All157 RTC'|'OpenPI Stage 1 RTC') role=model ;;
+            'UR10e backend') role=backend ;;
+            回位与推理确认) role=rollout ;;
+            *) continue ;;
+        esac
+        tmux respawn-pane -t "$pane" env PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" PI05_MAX_STEPS="$max_steps" bash "$script" --shell "$role"
+    done < <(tmux list-panes -t "$session:stage1" -F '#{pane_id}|#{pane_dead}|#{@stage1_title}')
+fi
+
+tmux set -g mouse on
+
+if (( detach )); then
+    printf 'tmux attach -t %s\n' "$session"
+elif [[ -n ${TMUX:-} ]]; then
+    exec tmux switch-client -t "$session"
+else
+    exec tmux attach-session -t "$session"
+fi

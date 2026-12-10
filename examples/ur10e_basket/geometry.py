@@ -17,6 +17,7 @@ BASKET_INNER = np.array([0.096, 0.067])
 TARGET_GEOMS = ("stem_collision", "leaf_collision")
 PAD_GEOMS = ("left_tip_grip", "right_tip_grip")
 LAYOUTS = ("training", "apple", "photo")
+TWIN_LAYOUTS = ("none", *LAYOUTS)
 
 
 def add_gripper(spec):
@@ -329,4 +330,78 @@ def make_model(layout, *, stage=None, scene_seed=None):
         spec.body("basket").quat = Rotation.from_euler("z", 0.31).as_quat(scalar_first=True)
     if stage is not None:
         randomize_placement(spec, stage, scene_seed)
+    return spec.compile()
+
+
+def _load_scene_spec():
+    if not hasattr(mujoco, "MjSpec"):
+        raise RuntimeError("Use the MuJoCo 3.5.0 interpreter from examples/ur10e_slot/.venv.")
+    spec = mujoco.MjSpec.from_file(str(HERE / "scene.xml"))
+    for mesh in spec.meshes:
+        source = Path(mesh.file)
+        mesh.file = str(source.parent / "assets" / source.name)
+    spec.body("base").pos = [0, 0, 0]
+    add_gripper(spec)
+    return spec
+
+
+def make_twin_model(layout="none", *, ghost_alpha=0.38):
+    """Build the UR10e workcell with a live solid arm and a semi-transparent ghost arm."""
+    if layout not in TWIN_LAYOUTS:
+        raise ValueError(f"Unsupported twin layout: {layout!r}")
+    spec = _load_scene_spec()
+    if layout == "none":
+        for name in ("basket", "bok_choy", "apple"):
+            spec.delete(spec.body(name))
+    else:
+        add_basket(spec)
+        add_produce(spec)
+        if layout == "training":
+            spec.delete(spec.body("apple"))
+        elif layout == "photo":
+            spec.body("bok_choy").pos = [-0.709, 0.194, 0.038]
+            spec.body("bok_choy").quat = Rotation.from_euler("z", 1.97).as_quat(scalar_first=True)
+            spec.body("basket").pos = [-0.688, -0.078, TABLE_Z]
+            spec.body("basket").quat = Rotation.from_euler("z", 0.31).as_quat(scalar_first=True)
+        for name in ("bok_choy", "apple"):
+            body = spec.body(name)
+            if body is None:
+                continue
+            for joint in list(body.joints):
+                spec.delete(joint)
+
+    ghost = _load_scene_spec()
+    for child in list(ghost.worldbody.bodies):
+        if child.name != "base":
+            ghost.delete(child)
+    for geom in list(ghost.worldbody.geoms):
+        ghost.delete(geom)
+    for geom in list(ghost.body("base").geoms):
+        ghost.delete(geom)
+    for light in list(ghost.worldbody.lights):
+        ghost.delete(light)
+    for camera in list(ghost.cameras):
+        ghost.delete(camera)
+    for equality in list(ghost.equalities):
+        ghost.delete(equality)
+    for actuator in list(ghost.actuators):
+        ghost.delete(actuator)
+    for tendon in list(ghost.tendons):
+        ghost.delete(tendon)
+
+    tip_alpha = float(np.clip(ghost_alpha + 0.16, 0.0, 0.9))
+    arm_mat = ghost.add_material(name="arm_mat", rgba=[0.10, 0.85, 0.98, float(ghost_alpha)], specular=0.25, shininess=0.4)
+    tip_mat = ghost.add_material(name="tip_mat", rgba=[0.12, 1.00, 0.55, tip_alpha], specular=0.35, shininess=0.5)
+    for geom in list(ghost.geoms):
+        if geom.group == 3:
+            ghost.delete(geom)
+            continue
+        geom.contype = 0
+        geom.conaffinity = 0
+        geom.group = 2
+        geom.rgba = [0.5, 0.5, 0.5, 1.0]
+        geom.material = tip_mat.name if "tip" in (geom.name or "") else arm_mat.name
+
+    origin = spec.worldbody.add_site(name="ghost_origin", pos=[0, 0, 0], size=[0.001, 0, 0], rgba=[0, 0, 0, 0])
+    spec.attach(ghost, prefix="ghost_", site=origin)
     return spec.compile()
