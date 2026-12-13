@@ -76,6 +76,7 @@ stop_ur_dashboard() {
     python3 - "$robot_ip" <<'PY'
 import socket
 import sys
+import time
 
 host = sys.argv[1]
 try:
@@ -85,6 +86,13 @@ try:
         sock.sendall(b"stop\n")
         reply = sock.recv(1024).decode("utf-8", errors="replace").strip()
         print(f"[UR Dashboard] {host}:29999 stop -> {reply}", flush=True)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            sock.sendall(b"running\n")
+            state = sock.recv(1024).decode("utf-8", errors="replace").strip()
+            if "false" in state.lower():
+                break
+            time.sleep(0.2)
 except OSError as exc:
     print(f"[UR Dashboard] 跳过 stop（无法连接 {host}:29999：{exc}）", flush=True)
 PY
@@ -111,6 +119,7 @@ run_pane() {
             ;;
         backend)
             load_robot_environment
+            stop_ur_dashboard
             exec ./examples/ur10e_capture/start_ur10e_backend.sh
             ;;
         rollout)
