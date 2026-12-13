@@ -1413,6 +1413,8 @@ def run_robot(args):
     from contract import pose_on_home_branch
     from contract import rgb224
 
+    prompt = args.prompt if args.prompt is not None else TASK
+
     app, window = (None, None) if direct else make_window()
     driver = None
     print("Direct policy execution; Space pauses for reset/switch, Ctrl+C exits" if direct else
@@ -1590,7 +1592,7 @@ def run_robot(args):
                 "image": rgb224(external),
                 "wrist_image": rgb224(wrist),
                 "state": pose_on_home_branch(state),
-                "prompt": TASK,
+                "prompt": prompt,
             }, capture
 
         def connect_driver():
@@ -1652,7 +1654,7 @@ def run_robot(args):
                 if need_homing and not run_homing_and_confirm():
                     return
                 need_homing = False
-                print("开始推理和下发：按空格停止，按 Ctrl+C 退出。", flush=True)
+                print(f"当前 prompt：{prompt}\n开始推理和下发：按空格停止，按 Ctrl+C 退出。", flush=True)
                 try:
                     with ExitStack() as round_stack, _TerminalSpaceStopper() as stopper:
                         backend = PolicyBackendClient(round_stack, rtc=args.rtc)
@@ -1853,6 +1855,7 @@ def main():
     twin.add_argument("--demo-closing", action="store_true", help="Render the closing-gripper demo pose with --render-out")
     twin.add_argument("--render-out", type=Path, help="Render one headless preview PNG and exit")
 
+    robot.add_argument("--prompt", default=None, help="Override the task prompt sent to OpenPI")
     robot.add_argument("--port", type=int, default=8765, help="OpenPI serve_policy.py port")
 
     args = parser.parse_args()
@@ -1880,6 +1883,10 @@ def main():
         parser.error("--confirm-each-chunk requires --execute")
     if not 1 <= args.execute_steps <= STAGE1_HORIZON:
         parser.error(f"--execute-steps must be between 1 and {STAGE1_HORIZON}")
+    if args.prompt is not None:
+        args.prompt = args.prompt.strip()
+        if not args.prompt:
+            parser.error("--prompt must not be empty")
     if args.max_steps < 0:
         parser.error("--max-steps must be >= 0 (0 disables limit)")
     if not 0.05 <= args.ghost_alpha <= 0.9:

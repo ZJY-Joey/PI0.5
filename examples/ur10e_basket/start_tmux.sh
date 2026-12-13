@@ -14,6 +14,7 @@ checkpoint_step="${PI05_CHECKPOINT_STEP:-20000}"
 checkpoint="${PI05_CHECKPOINT:-}"
 policy_config="${PI05_POLICY_CONFIG:-}"
 max_steps="${PI05_MAX_STEPS:-900}"
+prompt="${PI05_PROMPT:-}"
 
 resolve_defaults() {
     case "$rtc_version" in
@@ -34,7 +35,7 @@ resolve_defaults() {
 
 usage() {
     cat <<EOF
-用法：$script [--rtc-version v2|v1] [--step 10000|15000|20000] [--checkpoint DIR] [--config NAME] [--max-steps N] [--detach]
+用法：$script [--rtc-version v2|v1] [--step 10000|15000|20000] [--checkpoint DIR] [--config NAME] [--prompt TEXT] [--max-steps N] [--detach]
 
 默认使用 V2 RTC（训练时前缀条件 + 延迟自适应）：
   rtc_version: v2
@@ -97,9 +98,14 @@ run_pane() {
             load_robot_environment
             resolve_defaults
             export PI05_PANE_LAUNCHER="$script" PI05_TMUX_SESSION="$session"
-            export PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" PI05_MAX_STEPS="$max_steps" PI05_TMUX_SESSION="$session"
+            export PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" PI05_MAX_STEPS="$max_steps" PI05_PROMPT="$prompt" PI05_TMUX_SESSION="$session"
             export PYTHONPATH="$repo/.venv/ur10e-client-deps:$repo/src:$repo/packages/openpi-client/src:/home/changan/code/teleopration-gello${PYTHONPATH:+:$PYTHONPATH}"
             printf '当前权重：%s（config=%s）\n' "$checkpoint" "$policy_config"
+            prompt_args=()
+            if [[ -n $prompt ]]; then
+                printf '当前 prompt：%s\n' "$prompt"
+                prompt_args=(--prompt "$prompt")
+            fi
             printf '%s\n' "等待相机和 OpenPI 模型服务就绪…"
             deadline=$((SECONDS + 240))
             until listening 8023 && curl --noproxy 127.0.0.1 -fsS --max-time 1 http://127.0.0.1:8765/healthz >/dev/null 2>&1; do
@@ -109,7 +115,7 @@ run_pane() {
                 fi
                 sleep 1
             done
-            exec python examples/ur10e_basket/manual_chunk_ur10e.py robot --direct --rtc --init-first --max-steps "$max_steps"
+            exec python examples/ur10e_basket/manual_chunk_ur10e.py robot --direct --rtc --init-first --max-steps "$max_steps" "${prompt_args[@]}"
             ;;
         *)
             printf '%s\n' "未知窗格：$1" >&2
@@ -225,6 +231,15 @@ while (( $# > 0 )); do
             override_requested=1
             shift 2
             ;;
+        --prompt)
+            if (( $# < 2 )) || [[ -z "${2// }" ]]; then
+                printf '参数 --prompt 需要一个非空任务指令\n' >&2
+                exit 2
+            fi
+            prompt="$2"
+            override_requested=1
+            shift 2
+            ;;
         --max-steps)
             if (( $# < 2 )) || [[ ! "$2" =~ ^[0-9]+$ ]]; then
                 printf '参数 --max-steps 需要一个非负整数（例如 900 表示 30 s，0 表示不限制）\n' >&2
@@ -270,7 +285,7 @@ if ! tmux has-session -t "=$session" 2>/dev/null; then
     tmux respawn-pane -k -t "$camera" bash "$script" --pane camera
     tmux respawn-pane -k -t "$model" env PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" bash "$script" --pane model
     tmux respawn-pane -k -t "$backend" bash "$script" --pane backend
-    tmux respawn-pane -k -t "$rollout" env PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" PI05_MAX_STEPS="$max_steps" PI05_TMUX_SESSION="$session" bash "$script" --pane rollout
+    tmux respawn-pane -k -t "$rollout" env PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" PI05_MAX_STEPS="$max_steps" PI05_PROMPT="$prompt" PI05_TMUX_SESSION="$session" bash "$script" --pane rollout
     tmux select-pane -t "$rollout"
 else
     if (( override_requested )); then
@@ -286,7 +301,7 @@ else
             回位与推理确认) role=rollout ;;
             *) continue ;;
         esac
-        tmux respawn-pane -t "$pane" env PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" PI05_MAX_STEPS="$max_steps" bash "$script" --shell "$role"
+        tmux respawn-pane -t "$pane" env PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" PI05_MAX_STEPS="$max_steps" PI05_PROMPT="$prompt" PI05_TMUX_SESSION="$session" bash "$script" --shell "$role"
     done < <(tmux list-panes -t "$session:stage1" -F '#{pane_id}|#{pane_dead}|#{@stage1_title}')
 fi
 

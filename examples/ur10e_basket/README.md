@@ -76,7 +76,7 @@ MUJOCO_GL=egl XLA_PYTHON_CLIENT_PREALLOCATE=false OMP_NUM_THREADS=4 \
 
 ## UR10e 真机 RTC 推理（V2 默认 / 兼容 V1）
 
-从零启动时可用一个命令打开四窗格并启动相机、模型和 backend（默认启用 **V2 RTC** 并加载 `pi05_ur10e_vegetable_all157_action_expert_rtc` 的 `20000` 步权重，默认单轮最大执行 `900` 步 ≈ 30 s）：
+从零启动时可用一个命令打开四窗格并启动相机、模型和 backend（默认启用 **V2 RTC** 并加载 `pi05_ur10e_vegetable_all157_action_expert_rtc` 的 `20000` 步权重，默认单轮最大执行 `900` 步 ≈ 30 s，可用 `--prompt` 覆盖推理提示词）：
 
 ```bash
 cd /media/changan/RTL9210C/VLA/pi05/openpi
