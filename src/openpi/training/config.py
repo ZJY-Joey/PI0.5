@@ -1181,6 +1181,16 @@ _CONFIGS = [
     *polaris_config.get_polaris_configs(),
 ]
 
+_YELLOW_V2_BASE = next(c for c in _CONFIGS if c.name == "pi05_ur10e_yellow_block_slot1_rtc_52_12_12_vlm_lora_from_base")
+for _variant in ("sim", "mix"):
+    _CONFIGS.append(dataclasses.replace(
+        _YELLOW_V2_BASE,
+        name=f"pi05_ur10e_yellow_v3_{_variant}",
+        data=dataclasses.replace(_YELLOW_V2_BASE.data, repo_id=f"yellow_v3_{_variant}/train"),
+        num_train_steps=11_000, max_train_steps=11_000,
+        pytorch_save_steps=(7_000, 9_000, 11_000),
+    ))
+
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
     raise ValueError("Config names must be unique.")
 _CONFIGS_DICT = {config.name: config for config in _CONFIGS}

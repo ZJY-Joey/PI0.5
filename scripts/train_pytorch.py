@@ -388,10 +388,19 @@ def train_loop(config: _config.TrainConfig):
     )
 
     # Pass the original batch size to data loader - it will handle DDP splitting internally
-    loader, data_config = build_datasets(config)
+    v3 = config.name.startswith("pi05_ur10e_yellow_v3_")
+    if v3:
+        import openpi.training.yellow_v3 as yellow
+        loader, data_config = yellow.make_loader(config)
+        mixed = config.name.endswith("_mix")
+    else:
+        loader, data_config = build_datasets(config)
     eval_interval = config.ur10e_rtc_validation_interval
     if is_main and eval_interval is not None:
-        val_dataset, val_episodes = _rtc_validation.load_split(config, data_config)
+        if v3:
+            val_dataset, val_episodes = yellow.split_data(data_config, "val", "real" if mixed else "sim")
+        else:
+            val_dataset, val_episodes = _rtc_validation.load_split(config, data_config)
         best_file = config.checkpoint_dir / "best" / "validation.json"
         best_val_rtc = json.loads(best_file.read_text())["val_loss_rtc"] if resuming and best_file.is_file() else np.inf
 
@@ -568,7 +577,7 @@ def train_loop(config: _config.TrainConfig):
         if use_ddp and hasattr(loader, "set_epoch"):
             loader.set_epoch(global_step // len(loader))
 
-        for observation, actions in loader:
+        for observation, actions, *extra in loader:
             # Check if we've reached the target number of steps
             if global_step >= config.num_train_steps:
                 break
@@ -584,7 +593,10 @@ def train_loop(config: _config.TrainConfig):
                 pg["lr"] = lr * pg.get("lr_scale", 1.0)
 
             # Forward pass
-            losses = model(observation, actions)
+            if v3:
+                losses = yellow.weighted_rtc(model, observation, actions, extra[0].to(device), mixed)
+            else:
+                losses = model(observation, actions)
             # Ensure losses is a tensor and handle different return types
             if isinstance(losses, list | tuple):
                 losses = torch.stack(losses)
@@ -685,6 +697,16 @@ def train_loop(config: _config.TrainConfig):
                 pbar.set_postfix(
                     {"loss": f"{loss.item():.4f}", "lr": f"{optim.param_groups[0]['lr']:.2e}", "step": global_step}
                 )
+
+    if v3 and is_main:
+        # Fixed end point, after checkpoint selection. No feedback to training or best.
+        results = {}
+        for domain in ("sim", "real"):
+            test_ds, episodes = yellow.split_data(data_config, "test", domain)
+            out = _rtc_validation.evaluate(model, test_ds, episodes, data_config.norm_stats, device)
+            results[domain] = {k.replace("val_", "test_"): v for k, v in out.items()}
+        (config.checkpoint_dir / "test_11000.json").write_text(json.dumps(results, indent=2))
+        logging.info("V3 held-out test at 11000: %s", results)
 
     # Close progress bar
     if pbar is not None:
