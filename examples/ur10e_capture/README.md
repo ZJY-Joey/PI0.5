@@ -39,21 +39,21 @@ USB 输入节点读取六轴舵机初值，程序启用跟随时重新取零。�
 
 GELLO 的反馈用新的 RTDE `target_q` 样本和 Robotiq `PRE` 检查。遥测记录关节目标命中、向目标推进和超时三种情况；视频对应的动作标签仍取控制器读回的目标 TCP 和 `PRE`。关节目标推进表示控制器轨迹在跟随请求，实际关节位置单独记录在 `extended_state.actual_q`。
 
-## 黄块第一槽 π0.5 微调
+## 黄块第一槽 π0.5 微调 V2
 
 训练沿用 30 Hz 双相机、7 维绝对 TCP／夹爪动作和 50 步预测窗口。三个训练阶段共用训练时 RTC，只在 7 个真实动作维度计算损失。联合训练复用蔬菜 V3 的 VLM LoRA 配置，rank 为 16、alpha 为 32、dropout 为 0.05。
 
 导出只纳入带 `READY`、通过校验并标为成功的回合。按固定种子将 76 条完整轨迹分成 52 条训练、12 条验证和 12 条测试，归一化统计只用训练集计算。导出会检查双路帧的哈希，并写出 `episode_manifest.json`、`summary.json` 和 `COMPLETE`。任务指令统一为 `Insert the yellow block into the first slot of the tray.`。
 
 - PPU 04 从 π0.5 Base 训练动作专家、动作投影和时间 MLP 4,000 步，保留 2,000、3,000 和 4,000 步权重。该阶段结束后，从 2,000 步权重出发，联合训练动作专家和 VLM LoRA 2,000 步。联合阶段保留 1,000 和 2,000 步权重。
-- PPU 07 从 π0.5 Base 直接联合训练动作专家和 VLM LoRA，4,000 步停止，保留 2,000、3,000 和 4,000 步权重。
+- PPU 05 从 π0.5 Base 直接联合训练动作专家和 VLM LoRA，4,000 步停止，保留 2,000、3,000 和 4,000 步权重。
 - 三个阶段每 500 步用验证集评估，按最低 `val_loss_rtc` 更新 `best` 权重。测试集留待最终评估。
 
 在 `myk` 打开 `devel/pi05-yellow-block-slot` 的独立 checkout，从仓库根目录运行以下命令。
 
 ```bash
 nohup bash examples/ur10e_vegetable/launch_yellow_block_myk.sh ppu04 </dev/null >/dev/null 2>&1 &
-nohup bash examples/ur10e_vegetable/launch_yellow_block_myk.sh ppu07 </dev/null >/dev/null 2>&1 &
+nohup bash examples/ur10e_vegetable/launch_yellow_block_myk.sh ppu05 </dev/null >/dev/null 2>&1 &
 ```
 
 可以用 `mark_yellow_block_transfer.py snapshot` 在源端生成清单，把清单交给 `myk` 上的 `mark_yellow_block_transfer.py wait`。它核对最终 `training_raw/` 的回合、文件路径、大小和录制元数据，匹配后写出 `TRANSFER_COMPLETE`。
@@ -64,4 +64,4 @@ nohup bash examples/ur10e_vegetable/launch_yellow_block_myk.sh ppu07 </dev/null 
 touch /mnt/data/nas/B_zone_nas/mayukai/jiayi/pi05_ur10e_vegetable/data/ur10e_yellow_block_slot_20261210/TRANSFER_COMPLETE
 ```
 
-两路共用同一份划分和训练集归一化统计。状态和日志位于项目根目录的 `runs/yellow_block_slot_20261210_rtc_52_12_12/`。PPU 04 用 `status` 和 `launcher.log`，PPU 07 用 `ppu07.status` 和 `ppu07.log`。权重位于 `$PI05_STORAGE/outputs/ur10e_vegetable/ur10e_yellow_block_slot_20261210_rtc_52_12_12/`。
+两路共用同一份划分和训练集归一化统计。状态和日志位于项目根目录的 `runs/yellow_block_slot_20261210_rtc_52_12_12/`。PPU 04 用 `status` 和 `launcher.log`，PPU 05 用 `ppu05.status` 和 `ppu05.log`。权重位于 `$PI05_STORAGE/outputs/ur10e_vegetable/ur10e_yellow_block_slot_20261210_rtc_52_12_12/`。

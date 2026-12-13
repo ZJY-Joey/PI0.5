@@ -19,14 +19,14 @@ case "${1:-ppu04}" in
         launcher="$run_root/launcher"
         final_step=2000
         ;;
-    ppu07)
-        gpu=7
+    ppu05)
+        gpu=5
         config="${config_prefix}_vlm_lora_from_base"
-        status_file="$run_root/ppu07.status"
-        launcher="$run_root/ppu07"
+        status_file="$run_root/ppu05.status"
+        launcher="$run_root/ppu05"
         final_step=4000
         ;;
-    *) printf 'Usage: %s [ppu04|ppu07]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [ppu04|ppu05]\n' "$0" >&2; exit 2 ;;
 esac
 
 mkdir -p -- "$run_root"
@@ -62,7 +62,8 @@ baseline_checkpoint="$checkpoint_base/$baseline_config/$run_name/2000"
 baseline_final="$checkpoint_base/$baseline_config/$run_name/4000"
 final_checkpoint="$checkpoint_base/$config/$run_name/$final_step"
 test -s "$base_weights/model.safetensors"
-printf 'revision=%s physical_ppu=%s\n' "$(git rev-parse HEAD)" "$gpu"
+revision=$(git -C "$repo" rev-parse HEAD)
+printf 'revision=%s physical_ppu=%s\n' "$revision" "$gpu"
 
 if [[ -s "$final_checkpoint/model.safetensors" ]]; then
     write_status "completed $final_checkpoint"
