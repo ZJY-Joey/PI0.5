@@ -674,6 +674,10 @@ _YELLOW_BLOCK_DATA = LeRobotUr10eVegetableDataConfig(
     github_preprocessing=True,
     default_prompt="Insert the yellow block into the first slot of the tray.",
 )
+_YELLOW_BLOCK_RTC_DATA = dataclasses.replace(
+    _YELLOW_BLOCK_DATA, repo_id="ur10e_yellow_block_slot_20261210_rtc_52_12_12/train"
+)
+_YELLOW_BLOCK_RTC_SAVE_STEPS = (2_000, 3_000, 4_000)
 
 
 # Use `get_config` if you need to get a config by name in your code.
@@ -700,6 +704,30 @@ _CONFIGS = [
         model=dataclasses.replace(_UR10E_V3_LORA_FROM_BASE.model),
         data=_YELLOW_BLOCK_DATA,
         pytorch_save_best_on_validation=False,
+    ),
+    TrainConfig(
+        name="pi05_ur10e_yellow_block_slot1_rtc_52_12_12_action_expert",
+        model=dataclasses.replace(_UR10E_V3.model),
+        data=_YELLOW_BLOCK_RTC_DATA,
+        pytorch_train_action_expert_only=True,
+        num_train_steps=4_000,
+        max_train_steps=4_000,
+        pytorch_save_steps=_YELLOW_BLOCK_RTC_SAVE_STEPS,
+        ur10e_rtc_validation_interval=500,
+        policy_metadata=_UR10E_V3.policy_metadata,
+    ),
+    dataclasses.replace(
+        _UR10E_V3_LORA,
+        name="pi05_ur10e_yellow_block_slot1_rtc_52_12_12_vlm_lora",
+        model=dataclasses.replace(_UR10E_V3_LORA.model),
+        data=_YELLOW_BLOCK_RTC_DATA,
+    ),
+    dataclasses.replace(
+        _UR10E_V3_LORA_FROM_BASE,
+        name="pi05_ur10e_yellow_block_slot1_rtc_52_12_12_vlm_lora_from_base",
+        model=dataclasses.replace(_UR10E_V3_LORA_FROM_BASE.model),
+        data=_YELLOW_BLOCK_RTC_DATA,
+        pytorch_save_steps=_YELLOW_BLOCK_RTC_SAVE_STEPS,
     ),
     TrainConfig(
         name="pi05_ur10e_vegetable_stage1_action_expert",

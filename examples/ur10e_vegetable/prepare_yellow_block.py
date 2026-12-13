@@ -16,7 +16,9 @@ CAPTURE_OBJECT = "yellow_rectangular_block"
 HOLDOUT_SIZE = 24
 
 
-def build_manifest(raw: Path, *, horizon: int, prompt: str, seed: int, all_train: bool = False) -> dict:
+def build_manifest(
+    raw: Path, *, horizon: int, prompt: str, seed: int, all_train: bool = False, holdout_size: int = HOLDOUT_SIZE
+) -> dict:
     episodes = []
     skipped = {}
     for directory in sorted(raw.glob("episode_*")):
@@ -45,11 +47,13 @@ def build_manifest(raw: Path, *, horizon: int, prompt: str, seed: int, all_train
 
     if not episodes:
         raise ValueError("Found no eligible successful episodes")
-    if not all_train and len(episodes) <= 2 * HOLDOUT_SIZE:
-        raise ValueError(f"Found {len(episodes)} eligible successes; need more than {2 * HOLDOUT_SIZE} to split")
-    held_out = [] if all_train else random.Random(seed).sample([row["episode"] for row in episodes], 2 * HOLDOUT_SIZE)
-    validation_ids = set(held_out[:HOLDOUT_SIZE])
-    test_ids = set(held_out[HOLDOUT_SIZE:])
+    if holdout_size < 1:
+        raise ValueError("Holdout size must be positive")
+    if not all_train and len(episodes) <= 2 * holdout_size:
+        raise ValueError(f"Found {len(episodes)} eligible successes; need more than {2 * holdout_size} to split")
+    held_out = [] if all_train else random.Random(seed).sample([row["episode"] for row in episodes], 2 * holdout_size)
+    validation_ids = set(held_out[:holdout_size])
+    test_ids = set(held_out[holdout_size:])
     for row in episodes:
         episode = row["episode"]
         if episode in validation_ids:
@@ -65,17 +69,25 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--raw", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--all-train", action="store_true", help="Export every eligible episode in train")
+    parser.add_argument("--config-name", default=CONFIG_NAME)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--all-train", action="store_true", help="Export every eligible episode in train")
+    mode.add_argument("--holdout-size", type=int, default=HOLDOUT_SIZE, help="Number of episodes in each holdout split")
     args = parser.parse_args()
     if not args.raw.is_dir():
         raise FileNotFoundError(args.raw)
     if args.output.exists():
         raise FileExistsError(args.output)
 
-    config = get_config(CONFIG_NAME)
+    config = get_config(args.config_name)
     prompt = config.data.default_prompt
     manifest = build_manifest(
-        args.raw, horizon=config.model.action_horizon, prompt=prompt, seed=config.seed, all_train=args.all_train
+        args.raw,
+        horizon=config.model.action_horizon,
+        prompt=prompt,
+        seed=config.seed,
+        all_train=args.all_train,
+        holdout_size=args.holdout_size,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".yellow-block-export-", dir=args.output.parent) as directory:

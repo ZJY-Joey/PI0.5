@@ -3,33 +3,31 @@ set -eo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 project=/mnt/data/nas/B_zone_nas/mayukai/jiayi/pi05_ur10e_vegetable
-baseline_config=pi05_ur10e_yellow_block_slot1_action_expert
-dataset_name=ur10e_yellow_block_slot_20261210
-raw="$project/data/$dataset_name/training_raw"
-transfer_marker="$project/data/$dataset_name/TRANSFER_COMPLETE"
-run_root="$project/runs/yellow_block_slot_20261210"
-run_name=yellow-block-slot1-20261210
-checkpoint_base="$run_root/checkpoints"
-baseline_checkpoint="$checkpoint_base/$baseline_config/$run_name/4000"
-baseline_final="$checkpoint_base/$baseline_config/$run_name/6000"
-case "${1:-ppu06}" in
-    ppu06)
-        gpu=6
-        config=pi05_ur10e_yellow_block_slot1_vlm_lora
+config_prefix=pi05_ur10e_yellow_block_slot1_rtc_52_12_12
+baseline_config="${config_prefix}_action_expert"
+capture_name=ur10e_yellow_block_slot_20261210
+dataset_name="${capture_name}_rtc_52_12_12"
+raw="$project/data/$capture_name/training_raw"
+transfer_marker="$project/data/$capture_name/TRANSFER_COMPLETE"
+run_root="$project/runs/yellow_block_slot_20261210_rtc_52_12_12"
+run_name=yellow-block-slot1-rtc-52-12-12
+case "${1:-ppu04}" in
+    ppu04)
+        gpu=4
+        config="${config_prefix}_vlm_lora"
         status_file="$run_root/status"
         launcher="$run_root/launcher"
         final_step=2000
         ;;
     ppu07)
         gpu=7
-        config=pi05_ur10e_yellow_block_slot1_vlm_lora_from_base
+        config="${config_prefix}_vlm_lora_from_base"
         status_file="$run_root/ppu07.status"
         launcher="$run_root/ppu07"
         final_step=4000
         ;;
-    *) printf 'Usage: %s [ppu06|ppu07]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [ppu04|ppu07]\n' "$0" >&2; exit 2 ;;
 esac
-final_checkpoint="$checkpoint_base/$config/$run_name/$final_step"
 
 mkdir -p -- "$run_root"
 exec 8>"$launcher.lock"
@@ -59,11 +57,15 @@ export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 OPENBLAS_NUM_THREADS
 dataset="$HF_LEROBOT_HOME/$dataset_name"
 stats="$run_root/assets/$baseline_config/$dataset_name/train/norm_stats.json"
 base_weights="$PI05_STORAGE/cache/openpi/openpi-assets/checkpoints/pi05_base_torch"
+checkpoint_base="$PI05_STORAGE/outputs/ur10e_vegetable/$dataset_name"
+baseline_checkpoint="$checkpoint_base/$baseline_config/$run_name/2000"
+baseline_final="$checkpoint_base/$baseline_config/$run_name/4000"
+final_checkpoint="$checkpoint_base/$config/$run_name/$final_step"
 test -s "$base_weights/model.safetensors"
 printf 'revision=%s physical_ppu=%s\n' "$(git rev-parse HEAD)" "$gpu"
 
 if [[ -s "$final_checkpoint/model.safetensors" ]]; then
-    write_status completed
+    write_status "completed $final_checkpoint"
     exit 0
 fi
 
@@ -82,7 +84,7 @@ if [[ ! -s "$dataset/COMPLETE" ]]; then
     phase=exporting
     write_status "$phase"
     CUDA_VISIBLE_DEVICES='' python -u "$repo/examples/ur10e_vegetable/prepare_yellow_block.py" \
-        --raw "$raw" --output "$dataset"
+        --raw "$raw" --output "$dataset" --config-name "$baseline_config" --holdout-size 12
 fi
 test -s "$dataset/COMPLETE"
 cat "$dataset/summary.json"
@@ -92,27 +94,20 @@ from pathlib import Path
 import sys
 
 splits = json.loads(Path(sys.argv[1]).read_text())["splits"]
-if (splits["val"]["episodes"], splits["test"]["episodes"]) != (24, 24) or splits["train"]["episodes"] < 1:
-    raise SystemExit("Expected 24 validation episodes, 24 test episodes, and a nonempty train split")
+if {name: row["episodes"] for name, row in splits.items()} != {"train": 52, "val": 12, "test": 12}:
+    raise SystemExit("Expected exactly 52 train, 12 validation, and 12 test episodes")
 PY
-
-compute_stats() {
-    local config_name=$1 stats_path=$2
-    if [[ ! -s "$stats_path" ]]; then
-        CUDA_VISIBLE_DEVICES='' python -u "$repo/scripts/compute_norm_stats.py" --config-name "$config_name"
-    fi
-    test -s "$stats_path"
-}
 
 phase=normalization
 write_status "$phase"
-compute_stats "$baseline_config" "$stats"
-if [[ "$gpu" == 7 ]]; then
-    if [[ ! -L "$run_root/assets/$config" ]]; then
-        ln -s -- "$baseline_config" "$run_root/assets/$config"
-    fi
-    test "$run_root/assets/$config/$dataset_name/train/norm_stats.json" -ef "$stats"
+if [[ ! -s "$stats" ]]; then
+    CUDA_VISIBLE_DEVICES='' python -u "$repo/scripts/compute_norm_stats.py" --config-name "$baseline_config"
 fi
+test -s "$stats"
+if [[ ! -L "$run_root/assets/$config" ]]; then
+    ln -s -- "$baseline_config" "$run_root/assets/$config"
+fi
+test "$run_root/assets/$config/$dataset_name/train/norm_stats.json" -ef "$stats"
 exec 7>&-
 
 phase="waiting_for_ppu0$gpu"
@@ -157,9 +152,9 @@ train() {
 }
 
 source_weights="$base_weights"
-if [[ "$gpu" == 6 ]]; then
+if [[ "$gpu" == 4 ]]; then
     if [[ ! -s "$baseline_final/model.safetensors" ]]; then
-        phase=training_action_expert_6000
+        phase=training_action_expert_4000
         write_status "$phase"
         train "$baseline_config" "$base_weights"
     fi
@@ -168,21 +163,6 @@ if [[ "$gpu" == 6 ]]; then
     test -s "$baseline_checkpoint/model.safetensors"
     test -s "$baseline_checkpoint/metadata.pt"
     source_weights="$baseline_checkpoint"
-
-    all_dataset_name="${dataset_name}_all"
-    all_dataset="$HF_LEROBOT_HOME/$all_dataset_name"
-    phase=exporting_all_train
-    write_status "$phase"
-    if [[ ! -s "$all_dataset/COMPLETE" ]]; then
-        CUDA_VISIBLE_DEVICES='' python -u "$repo/examples/ur10e_vegetable/prepare_yellow_block.py" \
-            --raw "$raw" --output "$all_dataset" --all-train
-    fi
-    test -s "$all_dataset/COMPLETE"
-    cat "$all_dataset/summary.json"
-
-    phase=normalization_all_train
-    write_status "$phase"
-    compute_stats "$config" "$run_root/assets/$config/$all_dataset_name/train/norm_stats.json"
 fi
 phase="training_lora_$final_step"
 write_status "$phase"
