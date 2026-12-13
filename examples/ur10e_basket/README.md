@@ -90,7 +90,7 @@ cd /media/changan/RTL9210C/VLA/pi05/openpi
 ./examples/ur10e_basket/start_tmux.sh --rtc-version v1
 ```
 
-在「回位与推理确认」窗格先按 Enter 回位，回位成功后再按 Enter 开始 RTC 推理和下发。按 Ctrl+C 停止当前窗格的进程。程序退出后，输入 `restart` 即可重启该窗格（保留当前选定的 RTC 版本、权重与步数上限）。再次运行启动器会进入同一个会话；如需切换版本或权重，先执行 `tmux kill-session -t pi05-ur10e` 再重新启动。
+在「回位与推理确认」窗格先按 Enter 回位，回位成功后再按 Enter 开始 RTC 推理和下发。推理过程中按**空格**可立即停止下发并进入交互菜单：按 `r`（reset）重新回位并等待按 Enter 继续下发；按 `s`（switch）输入同目录下的权重名（如 `4000` / `3000` / `best`）自动重载模型窗格与当前窗格；按 `q` 或 Ctrl+C 退出。程序退出后，输入 `restart` 即可重启该窗格（保留当前选定的 RTC 版本、权重与步数上限）。
 
 手动启动时，保持双相机服务运行。在模型窗口用 OpenPI 的 `serve_policy.py` 加载 checkpoint（模型预测 50 步，客户端默认执行前 20 步）：
 

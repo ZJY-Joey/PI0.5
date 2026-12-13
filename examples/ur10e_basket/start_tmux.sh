@@ -95,7 +95,11 @@ run_pane() {
             ;;
         rollout)
             load_robot_environment
+            resolve_defaults
+            export PI05_PANE_LAUNCHER="$script" PI05_TMUX_SESSION="$session"
+            export PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" PI05_MAX_STEPS="$max_steps" PI05_TMUX_SESSION="$session"
             export PYTHONPATH="$repo/.venv/ur10e-client-deps:$repo/src:$repo/packages/openpi-client/src:/home/changan/code/teleopration-gello${PYTHONPATH:+:$PYTHONPATH}"
+            printf '当前权重：%s（config=%s）\n' "$checkpoint" "$policy_config"
             printf '%s\n' "等待相机和 OpenPI 模型服务就绪…"
             deadline=$((SECONDS + 240))
             until listening 8023 && curl --noproxy 127.0.0.1 -fsS --max-time 1 http://127.0.0.1:8765/healthz >/dev/null 2>&1; do
@@ -113,6 +117,38 @@ run_pane() {
             ;;
     esac
 }
+
+if [[ ${1:-} == --switch-checkpoint ]]; then
+    if (( $# < 2 )); then
+        printf '参数 --switch-checkpoint 需要一个权重目录路径\n' >&2
+        exit 2
+    fi
+    checkpoint="$2"
+    resolve_defaults
+    validate_checkpoint
+    target_window=""
+    if [[ -n ${TMUX_PANE:-} ]]; then
+        target_window="$(tmux display-message -p -t "$TMUX_PANE" '#{session_name}:#{window_index}')"
+    else
+        target_window="$session:stage1"
+    fi
+    model_pane="$(tmux list-panes -t "$target_window" -F '#{pane_id}|#{@stage1_title}' | awk -F'|' '$2 ~ /^OpenPI / {print $1; exit}')"
+    if [[ -z $model_pane ]]; then
+        printf '未在当前 tmux 窗口（%s）找到模型窗格。\n' "$target_window" >&2
+        exit 1
+    fi
+    printf '正在切换权重并重载模型窗格（%s）：%s\n' "$model_pane" "$checkpoint"
+    tmux respawn-pane -k -t "$model_pane" env         PI05_RTC_VERSION="$rtc_version"         PI05_CHECKPOINT="$checkpoint"         PI05_POLICY_CONFIG="$policy_config"         bash "$script" --pane model
+    # Wait for the previous server to release port 8765 before rollout polls /healthz.
+    for _ in $(seq 1 40); do
+        listening 8765 || break
+        sleep 0.2
+    done
+    if [[ -n ${TMUX_PANE:-} ]]; then
+        exec tmux respawn-pane -k -t "$TMUX_PANE" env             PI05_RTC_VERSION="$rtc_version"             PI05_CHECKPOINT="$checkpoint"             PI05_POLICY_CONFIG="$policy_config"             PI05_MAX_STEPS="$max_steps"             PI05_TMUX_SESSION="$session"             bash "$script" --pane rollout
+    fi
+    exec env         PI05_RTC_VERSION="$rtc_version"         PI05_CHECKPOINT="$checkpoint"         PI05_POLICY_CONFIG="$policy_config"         PI05_MAX_STEPS="$max_steps"         PI05_TMUX_SESSION="$session"         bash "$script" --pane rollout
+fi
 
 if [[ ${1:-} == --pane || ${1:-} == --shell ]]; then
     role=${2:-}
@@ -234,7 +270,7 @@ if ! tmux has-session -t "=$session" 2>/dev/null; then
     tmux respawn-pane -k -t "$camera" bash "$script" --pane camera
     tmux respawn-pane -k -t "$model" env PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" bash "$script" --pane model
     tmux respawn-pane -k -t "$backend" bash "$script" --pane backend
-    tmux respawn-pane -k -t "$rollout" env PI05_MAX_STEPS="$max_steps" bash "$script" --pane rollout
+    tmux respawn-pane -k -t "$rollout" env PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" PI05_MAX_STEPS="$max_steps" PI05_TMUX_SESSION="$session" bash "$script" --pane rollout
     tmux select-pane -t "$rollout"
 else
     if (( override_requested )); then

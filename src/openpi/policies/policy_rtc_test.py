@@ -281,7 +281,8 @@ def test_adaptive_rtc_v2_uses_median_websocket_latency():
 def test_adaptive_rtc_aligns_to_executed_ticks():
     path = Path(__file__).resolve().parents[3] / "examples" / "ur10e_capture" / "ur_capture" / "policy_timing.py"
     spec = importlib.util.spec_from_file_location("policy_timing_under_test", path)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     timing = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(timing)
 
@@ -291,3 +292,79 @@ def test_adaptive_rtc_aligns_to_executed_ticks():
     assert chunk[timing.aligned_offset(request_index, 21, len(chunk))] == 6
     with pytest.raises(ValueError, match="outside the action horizon"):
         timing.aligned_offset(request_index, request_index + len(chunk), len(chunk))
+
+
+def test_list_sibling_checkpoints_and_space_stop(tmp_path):
+    client_path = Path(__file__).resolve().parents[3] / "examples" / "ur10e_basket" / "manual_chunk_ur10e.py"
+    spec = importlib.util.spec_from_file_location("manual_chunk_ur10e_switch_test", client_path)
+    assert spec is not None
+    assert spec.loader is not None
+    client = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(client)
+
+    for name in ("10000", "3000", "4000", "best"):
+        ckpt = tmp_path / name
+        ckpt.mkdir()
+        (ckpt / "model.safetensors").write_bytes(b"ok")
+    (tmp_path / "empty_dir").mkdir()
+    (tmp_path / "README.txt").write_text("ignore", encoding="utf-8")
+
+    parent, names = client.list_sibling_checkpoints(tmp_path / "best")
+    assert parent == tmp_path
+    assert names == ["3000", "4000", "10000", "best"]
+
+    class _FakeBackend:
+        supports_final_block = True
+        supports_adaptive_handoff = True
+
+        def __init__(self):
+            self.submitted = 0
+            self.stopped = 0
+            self.polls = 0
+
+        def submit(self, *_args, **_kwargs):
+            self.submitted += 1
+
+        def poll(self):
+            self.polls += 1
+
+        def stop(self):
+            self.stopped += 1
+
+    backend = _FakeBackend()
+    now = 1000.0
+    stop_after_polls = {"count": 0}
+
+    def should_stop():
+        stop_after_polls["count"] += 1
+        return stop_after_polls["count"] >= 4
+
+    def fake_observe(_started, *, snapshot=None):
+        del snapshot
+        return {"state": np.zeros(7, dtype=np.float32)}, now
+
+    def fake_request(_obs):
+        return np.zeros((client.STAGE1_HORIZON, 7), dtype=np.float32)
+
+    orig_monotonic = client.time.monotonic
+    client.time.monotonic = lambda: now
+    try:
+        status = client.run_openpi_stage1(
+            fake_request,
+            fake_observe,
+            lambda: None,
+            backend,
+            20,
+            None,
+            rtc_prefix=lambda x: x,
+            rtc_mode="v2",
+            rtc_max_delay=15,
+            max_steps=900,
+            stop_requested=should_stop,
+        )
+    finally:
+        client.time.monotonic = orig_monotonic
+
+    assert status == "stopped"
+    assert backend.submitted == 1
+    assert backend.stopped == 1

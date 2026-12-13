@@ -11,13 +11,16 @@ import json
 import math
 import os
 from pathlib import Path
+import select
 import socket
 import statistics
 import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
+import tty
 
 import numpy as np
 
@@ -1103,6 +1106,112 @@ class PolicyBackendClient:
         self.publisher.wait_for_all_acked(Duration(seconds=0.2))
 
 
+
+def list_sibling_checkpoints(checkpoint_path):
+    """Return (parent_dir, sorted_names) for sibling dirs containing model.safetensors."""
+    current = Path(checkpoint_path).expanduser().resolve()
+    parent = current.parent
+    if not parent.is_dir():
+        return parent, []
+    names = [
+        entry.name
+        for entry in parent.iterdir()
+        if entry.is_dir() and (entry / "model.safetensors").is_file()
+    ]
+    names.sort(key=lambda name: (0, int(name)) if name.isdigit() else (1, name))
+    return parent, names
+
+
+class _TerminalSpaceStopper:
+    """Detect single-key Space presses in cbreak mode without blocking Ctrl+C."""
+
+    def __init__(self):
+        self._fd = None
+        self._saved = None
+        self._stopped = False
+
+    def __enter__(self):
+        if sys.stdin.isatty():
+            self._fd = sys.stdin.fileno()
+            self._saved = termios.tcgetattr(self._fd)
+            termios.tcflush(self._fd, termios.TCIFLUSH)
+            tty.setcbreak(self._fd)
+        return self
+
+    def __exit__(self, *_exc):
+        if self._fd is not None and self._saved is not None:
+            termios.tcsetattr(self._fd, termios.TCSADRAIN, self._saved)
+            termios.tcflush(self._fd, termios.TCIFLUSH)
+            self._fd = None
+            self._saved = None
+
+    def space_pressed(self):
+        if self._stopped or self._fd is None:
+            return self._stopped
+        while True:
+            readable, _, _ = select.select([self._fd], [], [], 0.0)
+            if not readable:
+                return False
+            ch = os.read(self._fd, 1)
+            if not ch:
+                return False
+            if ch == b" ":
+                self._stopped = True
+                return True
+
+
+def _read_single_key(valid_keys):
+    """Read one lowercase key in cbreak mode; Ctrl+C raises KeyboardInterrupt."""
+    if not sys.stdin.isatty():
+        while True:
+            key = input().strip().lower()
+            if key in valid_keys:
+                return key
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    try:
+        termios.tcflush(fd, termios.TCIFLUSH)
+        tty.setcbreak(fd)
+        while True:
+            raw = os.read(fd, 1)
+            if not raw:
+                raise EOFError
+            key = raw.decode("utf-8", errors="ignore").lower()
+            if key in valid_keys:
+                print(key, flush=True)
+                return key
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        termios.tcflush(fd, termios.TCIFLUSH)
+
+
+def _prompt_checkpoint_switch(current_checkpoint):
+    """Interactively select a sibling checkpoint directory to load."""
+    if not current_checkpoint:
+        print("当前未检测到 PI05_CHECKPOINT 环境变量，无法自动切换同目录权重。", flush=True)
+        return None
+    parent, candidates = list_sibling_checkpoints(current_checkpoint)
+    current_name = Path(current_checkpoint).name
+    if not candidates:
+        print(f"目录 {parent} 下未找到包含 model.safetensors 的权重子目录。", flush=True)
+        return None
+    print(f"\n当前目录：{parent}", flush=True)
+    print(f"当前权重：{current_name}", flush=True)
+    print(f"可选权重：{', '.join(candidates)}", flush=True)
+    while True:
+        try:
+            choice = input("请输入要切换的权重名（例如 4000 / 3000 / best，留空返回）：").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("", flush=True)
+            return None
+        if not choice:
+            return None
+        target = parent / choice
+        if (target / "model.safetensors").is_file():
+            return target
+        print(f"未找到有效权重：{target}/model.safetensors（可选：{', '.join(candidates)}）", flush=True)
+
+
 def compute_rtc_lead(latencies, *, min_lead, max_lead, period_s=PERIOD_S):
     """Estimate the next inference latency in control ticks from recent WebSocket round trips."""
     if not latencies:
@@ -1114,6 +1223,7 @@ def compute_rtc_lead(latencies, *, min_lead, max_lead, period_s=PERIOD_S):
 def run_openpi_stage1(
     request_actions, observe, verify_offset, backend, steps, workspace,
     *, rtc_prefix=None, rtc_mode="v2", rtc_max_delay=None, max_steps=None, rtc_no_prefix=False,
+    stop_requested=None,
 ):
     """Overlap inference with the current block, leaving the 30 Hz handoff to the UR backend."""
     adaptive = rtc_prefix is not None and rtc_mode == "v2"
@@ -1215,7 +1325,13 @@ def run_openpi_stage1(
                 )
 
             for attempt in range(3):
+                if stop_requested is not None and stop_requested():
+                    print("\n已按空格停止推理和下发。", flush=True)
+                    return "stopped"
                 result = predict()
+                if stop_requested is not None and stop_requested():
+                    print("\n已按空格停止推理和下发。", flush=True)
+                    return "stopped"
                 age = time.monotonic() - result[1]
                 if 0 <= age <= 0.25:
                     submit(result)
@@ -1225,6 +1341,9 @@ def run_openpi_stage1(
                 print(f"Discarding stale startup prediction ({age * 1000:.0f} ms).", flush=True)
 
             while True:
+                if stop_requested is not None and stop_requested():
+                    print("\n已按空格停止推理和下发。", flush=True)
+                    return "stopped"
                 event = backend.poll()
                 if event is not None:
                     kind = event["kind"]
@@ -1243,7 +1362,7 @@ def run_openpi_stage1(
                                 f"({completed * PERIOD_S:.1f} s); stopping.",
                                 flush=True,
                             )
-                            break
+                            return "completed"
                     if adaptive and kind in ("started", "discarded"):
                         print(
                             "RTC handoff " + json.dumps(
@@ -1296,7 +1415,7 @@ def run_robot(args):
 
     app, window = (None, None) if direct else make_window()
     driver = None
-    print("Direct policy execution; Ctrl+C stops" if direct else
+    print("Direct policy execution; Space pauses for reset/switch, Ctrl+C exits" if direct else
           "Space starts continuous motion; Esc stops" if args.execute and not args.confirm_each_chunk
           else "Manual chunk approval" if args.execute else "Preview only; no motion commands", flush=True)
     with ExitStack() as stack:
@@ -1500,37 +1619,104 @@ def run_robot(args):
             return capture, request_actions(observation)
 
         if direct:
-            if args.init_first:
-                init_script = Path(__file__).resolve().parents[1] / "ur10e_capture" / "init.sh"
-                result = subprocess.run([str(init_script), "--service-wait-sec", "30"], env={**os.environ, "PYTHON_BIN": sys.executable})
+            init_script = Path(__file__).resolve().parents[1] / "ur10e_capture" / "init.sh"
+
+            def run_homing_and_confirm():
+                result = subprocess.run(
+                    [str(init_script), "--service-wait-sec", "30"],
+                    env={**os.environ, "PYTHON_BIN": sys.executable},
+                    check=False,
+                )
                 if result.returncode != 0:
-                    raise SystemExit(result.returncode if result.returncode > 0 else 1)
+                    return False
                 try:
-                    confirmed = input("初始化完成。按 Enter 开始本轮推理和下发，按 Ctrl+C 取消：") == ""
+                    confirmed = input(
+                        "初始化完成。按 Enter 开始本轮推理和下发（推理中按空格停止，按 Ctrl+C 取消）："
+                    ) == ""
                 except (EOFError, KeyboardInterrupt):
                     confirmed = False
                 if not confirmed:
                     print("已取消本轮推理。", flush=True)
-                    return
+                return confirmed
 
             def to_model_pose(previous_actions):
                 flange = offset_pose(previous_actions, flange_to_tool, inverse=True)
                 return pose_on_home_branch(flange)
 
-            backend = PolicyBackendClient(stack, rtc=args.rtc)
-            run_openpi_stage1(
-                request_actions,
-                observe_stage1,
-                verify_active_tcp,
-                backend,
-                args.execute_steps,
-                workspace,
-                rtc_prefix=to_model_pose if args.rtc else None,
-                rtc_mode=rtc_mode or "v2",
-                rtc_max_delay=rtc_max_delay,
-                max_steps=args.max_steps,
-                rtc_no_prefix=args.rtc_no_prefix,
-            )
+            need_homing = args.init_first
+            interactive = sys.stdin.isatty()
+            switch_target = None
+            backend = None
+
+            while True:
+                if need_homing and not run_homing_and_confirm():
+                    return
+                need_homing = False
+                print("开始推理和下发：按空格停止，按 Ctrl+C 退出。", flush=True)
+                try:
+                    with ExitStack() as round_stack, _TerminalSpaceStopper() as stopper:
+                        backend = PolicyBackendClient(round_stack, rtc=args.rtc)
+                        run_openpi_stage1(
+                            request_actions,
+                            observe_stage1,
+                            verify_active_tcp,
+                            backend,
+                            args.execute_steps,
+                            workspace,
+                            rtc_prefix=to_model_pose if args.rtc else None,
+                            rtc_mode=rtc_mode or "v2",
+                            rtc_max_delay=rtc_max_delay,
+                            max_steps=args.max_steps,
+                            rtc_no_prefix=args.rtc_no_prefix,
+                            stop_requested=stopper.space_pressed,
+                        )
+                except RuntimeError as exc:
+                    if not interactive:
+                        raise
+                    print(f"本轮推理已中止：{exc}", flush=True)
+                finally:
+                    backend = None
+
+                if not interactive:
+                    return
+
+                current_ckpt = os.environ.get("PI05_CHECKPOINT", "")
+                while True:
+                    print("\n----------------------------------------", flush=True)
+                    if current_ckpt:
+                        ckpt_path = Path(current_ckpt)
+                        print(f"当前权重：{ckpt_path.name}（{ckpt_path.parent}）", flush=True)
+                    print(
+                        "请选择下一步操作：\n"
+                        "  r  回位（reset）后按 Enter 继续下发\n"
+                        "  s  切换当前目录权重（switch）并重载模型与本窗格\n"
+                        "  q  退出",
+                        flush=True,
+                    )
+                    print("请选择 [r/s/q]：", end="", flush=True)
+                    try:
+                        choice = _read_single_key(("r", "s", "q"))
+                    except (EOFError, KeyboardInterrupt):
+                        print("", flush=True)
+                        return
+                    if choice == "r":
+                        need_homing = True
+                        break
+                    if choice == "s":
+                        selected = _prompt_checkpoint_switch(current_ckpt)
+                        if selected is not None:
+                            switch_target = selected
+                            break
+                        continue
+                    return
+
+                if switch_target is not None:
+                    break
+
+            if switch_target is not None:
+                launcher = os.environ.get("PI05_PANE_LAUNCHER") or str(Path(__file__).resolve().parent / "start_tmux.sh")
+                stack.close()
+                os.execvp("bash", ["bash", launcher, "--switch-checkpoint", str(switch_target)])
             return
 
         last_result = None
