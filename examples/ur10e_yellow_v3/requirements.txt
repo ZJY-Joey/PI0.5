@@ -1,0 +1,14 @@
+absl-py==2.5.1
+av==18.1.1
+etils==1.15.0
+fsspec==2026.9.0
+glfw==2.11.1
+mujoco==3.5.0
+numpy==2.4.6
+opencv-python-headless==5.1.0.95
+pillow==13.0.0
+pyarrow==26.0.1
+pyopengl==3.1.10
+scipy==1.17.1
+typing-extensions==4.16.0
+zipp==4.1.2

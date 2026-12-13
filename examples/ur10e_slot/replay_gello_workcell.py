@@ -136,7 +136,8 @@ def add_printed_tips(spec):
 
 
 class ContactChecks:
-    def __init__(self, model, data):
+    def __init__(self, model, data, *, half_size=TARGET_HALF_SIZE_M):
+        self.half_size = np.asarray(half_size)
         self.block = data.body("field_target_block")
         self.tray = data.body("field_tray")
         self.goal = data.site("field_goal")
@@ -177,13 +178,13 @@ class ContactChecks:
 
         block_rotation = self.block.xmat.reshape(3, 3)
         tray_rotation = self.tray.xmat.reshape(3, 3)
-        bottom = float(self.block.xpos[2] - np.abs(block_rotation[2]) @ TARGET_HALF_SIZE_M)
+        bottom = float(self.block.xpos[2] - np.abs(block_rotation[2]) @ self.half_size)
         self.max_bottom_m = max(self.max_bottom_m, bottom)
         if grasped and bottom > 0.030 and self.first_lift_s is None:
             self.first_lift_s = time_s
 
         xy = (tray_rotation.T @ (self.block.xpos - self.tray.xpos))[:2]
-        extents = (np.abs(tray_rotation.T @ block_rotation) @ TARGET_HALF_SIZE_M)[:2]
+        extents = (np.abs(tray_rotation.T @ block_rotation) @ self.half_size)[:2]
         inside = bool(np.all(xy - extents >= self.cell_low) and np.all(xy + extents <= self.cell_high))
         upright = bool(block_rotation[2, 2] >= np.cos(np.deg2rad(8.0)))
         released = not bool(target_contacts & self.tips)
