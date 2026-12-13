@@ -20,19 +20,19 @@ def check():
     baseline = conf.get_config("pi05_ur10e_yellow_block_slot1_rtc_52_12_12_vlm_lora_from_base")
     for kind in ["sim", "mix"]:
         cfg = conf.get_config("pi05_ur10e_yellow_v3_" + kind)
-        assert (
-            dataclasses.replace(
-                cfg,
-                name=baseline.name,
-                data=baseline.data,
-                num_train_steps=4000,
-                max_train_steps=4000,
-                pytorch_save_steps=baseline.pytorch_save_steps,
-            )
-            == baseline
+        assert cfg.num_train_steps == cfg.max_train_steps == 11_000
+        assert cfg.lr_schedule == dataclasses.replace(baseline.lr_schedule, decay_steps=cfg.num_train_steps)
+        assert cfg == dataclasses.replace(
+            baseline,
+            name=cfg.name,
+            data=cfg.data,
+            lr_schedule=cfg.lr_schedule,
+            num_train_steps=cfg.num_train_steps,
+            max_train_steps=cfg.max_train_steps,
+            pytorch_save_steps=cfg.pytorch_save_steps,
         )
         assert dataclasses.replace(cfg.data, repo_id=baseline.data.repo_id) == baseline.data
-        assert cfg.pytorch_save_steps == (7000, 9000, 11000)
+        assert cfg.pytorch_save_steps == (5000, 7000, 9000, 11000)
         d = []
         for r in records:
             if r["split"] != "train" or (r["kind"] == "real" and kind == "sim"):

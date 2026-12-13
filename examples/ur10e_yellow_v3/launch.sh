@@ -69,7 +69,7 @@ done
 status training
 python -u openpi/scripts/train_pytorch.py "$config" --exp-name "$run" --pytorch-weight-path "$weights" \
  --checkpoint-base-dir "$checkpoint_base" --no-wandb-enabled "${resume[@]}"
-for s in 7000 9000 11000; do
+for s in 5000 7000 9000 11000; do
  for f in model.safetensors metadata.pt optimizer.pt;do test -s "$root/$s/$f";done
 done
 test -s "$root/test_11000.json"

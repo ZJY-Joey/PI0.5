@@ -19,7 +19,7 @@ TIMER = "pi05-yellow-block-v3-pull.timer"
 
 def required(variant):
     files = ["validation.jsonl", "best/validation.json", "test_11000.json"]
-    for step in ["7000", "9000", "11000", "best"]:
+    for step in ["5000", "7000", "9000", "11000", "best"]:
         files.extend(
             f"{step}/{key}"
             for key in (

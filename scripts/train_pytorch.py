@@ -393,6 +393,7 @@ def train_loop(config: _config.TrainConfig):
         import openpi.training.yellow_v3 as yellow
         loader, data_config = yellow.make_loader(config)
         mixed = config.name.endswith("_mix")
+        logging.info("Yellow V3 checkpoint steps: %s", config.pytorch_save_steps)
     else:
         loader, data_config = build_datasets(config)
     eval_interval = config.ur10e_rtc_validation_interval

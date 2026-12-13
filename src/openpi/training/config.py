@@ -1182,14 +1182,19 @@ _CONFIGS = [
 ]
 
 _YELLOW_V2_BASE = next(c for c in _CONFIGS if c.name == "pi05_ur10e_yellow_block_slot1_rtc_52_12_12_vlm_lora_from_base")
+_YELLOW_V3_STEPS = 11_000
 for _variant in ("sim", "mix"):
-    _CONFIGS.append(dataclasses.replace(
-        _YELLOW_V2_BASE,
-        name=f"pi05_ur10e_yellow_v3_{_variant}",
-        data=dataclasses.replace(_YELLOW_V2_BASE.data, repo_id=f"yellow_v3_{_variant}/train"),
-        num_train_steps=11_000, max_train_steps=11_000,
-        pytorch_save_steps=(7_000, 9_000, 11_000),
-    ))
+    _CONFIGS.append(
+        dataclasses.replace(
+            _YELLOW_V2_BASE,
+            name=f"pi05_ur10e_yellow_v3_{_variant}",
+            data=dataclasses.replace(_YELLOW_V2_BASE.data, repo_id=f"yellow_v3_{_variant}/train"),
+            lr_schedule=dataclasses.replace(_YELLOW_V2_BASE.lr_schedule, decay_steps=_YELLOW_V3_STEPS),
+            num_train_steps=_YELLOW_V3_STEPS,
+            max_train_steps=_YELLOW_V3_STEPS,
+            pytorch_save_steps=(5_000, 7_000, 9_000, _YELLOW_V3_STEPS),
+        )
+    )
 
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
     raise ValueError("Config names must be unique.")

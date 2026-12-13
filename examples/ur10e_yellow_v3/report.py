@@ -30,7 +30,7 @@ for gpu, variant in [(6, "sim"), (7, "mix")]:
         if metrics:
             run.update(latest_validation=metrics[-1], best_validation=min(metrics, key=lambda m: m["val_loss_rtc"]))
     run["checkpoints"] = {}
-    for step in [7000, 9000, 11000]:
+    for step in [5000, 7000, 9000, 11000]:
         d = variant_path / str(step)
         if not d.is_dir():
             continue
@@ -52,7 +52,7 @@ for gpu, variant in [(6, "sim"), (7, "mix")]:
     if test.is_file():
         run["test"] = json.loads(test.read_text())
     run["verified"] = (
-        len(run["checkpoints"]) == 3
+        len(run["checkpoints"]) == 4
         and all(v["valid"] for v in run["checkpoints"].values())
         and all(math.isfinite(run.get("test", {}).get(k, {}).get("test_loss_rtc", math.nan)) for k in ["sim", "real"])
     )
