@@ -1648,6 +1648,7 @@ def run_robot(args):
             need_homing = args.init_first
             interactive = sys.stdin.isatty()
             switch_target = None
+            quit_session = False
             backend = None
 
             while True:
@@ -1692,7 +1693,7 @@ def run_robot(args):
                         "请选择下一步操作：\n"
                         "  r  回位（reset）后按 Enter 继续下发\n"
                         "  s  切换当前目录权重（switch）并重载模型与本窗格\n"
-                        "  q  退出",
+                        "  q  退出（quit：发 UR Dashboard stop 并关闭会话）",
                         flush=True,
                     )
                     print("请选择 [r/s/q]：", end="", flush=True)
@@ -1710,15 +1711,20 @@ def run_robot(args):
                             switch_target = selected
                             break
                         continue
-                    return
+                    quit_session = True
+                    break
 
-                if switch_target is not None:
+                if switch_target is not None or quit_session:
                     break
 
             if switch_target is not None:
                 launcher = os.environ.get("PI05_PANE_LAUNCHER") or str(Path(__file__).resolve().parent / "start_tmux.sh")
                 stack.close()
                 os.execvp("bash", ["bash", launcher, "--switch-checkpoint", str(switch_target)])
+            if quit_session and os.environ.get("PI05_PANE_LAUNCHER"):
+                launcher = os.environ["PI05_PANE_LAUNCHER"]
+                stack.close()
+                os.execvp("bash", ["bash", launcher, "--quit"])
             return
 
         last_result = None

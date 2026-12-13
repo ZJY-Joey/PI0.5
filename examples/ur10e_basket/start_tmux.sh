@@ -5,6 +5,7 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 script="$script_dir/start_tmux.sh"
 repo="$(cd -- "$script_dir/../.." && pwd -P)"
 session="${PI05_TMUX_SESSION:-pi05-ur10e}"
+robot_ip="${ROBOT_IP:-192.168.56.2}"
 
 v2_checkpoint_root='/media/changan/RTL9210C/pi0.5微调权重/pi05-all157-rtc-action-expert-20261209T155326Z'
 v1_default_checkpoint='/media/changan/RTL9210C/pi0.5微调权重/pi05-stage1-action-expert-20261208T153205Z/5000'
@@ -35,7 +36,7 @@ resolve_defaults() {
 
 usage() {
     cat <<EOF
-用法：$script [--rtc-version v2|v1] [--step 10000|15000|20000] [--checkpoint DIR] [--config NAME] [--prompt TEXT] [--max-steps N] [--detach]
+用法：$script [--rtc-version v2|v1] [--step 10000|15000|20000] [--checkpoint DIR] [--config NAME] [--prompt TEXT] [--max-steps N] [--detach] | --quit
 
 默认使用 V2 RTC（训练时前缀条件 + 延迟自适应）：
   rtc_version: v2
@@ -69,6 +70,24 @@ load_robot_environment() {
 
 listening() {
     [[ -n "$(ss -H -ltn "sport = :$1")" ]]
+}
+
+stop_ur_dashboard() {
+    python3 - "$robot_ip" <<'PY'
+import socket
+import sys
+
+host = sys.argv[1]
+try:
+    with socket.create_connection((host, 29999), timeout=3.0) as sock:
+        sock.settimeout(3.0)
+        sock.recv(1024)
+        sock.sendall(b"stop\n")
+        reply = sock.recv(1024).decode("utf-8", errors="replace").strip()
+        print(f"[UR Dashboard] {host}:29999 stop -> {reply}", flush=True)
+except OSError as exc:
+    print(f"[UR Dashboard] 跳过 stop（无法连接 {host}:29999：{exc}）", flush=True)
+PY
 }
 
 run_pane() {
@@ -124,6 +143,25 @@ run_pane() {
     esac
 }
 
+if [[ ${1:-} == --quit ]]; then
+    target_session="$session"
+    if [[ -n ${TMUX_PANE:-} ]]; then
+        target_session="$(tmux display-message -p -t "$TMUX_PANE" '#{session_name}')"
+    fi
+    if tmux has-session -t "=$target_session" 2>/dev/null; then
+        backend_pane="$(tmux list-panes -t "=$target_session" -F '#{pane_id}|#{@stage1_title}' | awk -F'|' '$2 == "UR10e backend" {print $1; exit}')"
+        if [[ -n $backend_pane ]]; then
+            tmux send-keys -t "$backend_pane" C-c || true
+            sleep 0.5
+        fi
+    fi
+    stop_ur_dashboard
+    if tmux has-session -t "=$target_session" 2>/dev/null; then
+        tmux kill-session -t "=$target_session"
+    fi
+    exit 0
+fi
+
 if [[ ${1:-} == --switch-checkpoint ]]; then
     if (( $# < 2 )); then
         printf '参数 --switch-checkpoint 需要一个权重目录路径\n' >&2
@@ -172,17 +210,20 @@ if [[ ${1:-} == --pane || ${1:-} == --shell ]]; then
         status=$?
         set -e
         trap - INT
-        printf '\n当前进程已退出（状态 %s）。输入 restart 重启这个窗格。\n' "$status"
+        printf '\n当前进程已退出（状态 %s）。输入 restart 重启本窗格，或输入 quit 停止 UR 并关闭全部窗格。\n' "$status"
     else
-        printf '%s\n' '这个窗格已恢复。输入 restart 启动。'
+        printf '%s\n' '这个窗格已恢复。输入 restart 启动，或输入 quit 停止 UR 并关闭全部窗格。'
     fi
 
-    export PI05_PANE_LAUNCHER="$script" PI05_PANE_ROLE="$role"
-    export PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" PI05_MAX_STEPS="$max_steps"
+    export PI05_PANE_LAUNCHER="$script" PI05_PANE_ROLE="$role" ROBOT_IP="$robot_ip"
+    export PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" PI05_MAX_STEPS="$max_steps" PI05_PROMPT="$prompt" PI05_TMUX_SESSION="$session"
     restart() {
         exec bash "$PI05_PANE_LAUNCHER" --pane "$PI05_PANE_ROLE"
     }
-    export -f restart
+    quit() {
+        exec bash "$PI05_PANE_LAUNCHER" --quit
+    }
+    export -f restart quit
     exec bash --noprofile --norc -i
 fi
 
