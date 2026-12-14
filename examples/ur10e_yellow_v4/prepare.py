@@ -22,7 +22,7 @@ dataset = root / "datasets/ur10e_yellow_block_slot_20261210_rtc_52_12_12"
 raw = root / "data/ur10e_yellow_block_slot_20261210/training_raw"
 cache = Path(os.environ["YELLOW_CACHE"])
 classes = ["normal", "aligned", "idle", "search", "recover"]
-multipliers = np.array([1.0, 2.0, 0.1, 0.3, 1.25])
+multipliers = np.array([1.0, 2.0, 0.05, 0.1, 1.25])
 
 
 def classify(s, a, folder):
@@ -55,7 +55,7 @@ def classify(s, a, folder):
     rot_change = (rot[left].inv() * rot[right]).magnitude()
     steady = (abs(g[right] - g[left]) < 0.06) & (abs(a[right, 6] - a[left, 6]) < 0.07)
     idle = (travel[right] - travel[left] < 1.6) & (rot_change < 0.012) & steady & (force < 4)
-    search = near & steady & ((curved > 1.6) | ((xyz[right, 2] - xyz[left, 2]) > 1.8))
+    search = near & steady & ((curved > 0.8) | ((xyz[right, 2] - xyz[left, 2]) > 0.8))
     # Retreat after a probable contact, followed by descent before release.
     contact = near & (force > 3)
     recent = np.convolve(contact.astype(int), np.ones(16), mode="full")[:n] > 0
@@ -83,7 +83,15 @@ def classify(s, a, folder):
             and np.linalg.norm(xyz[j] - np.array(b["requested_action"][:3]) * 1000) < 1
         ):
             mask[j] = True
-    return labels, multipliers[labels] * ~mask, mask
+    # Down-weight ineffective gripper open/close jitter outside the real grasp and release windows.
+    away = ~(((i >= c - 20) & (i <= c + 30)) | ((i >= r - 15) & (i <= r + 20)))
+    ag = a[:, 6]
+    ag_travel = np.cumsum(np.r_[0, np.abs(np.diff(ag))])
+    osc = (ag_travel[right] - ag_travel[left]) - np.abs(ag[right] - ag[left])
+    bad_grip = (away & ((ag_travel[right] - ag_travel[left]) > 0.15)) | (osc > 0.12)
+    weights = multipliers[labels] * ~mask
+    weights[bad_grip] = np.minimum(weights[bad_grip], 0.05)
+    return labels, weights, mask
 
 
 def write_one(arg):
@@ -103,7 +111,7 @@ def write_one(arg):
         with np.load(fp) as x:
             s, a = x["state"], x["actions"]
             n = len(s)
-            assert str(x["profile"]) == "wide-v1"
+            assert str(x["profile"]) == "v4"
             phase = x["phase"]
             truth = x["truth"]
             mode = str(x["mode"])

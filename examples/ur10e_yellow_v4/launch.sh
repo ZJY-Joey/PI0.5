@@ -10,7 +10,7 @@ case "$gpu" in
 esac
 config=pi05_ur10e_yellow_v3_$variant
 run=yellow-block-v3-$variant
-checkpoint_base="$PI05_STORAGE/outputs/ur10e_vegetable/yellow_block_v3_1_pose"
+checkpoint_base="$PI05_STORAGE/outputs/ur10e_vegetable/yellow_block_v4"
 root="$checkpoint_base/$config/$run"
 weights="$PI05_STORAGE/cache/openpi/openpi-assets/checkpoints/pi05_base_torch"
 exec 8>"ppu0$gpu.lock"; flock -n 8 || exit 3

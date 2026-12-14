@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 
 exp = Path(os.environ["YELLOW_ROOT"])
-store = Path(os.environ["PI05_STORAGE"]) / "outputs/ur10e_vegetable/yellow_block_v3_1_pose"
+store = Path(os.environ["PI05_STORAGE"]) / "outputs/ur10e_vegetable/yellow_block_v4"
 result = {"updated_utc": datetime.datetime.now(datetime.UTC).isoformat()}
 for gpu, variant in [(6, "sim"), (7, "mix")]:
     variant_path = store / f"pi05_ur10e_yellow_v3_{variant}" / f"yellow-block-v3-{variant}"

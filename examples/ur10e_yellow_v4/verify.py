@@ -22,13 +22,19 @@ for r in rows:
     assert int(r["stable_ms"]) >= 250
     assert int(r["jaw_wall_ms"]) == 0
     assert (int(r["wall_ms"]) > 0) == (r["mode"] == "recover")
+    assert int(r["close_frames"]) >= 32
+    assert -0.97 <= float(r["close_min_g"]) <= -0.84
+    assert float(r["init_tray_clearance_mm"]) > 80
+    assert float(r["tray_margin_px"]) >= 10
     assert float(r["lift_mm"]) > 75
     assert float(r["final_mm"]) < 3
-assert Counter(float(r["limit_x_mm"]) for r in rows[:1000]) == {8.9: 200, 17.8: 200, 35.6: 600}
+assert Counter(float(r["limit_x_mm"]) for r in rows[:1000]) == {17.5: 200, 35.0: 200, 70.0: 600}
 assert Counter(r["mode"] for r in rows[:1000]) == {"direct": 850, "offset": 100, "recover": 50}
+assert sum(int(r["pair_id"]) >= 0 for r in rows[:1000]) == 400
+assert len({int(r["pair_id"]) for r in rows[:400]}) == 200
 train = rows[:1000]
 assert {min(int(float(r["block_yaw_deg"]) // 15), 11) for r in train} == set(range(12))
-for key, bound in [("held_lateral_mm", 6), ("tray_local_x_mm", 33), ("tray_local_y_mm", 40)]:
+for key, bound in [("held_lateral_mm", 6), ("tray_local_x_mm", 65), ("tray_local_y_mm", 65), ("yaw_deg", 9)]:
     values = [float(r[key]) for r in train]
     assert min(values) < -bound
     assert max(values) > bound

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-unit=pi05-yellow-block-v3-1-pull
+unit=pi05-yellow-block-v4-pull
 dir="$HOME/.config/systemd/user"
 install -Dm644 pull.py "$HOME/.local/share/$unit/pull.py"
 mkdir -p "$dir"
@@ -10,7 +10,7 @@ cat > "$dir/$unit.service" <<'UNIT'
 Description=Verify and retrieve completed yellow-block V3 checkpoints
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 %h/.local/share/pi05-yellow-block-v3-1-pull/pull.py
+ExecStart=/usr/bin/python3 %h/.local/share/pi05-yellow-block-v4-pull/pull.py
 TimeoutStartSec=infinity
 UNIT
 cat > "$dir/$unit.timer" <<'UNIT'

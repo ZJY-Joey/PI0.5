@@ -11,6 +11,7 @@ import mujoco
 import numpy as np
 from replay_gello_workcell import ContactChecks
 from replay_gello_workcell import workcell_spec
+from sampling import TRAY_MAX
 from sampling import block_pose
 from sampling import rot
 from sampling import sample_grasp
@@ -152,30 +153,41 @@ def ik(m, s, q, pos, orientation):
     raise ValueError("ik")
 
 
-def sample(m, seed, mode, *, debug=False, translation=PITCH, yaw_deg=5):
+def sample(m, seed, mode, *, debug=False, translation=TRAY_MAX, yaw_deg=10, shared=None, pair_id=-1):
     rng = np.random.default_rng(seed)
     uniform = rng.uniform
     tr = cfg["tray"]
     tray = m.body("field_tray")
-    delta = uniform(-translation, translation)
+    if shared is None:
+        delta = uniform(-translation, translation)
+        yaw = tr[2] + np.deg2rad(uniform(-yaw_deg, yaw_deg))
+    else:
+        delta = shared["delta"]
+        yaw = shared["yaw"]
     tray.pos[:2] = tr[:2] + rot(tr[2])[:2, :2] @ delta
-    yaw = tr[2] + np.deg2rad(uniform(-yaw_deg, yaw_deg))
     tray.quat[:] = quat(rot(yaw))
     d = mujoco.MjData(m)
     s = mujoco.MjData(m)
     q = np.array(cfg["home"])
     d.qpos[:6] = q
     d.ctrl[:6] = q
-    pos, angle = block_pose(rng, tray.pos, yaw)
-    at, grasp_rotation, err, axial, tilt = sample_grasp(rng, pos, rot(angle) @ HOME_ROTATION)
+    if shared is None:
+        pos, angle = block_pose(rng, tray.pos, yaw)
+        at, grasp_rotation, err, axial, tilt = sample_grasp(rng, pos, rot(angle) @ HOME_ROTATION)
+        frictions = [uniform(0.75, 1.05), uniform(0.75, 1.05)]
+    else:
+        pos, angle = shared["pos"].copy(), float(shared["angle"])
+        at, grasp_rotation = shared["at"].copy(), shared["grasp_rotation"].copy()
+        err, axial, tilt = float(shared["err"]), float(shared["axial"]), float(shared["tilt"])
+        frictions = list(shared["frictions"])
     d.qpos[12:15] = pos
     d.qpos[15:19] = quat(rot(angle + np.pi / 2))
 
-    for side in ["left", "right"]:
+    for side, mu in zip(["left", "right"], frictions, strict=True):
         g = m.geom("field_" + side + "_tip_grip")
         g.solref[0] = 0.004
         g.solimp[:2] = [0.99, 0.995]
-        g.friction[0] = uniform(0.75, 1.05)
+        g.friction[0] = mu
     mujoco.mj_forward(m, d)
     bbox = visible_pixels(m, d, cfg)
     checks = ContactChecks(m, d, half_size=BLOCK_HALF)
@@ -200,7 +212,10 @@ def sample(m, seed, mode, *, debug=False, translation=PITCH, yaw_deg=5):
             u = u * u * (3 - 2 * u)
             xyz = start + (end - start) * u
             rotation = Rotation.from_rotvec(w * u).as_matrix() @ start_rotation
-            g = gr + (pre - gr) * min(j / (17 if phase == "close" else 9), 1.0)
+            if phase == "close":
+                g = gr + (pre - gr) * np.clip((j - 3) / 21, 0.0, 1.0)
+            else:
+                g = gr + (pre - gr) * min(j / 9, 1.0)
             states.append(
                 [
                     *p,
@@ -242,12 +257,13 @@ def sample(m, seed, mode, *, debug=False, translation=PITCH, yaw_deg=5):
             )
         return stat
 
-    grip = uniform(225, 246)
+    grip = float(shared["grip"]) if shared is not None else uniform(236, 249)
     above = at + np.array([0, 0, 0.09])
     move("reach", above, grasp_rotation, max(1.25, np.linalg.norm(above - pose(d)[0]) * 1.5 / 0.19, abs(angle) * 2.1))
     move("descend", at, grasp_rotation, 0.90)
-    move("close", at, grasp_rotation, 0.72, grip)
-    up = at + np.array([0, 0, uniform(0.103, 0.139)])
+    move("close", at, grasp_rotation, 1.15, grip)
+    lift_dz = float(shared["lift_dz"]) if shared is not None else uniform(0.103, 0.139)
+    up = at + np.array([0, 0, lift_dz])
     move("lift", up, grasp_rotation, 1.05, grip)
     if checks.first_lift_s is None and not debug:
         raise ValueError("lift")
@@ -301,7 +317,8 @@ def sample(m, seed, mode, *, debug=False, translation=PITCH, yaw_deg=5):
         "tray": np.r_[tray.pos, tray.quat],
         "phase": phases,
         "truth": truth,
-        "profile": "wide-v1",
+        "profile": "v4",
+        "pair_id": int(pair_id),
         "translation_mm": np.array(translation) * 1000,
         "local_shift_mm": delta * 1000,
         "overview_bbox": bbox,

@@ -1,7 +1,8 @@
-"""Check the exact runtime scene and replay one demonstration of each behaviour."""
+"""Check the exact runtime scene and replay demonstrations of each behaviour."""
 
 from expert import build
 from expert import sample
+from generate import make_pair_configs
 from geometry import BLOCK_HALF
 from geometry import GOAL
 from geometry import OPENING
@@ -21,10 +22,16 @@ def test_scene():
     np.testing.assert_allclose(m.cam("field_detail").pos, WRIST[:3])
     assert m.cam("field_detail").bodyid == m.body("field_robotiq_adapter").id
     assert m.cam("field_overview").bodyid == 0
-    for i in (0, 17, 19, 59, 1000, 1059):
+    for i in (0, 1, 400, 409, 411, 1000, 1059):
         with np.load(f"sim/{i:04d}.npz") as v:
             t, y = pose_limits(i)
-            new = sample(m, int(v["seed"]), str(v["mode"]), translation=t, yaw_deg=y)
+            pid = int(v["pair_id"])
+            if pid >= 0:
+                sh_a, sh_b = make_pair_configs(int(v["pair_seed"]), t, y)
+                sh = sh_a if i % 2 == 0 else sh_b
+                new = sample(m, int(v["seed"]), str(v["mode"]), translation=t, yaw_deg=y, shared=sh, pair_id=pid)
+            else:
+                new = sample(m, int(v["seed"]), str(v["mode"]), translation=t, yaw_deg=y, pair_id=-1)
             for key in ("actions", "state", "q"):
                 np.testing.assert_allclose(new[key], v[key], atol=1e-6)
             print("Verified", i)
