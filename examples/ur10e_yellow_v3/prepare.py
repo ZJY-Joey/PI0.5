@@ -103,6 +103,7 @@ def write_one(arg):
         with np.load(fp) as x:
             s, a = x["state"], x["actions"]
             n = len(s)
+            assert str(x["profile"]) == "wide-v1"
             phase = x["phase"]
             truth = x["truth"]
             mode = str(x["mode"])
@@ -116,8 +117,9 @@ def write_one(arg):
             # Deliberate off-target approaches are perturbations, not desired actions.
             if mode == "recover":
                 w[phase == "rim"] = 0
-            if mode != "direct":
-                w[np.where(phase == "transport")[0][-14:]] = 0.25
+            if mode == "offset":
+                # The injected deviation is present from the first transport frame.
+                w[phase == "transport"] = 0
             meta = {
                 "source": fp.name,
                 "seed": int(x["seed"]),

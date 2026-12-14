@@ -6,6 +6,8 @@ from pathlib import Path
 from expert import build
 from expert import sample
 import numpy as np
+from sampling import mode_for
+from sampling import pose_limits
 
 target = Path("sim")
 
@@ -15,27 +17,19 @@ def worker_model():
     return build()
 
 
-def pose_limits(i):
-    """Half-ranges in mm and degrees. Ten consecutive IDs cover all three behaviours."""
-    if i >= 1050:
-        return 20, 5
-    if i >= 1000:
-        return 10, 3
-    bands = [(3, 1)] * 2 + [(5, 2)] * 3 + [(10, 3)] * 4 + [(15, 5)]
-    return bands[(i // 10) % len(bands)]
-
-
 def run(i):
     m = worker_model()
     path = target / f"{i:04}.npz"
     if path.exists():
+        with np.load(path) as saved:
+            if str(saved.get("profile")) != "wide-v1":
+                raise ValueError("Use a new output directory for wide-v1")
         return "existing"
-    mode = ["direct"] * 6 + ["offset"] * 3 + ["recover"]
-    mode = mode[i % 10]
-    for k in range(25):
+    mode = mode_for(i)
+    for k in range(80):
         try:
             translation, yaw = pose_limits(i)
-            x = sample(m, 810000 + i + k * 10000, mode, translation_mm=translation, yaw_deg=yaw)
+            x = sample(m, 3100000 + i + k * 10000, mode, translation=translation, yaw_deg=yaw)
             st = x["state"]
             ac = x["actions"]
             assert np.isfinite(st).all()

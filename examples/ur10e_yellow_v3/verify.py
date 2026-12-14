@@ -8,15 +8,31 @@ rows = list(csv.DictReader((base / "quality.csv").open()))
 assert len(rows) == len({r["seed"] for r in rows}) == 1100
 assert Counter(r["split"] for r in rows) == {"train": 1000, "val": 50, "test": 50}
 for r in rows:
-    assert max(abs(float(r["dx_mm"])), abs(float(r["dy_mm"]))) <= float(r["translation_limit"])
+    for axis in "xy":
+        assert abs(float(r[f"tray_local_{axis}_mm"])) <= float(r[f"limit_{axis}_mm"])
+    assert int(r["overview_pixels"]) >= 16
+    assert abs(float(r["grasp_mm"])) <= 8
+    assert abs(float(r["grasp_axial_mm"])) <= 3
+    assert 0 <= float(r["grasp_tilt_deg"]) <= 5
+    assert float(r["release_tilt_deg"]) < 1
+    if r["mode"] == "recover":
+        assert float(r["retreat_tilt_deg"]) > 1
+    assert 0 <= float(r["block_yaw_deg"]) <= 180
     assert abs(float(r["yaw_deg"])) <= float(r["yaw_limit"])
     assert int(r["stable_ms"]) >= 250
     assert int(r["jaw_wall_ms"]) == 0
     assert (int(r["wall_ms"]) > 0) == (r["mode"] == "recover")
     assert float(r["lift_mm"]) > 75
     assert float(r["final_mm"]) < 3
-assert Counter(int(r["translation_limit"]) for r in rows[:1000]) == {3: 200, 5: 300, 10: 400, 15: 100}
-assert Counter(r["mode"] for r in rows[:1000]) == {"direct": 600, "offset": 300, "recover": 100}
+assert Counter(float(r["limit_x_mm"]) for r in rows[:1000]) == {8.9: 200, 17.8: 200, 35.6: 600}
+assert Counter(r["mode"] for r in rows[:1000]) == {"direct": 850, "offset": 100, "recover": 50}
+train = rows[:1000]
+assert {min(int(float(r["block_yaw_deg"]) // 15), 11) for r in train} == set(range(12))
+for key, bound in [("held_lateral_mm", 6), ("tray_local_x_mm", 33), ("tray_local_y_mm", 40)]:
+    values = [float(r[key]) for r in train]
+    assert min(values) < -bound
+    assert max(values) > bound
+assert max(float(r["lift_tilt_deg"]) for r in train) > 3
 c = Counter()
 masked = 0
 for i in range(52):

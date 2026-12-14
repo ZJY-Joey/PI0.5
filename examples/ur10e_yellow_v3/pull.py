@@ -8,13 +8,13 @@ import subprocess
 import sys
 
 DRIVE = Path("/media/zjy/7100s")
-DEST = DRIVE / "暂时存放" / "黄块训练-v3"
+DEST = DRIVE / "暂时存放" / "黄块训练-v3.1"
 PROJECT = "mayukai/jiayi/pi05_ur10e_vegetable"
-RUN = f"/mnt/data/nas/B_zone_nas/{PROJECT}/runs/yellow_block_v3_calibrated"
-WEIGHTS = f"/mnt/data/oss/moqi-sh-oss/{PROJECT}/outputs/ur10e_vegetable/yellow_block_v3_calibrated"
+RUN = f"/mnt/data/nas/B_zone_nas/{PROJECT}/runs/yellow_block_v3_1_pose"
+WEIGHTS = f"/mnt/data/oss/moqi-sh-oss/{PROJECT}/outputs/ur10e_vegetable/yellow_block_v3_1_pose"
 GROUPS = [(6, "sim"), (7, "mix")]
 SSH = ["ssh", "-oBatchMode=yes", "-oConnectTimeout=12", "-oServerAliveInterval=20", "-oServerAliveCountMax=4"]
-TIMER = "pi05-yellow-block-v3-pull.timer"
+TIMER = "pi05-yellow-block-v3-1-pull.timer"
 
 
 def required(variant):

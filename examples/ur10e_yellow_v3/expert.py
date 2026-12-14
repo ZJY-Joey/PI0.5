@@ -11,15 +11,15 @@ import mujoco
 import numpy as np
 from replay_gello_workcell import ContactChecks
 from replay_gello_workcell import workcell_spec
+from sampling import block_pose
+from sampling import rot
+from sampling import sample_grasp
+from sampling import visible_pixels
 from scipy.spatial.transform import Rotation
 
 from openpi.shared.ur10e_pose import pose_on_home_branch
 
 cfg = json.loads(Path("cal.json").read_text())
-
-
-def rot(z):
-    return Rotation.from_euler("z", z).as_matrix()
 
 
 def quat(orientation):
@@ -152,12 +152,13 @@ def ik(m, s, q, pos, orientation):
     raise ValueError("ik")
 
 
-def sample(m, seed, mode, *, debug=False, translation_mm=10, yaw_deg=3):
+def sample(m, seed, mode, *, debug=False, translation=PITCH, yaw_deg=5):
     rng = np.random.default_rng(seed)
     uniform = rng.uniform
     tr = cfg["tray"]
     tray = m.body("field_tray")
-    tray.pos[:2] = tr[:2] + uniform(-1, 1, 2) * translation_mm * 0.001
+    delta = uniform(-translation, translation)
+    tray.pos[:2] = tr[:2] + rot(tr[2])[:2, :2] @ delta
     yaw = tr[2] + np.deg2rad(uniform(-yaw_deg, yaw_deg))
     tray.quat[:] = quat(rot(yaw))
     d = mujoco.MjData(m)
@@ -165,9 +166,8 @@ def sample(m, seed, mode, *, debug=False, translation_mm=10, yaw_deg=3):
     q = np.array(cfg["home"])
     d.qpos[:6] = q
     d.ctrl[:6] = q
-    angle = uniform(-0.43, 0.43)
-    grasp_rotation = rot(angle) @ HOME_ROTATION
-    pos = np.array([uniform(-0.818, -0.645), uniform(0.145, 0.27), 0.0322])
+    pos, angle = block_pose(rng, tray.pos, yaw)
+    at, grasp_rotation, err, axial, tilt = sample_grasp(rng, pos, rot(angle) @ HOME_ROTATION)
     d.qpos[12:15] = pos
     d.qpos[15:19] = quat(rot(angle + np.pi / 2))
 
@@ -177,6 +177,7 @@ def sample(m, seed, mode, *, debug=False, translation_mm=10, yaw_deg=3):
         g.solimp[:2] = [0.99, 0.995]
         g.friction[0] = uniform(0.75, 1.05)
     mujoco.mj_forward(m, d)
+    bbox = visible_pixels(m, d, cfg)
     checks = ContactChecks(m, d, half_size=BLOCK_HALF)
     goal = checks.goal.xpos.copy()
     b = checks.block
@@ -242,48 +243,50 @@ def sample(m, seed, mode, *, debug=False, translation_mm=10, yaw_deg=3):
         return stat
 
     grip = uniform(225, 246)
-    err = uniform(-0.005, 0.005)
-    at = pos + grasp_rotation[:, 1] * err
-    at[2] = uniform(0.251, 0.258)
     above = at + np.array([0, 0, 0.09])
-    move("reach", above, grasp_rotation, max(2.05, np.linalg.norm(above - pose(d)[0]) * 1.5 / 0.19, abs(angle) * 4.4))
-    move("descend", at, grasp_rotation, 1.12)
-    move("close", at, grasp_rotation, 0.87, grip)
+    move("reach", above, grasp_rotation, max(1.25, np.linalg.norm(above - pose(d)[0]) * 1.5 / 0.19, abs(angle) * 2.1))
+    move("descend", at, grasp_rotation, 0.90)
+    move("close", at, grasp_rotation, 0.72, grip)
     up = at + np.array([0, 0, uniform(0.103, 0.139)])
-    move("lift", up, grasp_rotation, 1.18, grip)
+    move("lift", up, grasp_rotation, 1.05, grip)
     if checks.first_lift_s is None and not debug:
         raise ValueError("lift")
 
-    def align(height):
+    def align(height, lean=0.0):
+        # Apply the observed block-to-TCP transform to the desired block pose.
+        # Recompute after lifting and after contact, including roll and pitch slip.
         p, orientation = pose(d)
-        rotation = b.xmat.reshape(3, 3)
-        da = yaw + np.pi / 2 - np.arctan2(rotation[1, 0], rotation[0, 0])
-        current_rotation = rot(da)
-        return goal + [0, 0, height + 0.032 - 0.003] + current_rotation @ (p - b.xpos), current_rotation @ orientation
+        target = rot(yaw) @ Rotation.from_rotvec([0, lean, 0]).as_matrix() @ rot(np.pi / 2)
+        correction = target @ b.xmat.reshape(3, 3).T
+        center = goal + np.array([0, 0, height + BLOCK_HALF[2] - 0.003])
+        return center + correction @ (p - b.xpos), correction @ orientation
 
     p, orientation = align(0.105)
     offset = np.zeros(3)
-    if mode != "direct":
-        v = uniform(0, 2 * np.pi)
-        offset = rot(v)[:, 0] * uniform(0.008, 0.023)
+    if mode == "offset":
+        offset = rot(uniform(0, 2 * np.pi))[:, 0] * uniform(0.006, 0.015)
     move(
         "transport",
         p + offset,
         orientation,
-        max(1.40, np.linalg.norm(up - p - offset) * 1.5 / 0.19, abs(angle - yaw) * 4.4),
+        max(1.20, np.linalg.norm(up - p - offset) * 1.5 / 0.19, abs(angle - yaw) * 2.1),
         grip,
     )
     if mode == "recover":
-        p, orientation = align(tr[5] - 0.0006)
-        move("rim", p + rot(yaw)[:, 0] * rng.choice([-1, 1]) * 0.009, orientation, 0.77, grip)
+        side = rng.choice([-1, 1])
+        lean = side * np.deg2rad(uniform(2, 6))
+        p, orientation = align(tr[5] - 0.0006, lean)
+        move("rim", p + rot(yaw)[:, 0] * side * 0.009, orientation, 0.77, grip)
         p, orientation = pose(d)
         move("retreat", p + np.array([0, 0, 0.027]), orientation, 0.44, grip)
-    p, orientation = align(0.073)
-    move("align", p, orientation, 0.68, grip)
+    if mode != "direct":
+        p, orientation = align(0.075)
+        move("align", p, orientation, 0.50, grip)
+    # One continuous descent on a clean approach, with no intermediate stop.
     p, orientation = align(0.041)
-    move("insert", p, orientation, 0.65, grip)
+    move("insert", p, orientation, 0.90 if mode == "direct" else 0.58, grip)
     p, orientation = pose(d)
-    move("release", p, orientation, 0.57)
+    move("release", p, orientation, 0.47)
     move("withdraw", p + np.array([0, 0, 0.1]), orientation, 1.03)
     if not (checks.first_lift_s is not None and checks.stable_s > 0.25):
         raise ValueError("seating")
@@ -298,7 +301,13 @@ def sample(m, seed, mode, *, debug=False, translation_mm=10, yaw_deg=3):
         "tray": np.r_[tray.pos, tray.quat],
         "phase": phases,
         "truth": truth,
-        "translation_mm": translation_mm,
+        "profile": "wide-v1",
+        "translation_mm": np.array(translation) * 1000,
+        "local_shift_mm": delta * 1000,
+        "overview_bbox": bbox,
+        "block_yaw_deg": np.rad2deg(angle + np.pi / 2),
+        "grasp_axial_mm": axial * 1000,
+        "grasp_tilt_deg": np.rad2deg(tilt),
         "yaw_deg": yaw_deg,
         "seed": seed,
         "mode": mode,

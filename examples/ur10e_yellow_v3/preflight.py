@@ -38,6 +38,11 @@ def check():
             if r["split"] != "train" or (r["kind"] == "real" and kind == "sim"):
                 continue
             with np.load(cache / (r["name"] + ".npz")) as a:
+                if r["kind"] == "sim" and kind == "sim":
+                    with np.load(root / "sim" / r["source"]) as trajectory:
+                        phase = trajectory["phase"]
+                    masked = (phase == "rim") | ((r["mode"] == "offset") & (phase == "transport"))
+                    np.testing.assert_array_equal(a["weights"], (~masked).astype("f"))
                 d.append(np.hstack([a["state"], a["actions"]]))
         assert len(d) == (1052 if kind == "mix" else 1000)
         raw = np.vstack(d).astype(float)
