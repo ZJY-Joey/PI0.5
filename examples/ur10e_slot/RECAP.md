@@ -90,7 +90,7 @@ python3 examples/ur10e_capture/ur_capture/recap_excel.py /media/changan/RTL9210C
 
 MuJoCo 在演练目录单独生成 `MuJoCo演练记录.xlsx`。手动重建时传入实际演练目录并加 `--mujoco`。仿真演练不进入真机表或训练候选。
 
-开启 `--recap` 后，即使没有人工接管也会保存本轮录像与日志。先按空格结束或等正常到达步数上限，再判分，选 Q 可退出并后台验收。报告位于录制根目录的 `audit/latest.txt` 和 `audit/latest.json`。详见[退出验收说明](../ur10e_recap/FIELD_CHECK.md)和[30 轮摆位图卡](../ur10e_recap/field_cards.html)。
+开启 `--recap` 后，即使没有人工接管也会保存本轮录像与日志。先按空格结束或等正常到达步数上限，再判分，选 Q 退出。启动时检查历史回合，每轮保存、复核和退出均在后台验收。重启时从中断回合的已封装分段和日志恢复诊断副本，不自动批准训练。报告位于录制根目录的 `audit/latest.txt` 和 `audit/latest.json`。详见[录制保护与自动验收](../ur10e_recap/FIELD_CHECK.md)和[30 轮摆位图卡](../ur10e_recap/field_cards.html)。
 
 ## 4. 标注和训练
 
@@ -116,7 +116,7 @@ python -m openpi.training.recap.prepare "$RECORDINGS" "$RECAP_REAL"
 
 ```bash
 export PYTHONPATH="$PWD/examples/ur10e_capture:$PWD/src:$PWD/packages/openpi-client/src:$PWD:${PYTHONPATH:-}"
-python -m unittest -v examples.ur10e_recap.test_capture examples.ur10e_recap.test_excel examples.ur10e_recap.test_backend examples.ur10e_recap.test_pipeline
+python -m unittest -v examples.ur10e_recap.test_capture examples.ur10e_recap.test_excel examples.ur10e_recap.test_backend examples.ur10e_recap.test_pipeline examples.ur10e_recap.test_recovery
 ```
 
 尚需在实际工作站验证 GELLO 串口、控制器回读时延、视频编码负载和 30 Hz 连续性。实际控制信号与模型输出存在延迟，优先核对录像、回读和接管标记是否一致。

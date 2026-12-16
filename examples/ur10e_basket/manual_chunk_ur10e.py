@@ -5,6 +5,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from contextlib import contextmanager
+from contextlib import nullcontext
 from contextlib import suppress
 import importlib.util
 import json
@@ -1712,72 +1713,80 @@ def run_robot(args):
                     return
                 need_homing = False
                 if args.recap:
-                    from ur_capture.recap_record import PairFeed, Trial
+                    from ur_capture.recap_record import CaptureSignals, PairFeed, Trial
                     case = input("本轮摆位编号（留空取消）：").strip()
                     if not case:
                         return
                     if input("确认摆位后按 Enter 录制并执行，其他输入取消："):
                         return
                     trial = Trial(args.recap, case, args.split, metadata, prompt, flange_to_tool,
-                                  to_model_pose, args.execute_steps, args.max_steps)
+                                  to_model_pose, args.execute_steps, args.max_steps, auto_audit=True)
                     feed = PairFeed(camera, trial)
                     print("录制中：H 请求 GELLO 接管，F 标记首次问题，空格结束并判分。", flush=True)
                 print(f"当前 prompt：{prompt}\n开始推理和下发：按空格停止，按 Ctrl+C 退出。", flush=True)
                 reason = "interrupted"
                 error = None
-                try:
-                    if feed:
-                        feed.start()
-                    with ExitStack() as round_stack, _TerminalSpaceStopper() as stopper:
-                        backend = PolicyBackendClient(round_stack, rtc=args.rtc, trial=trial)
+                with CaptureSignals() if trial else nullcontext() as signals:
+                    try:
+                        if feed:
+                            feed.start()
+                        with ExitStack() as round_stack, _TerminalSpaceStopper() as stopper:
+                            backend = PolicyBackendClient(round_stack, rtc=args.rtc, trial=trial)
 
-                        def stopping():
-                            stopped = stopper.space_pressed()
-                            if trial:
-                                feed.check()
-                                if trial.fault:
-                                    raise RuntimeError(trial.fault)
-                                if stopper.flag and trial.first_failure is None:
-                                    trial.first_failure = int(feed.latest_pair().pair_sequence)
-                                    trial.event("failure_mark", evidence_frame=trial.first_failure)
-                            return stopped
+                            def stopping():
+                                if signals:
+                                    signals.check()
+                                stopped = stopper.space_pressed()
+                                if trial:
+                                    feed.check()
+                                    if trial.fault:
+                                        raise RuntimeError(trial.fault)
+                                    if stopper.flag and trial.first_failure is None:
+                                        trial.first_failure = int(feed.latest_pair().pair_sequence)
+                                        trial.event("failure_mark", evidence_frame=trial.first_failure)
+                                return stopped
 
-                        def take_control():
-                            if not stopper.takeover:
-                                return False
-                            from ur_capture.recap_manual import takeover
-                            takeover(backend, stopper, stopping, args.gello_port, verify_active_tcp)
-                            return True
+                            def take_control():
+                                if not stopper.takeover:
+                                    return False
+                                from ur_capture.recap_manual import takeover
+                                takeover(backend, stopper, stopping, args.gello_port, verify_active_tcp)
+                                return True
 
-                        reason = run_openpi_stage1(
-                            request_actions,
-                            observe_stage1,
-                            verify_active_tcp,
-                            backend,
-                            args.execute_steps,
-                            workspace,
-                            rtc_prefix=to_model_pose if args.rtc else None,
-                            rtc_mode=rtc_mode or "v2",
-                            rtc_max_delay=rtc_max_delay,
-                            max_steps=args.max_steps,
-                            rtc_no_prefix=args.rtc_no_prefix,
-                            stop_requested=stopping,
-                            takeover=take_control if trial else None,
-                        )
-                except (RuntimeError, OSError, ValueError) as exc:
-                    error = str(exc)
-                    if not interactive:
-                        raise
-                    print(f"本轮推理已中止：{exc}", flush=True)
-                finally:
-                    backend = None
-                    if trial:
-                        try:
-                            feed.close()
-                        except RuntimeError as exc:
-                            error = str(exc)
-                        trial.save(reason, error=error or ("interrupted" if reason=="interrupted" else None))
-                        feed = None
+                            reason = run_openpi_stage1(
+                                request_actions,
+                                observe_stage1,
+                                verify_active_tcp,
+                                backend,
+                                args.execute_steps,
+                                workspace,
+                                rtc_prefix=to_model_pose if args.rtc else None,
+                                rtc_mode=rtc_mode or "v2",
+                                rtc_max_delay=rtc_max_delay,
+                                max_steps=args.max_steps,
+                                rtc_no_prefix=args.rtc_no_prefix,
+                                stop_requested=stopping,
+                                takeover=take_control if trial else None,
+                            )
+                    except (RuntimeError, OSError, ValueError) as exc:
+                        error = str(exc)
+                        if not interactive:
+                            raise
+                        print(f"本轮推理已中止：{exc}", flush=True)
+                    finally:
+                        backend = None
+                        if trial:
+                            try:
+                                feed.close()
+                            except Exception as exc:
+                                error = str(exc)
+                            if signals.received:
+                                error = error or signals.received
+                                reason = "interrupted"
+                            trial.save(reason, error=error or ("interrupted" if reason == "interrupted" else None))
+                            feed = None
+                    if signals:
+                        signals.check()
                 if trial:
                     trial.prompt_review()
                     trial = None

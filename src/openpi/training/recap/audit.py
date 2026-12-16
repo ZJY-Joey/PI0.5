@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import itertools
 import json
+import os
 from pathlib import Path
 import tempfile
 import unicodedata
@@ -151,7 +152,24 @@ def audit(root, *, limit=900, max_lag_ms=80, previous=None):
                 continue
             try:
                 require(not folder.is_symlink(), "不跟随回合目录软链接")
-                require((folder / "outcome.json").is_file(), "回合尚未写完或缺少 outcome.json")
+                recovered = folder / "recovered" / "status.json"
+                if parent == pending and recovered.is_file():
+                    status = read_json(recovered)
+                    failed[folder.name] = (
+                        f"中断恢复，仅诊断。已保留 {status['confirmed_actions']} 条控制回读，"
+                        f"{status['video_pairs']} 对图像。目录 {folder}/recovered"
+                    )
+                    continue
+                if not (folder / "outcome.json").is_file():
+                    if parent == pending and (folder / ".capture").is_dir():
+                        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            continue
+                        finally:
+                            os.close(fd)
+                    raise ValueError("回合尚未写完或缺少 outcome.json")
                 key = fingerprint(folder, max_lag_ms)
                 if previous is not None and key in previous:
                     passed.append(previous[key])

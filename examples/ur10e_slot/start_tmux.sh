@@ -186,6 +186,9 @@ run_pane() {
             export PI05_PANE_LAUNCHER="$script" PI05_SLOT_TMUX_SESSION="$session" ROBOT_IP="$robot_ip"
             export PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" PI05_MAX_STEPS="$max_steps" PI05_PROMPT="$prompt"
             export PYTHONPATH="$repo/.venv/ur10e-client-deps:$repo/src:$repo/packages/openpi-client/src:$repo/examples/ur10e_capture:$TELEOP_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+            if [[ -n "$record_dir" ]]; then
+                python examples/ur10e_capture/ur_capture/recap_recovery.py "$record_dir"
+            fi
             printf '当前权重：%s（config=%s, rtc=%s）\n' "$checkpoint" "$policy_config" "$rtc_version"
             printf '当前 prompt：%s\n' "$prompt"
             printf '%s\n' "等待相机和 OpenPI 模型服务就绪…"

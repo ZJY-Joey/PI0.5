@@ -43,6 +43,11 @@ def read_trial(folder, origin):
     digest = meta["model_sha256"]
     if split not in ("train", "val") or not re.fullmatch("[0-9a-f]{64}", digest):
         raise ValueError("无效的数据划分或模型摘要")
+    # A recovery is strictly diagnostic. Link only to the playable recovered copy.
+    relative = f"{folder.parent.name}/{trial}"
+    if folder.parent.name == "pending" and (folder / "recovered/status.json").is_file():
+        folder = folder / "recovered"
+        relative += "/recovered"
     outcome = json.loads((folder / "outcome.json").read_text(encoding="utf-8"))
     if origin == "real" and (outcome.get("simulation_only") or meta.get("train_allowed") is False):
         return None
@@ -56,7 +61,7 @@ def read_trial(folder, origin):
     elapsed = (outcome["end_ns"] - meta["start_ns"]) / 1e9
     human = outcome["human_steps"]
     takeover = outcome["interventions"] > 0
-    error = outcome.get("control_error")
+    error = "中断恢复，仅供诊断" if folder.name == "recovered" else outcome.get("control_error")
     autonomous = outcome.get("autonomous_success")
     assisted = outcome.get("assisted_success")
     reviewed = folder.parent.name == "reviewed"
@@ -95,7 +100,7 @@ def read_trial(folder, origin):
         outcome.get("first_failure_frame"),
         "全局" if (folder / "base.mp4").is_file() else None,
         "腕部" if (folder / "wrist.mp4").is_file() else None,
-        f"{folder.parent.name}/{trial}",
+        relative,
         trial,
         outcome.get("terminal_reason"),
         error or None,
@@ -115,7 +120,11 @@ def collect(root, origin):
         for folder in parent.iterdir():
             if folder.is_symlink() or not folder.is_dir():
                 continue
-            if state == "pending" and not (folder / "outcome.json").exists():
+            if (
+                state == "pending"
+                and not (folder / "outcome.json").exists()
+                and not (folder / "recovered/status.json").is_file()
+            ):
                 continue  # Still recording. save() publishes outcome.json last.
             try:
                 row = read_trial(folder, origin)

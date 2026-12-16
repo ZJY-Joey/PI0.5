@@ -4,11 +4,15 @@ import argparse
 import csv
 from datetime import datetime
 from datetime import timezone  # Python 3.10 / ROS Humble
+import fcntl
 import getpass
 import json
 import os
 from pathlib import Path
 import queue
+import shutil
+import signal
+import subprocess
 import sys
 import threading
 import time
@@ -18,17 +22,48 @@ import numpy as np
 
 if __package__:
     from . import recap_excel
+    from . import recap_storage as storage
 else:  # Standalone offline review via python recap_record.py <pending trial>.
     import recap_excel
+    import recap_storage as storage
 
 CAPTURE_MOUNT = Path("/media/changan/RTL9210C")
 TEMPLATE = Path(__file__).resolve().parents[2] / "ur10e_recap/record_template.json"
 
 
-def write_json(path, data):
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
-    temp.replace(path)
+write_json = storage.write_json
+
+
+def schedule_audit(root):
+    try:
+        script = TEMPLATE.with_name("exit_audit.py")
+        subprocess.run([sys.executable, str(script), "--exit", str(root)], check=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"后台验收未提交，将在下次启动时重试。{exc}", file=sys.stderr)
+
+
+class CaptureSignals:
+    """Cooperative shutdown. Do not run disk I/O or interrupt backend cleanup in a signal handler."""
+
+    def __init__(self):
+        self.received = None
+        self.previous = {}
+
+    def request(self, signum, _frame):
+        self.received = self.received or signal.Signals(signum).name
+
+    def __enter__(self):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            self.previous[sig] = signal.signal(sig, self.request)
+        return self
+
+    def check(self):
+        if self.received:
+            raise KeyboardInterrupt(self.received)
+
+    def __exit__(self, *_exc):
+        for sig, handler in self.previous.items():
+            signal.signal(sig, handler)
 
 
 def validate_server(server):
@@ -56,11 +91,17 @@ class PairFeed:
         self.encoder = threading.Thread(target=self.encode, daemon=True)
 
     def start(self):
+        # Load the codec before accepting images or starting control. A cold OpenCV
+        # import must not consume the bounded queue's entire capacity.
+        self.segments = storage.Segments(self.trial.staging, self.trial.id, self.trial.schema["frames.csv"])
+        self.trial.video_started = True
         self.encoder.start()
         self.reader.start()
         self.wait_next_pair(-1, timeout_sec=3)
 
     def check(self):
+        if self.trial.journal.error:
+            raise RuntimeError(f"录制日志故障 {self.trial.journal.error}")
         if self.error:
             raise RuntimeError(f"录制故障 {self.error}") from self.error
 
@@ -69,7 +110,10 @@ class PairFeed:
             pair = self.camera.latest_pair()
             while not self.stop.is_set():
                 receipt = time.monotonic_ns()
-                self.frames.put_nowait((pair, receipt))
+                try:
+                    self.frames.put_nowait((pair, receipt))
+                except queue.Full as exc:
+                    raise RuntimeError("视频编码积压，帧队列已满") from exc
                 with self.ready:
                     self.trial.live_frame = int(pair.pair_sequence)
                     self.latest = pair
@@ -100,69 +144,32 @@ class PairFeed:
             return self.latest
 
     def encode(self):
-        writers = {}
+        segments = self.segments
         try:
-            import cv2  # noqa: PLC0415  # Pure inference does not require the video encoder.
-
-            n = 0
-            with (self.trial.folder / "frames.csv").open("x", newline="") as file:
-                table = csv.writer(file)
-                table.writerow(self.trial.schema["frames.csv"])
-                while True:
-                    try:
-                        pair, receipt = self.frames.get(timeout=0.1)
-                    except queue.Empty:
-                        if self.stop.is_set() and not self.reader.is_alive():
-                            break
-                        continue
-                    for key, frame in (("base", pair.opst_frame), ("wrist", pair.wrist_frame)):
-                        image = frame.bgr
-                        h, w, c = image.shape
-                        if c != 3 or w * 3 != h * 4 or image.dtype != np.uint8:
-                            raise RuntimeError("expected 4:3 BGR camera frames")
-                        if key not in writers:
-                            file_path = self.trial.folder / f"{key}.mp4"
-                            out = cv2.VideoWriter(str(file_path), cv2.VideoWriter_fourcc(*"mp4v"), 30, (w, h))
-                            if not out.isOpened():
-                                raise RuntimeError("mp4v encoder unavailable")
-                            writers[key] = (out, image.shape)
-                            if key == "base" and not cv2.imwrite(str(self.trial.folder / "start.jpg"), image):
-                                raise RuntimeError("could not save initial view")
-                        writer, shape = writers[key]
-                        if shape != image.shape or not 0 < frame.capture_monotonic_ns <= receipt:
-                            raise RuntimeError("invalid image sequence")
-                        writer.write(image)
-                        table.writerow(
-                            [
-                                self.trial.id,
-                                key,
-                                pair.pair_sequence,
-                                frame.capture_monotonic_ns,
-                                receipt,
-                                f"{key}.mp4",
-                                n,
-                            ]
-                        )
-                    n += 1
-            for key, (writer, _) in writers.items():
-                writer.release()
-                video = cv2.VideoCapture(str(self.trial.folder / f"{key}.mp4"))
+            while True:
                 try:
-                    if not video.isOpened() or int(video.get(cv2.CAP_PROP_FRAME_COUNT)) != n:
-                        raise RuntimeError(f"{key}: incomplete video")
-                finally:
-                    video.release()
+                    pair, receipt = self.frames.get(timeout=0.1)
+                except queue.Empty:
+                    if self.stop.is_set() and not self.reader.is_alive():
+                        break
+                    continue
+                segments.append(pair, receipt)
+            segments.commit()
         except Exception as exc:
             self.error = exc
             self.stop.set()
         finally:
-            for writer, _ in writers.values():
-                writer.release()
+            try:
+                segments.finish()
+            except Exception as exc:
+                self.error = self.error or exc
 
     def close(self):
         self.stop.set()
-        self.reader.join(timeout=2)
-        self.encoder.join(timeout=8)
+        if self.reader.ident is not None:
+            self.reader.join(timeout=2)
+        if self.encoder.ident is not None:
+            self.encoder.join(timeout=8)
         if self.reader.is_alive() or self.encoder.is_alive():
             raise RuntimeError("recording threads did not stop")
         self.check()
@@ -184,6 +191,7 @@ class Trial:
         *,
         clock=time.monotonic_ns,
         origin="real",
+        auto_audit=False,
     ):
         if not case.strip() or split not in ("train", "val") or len(server.get("model_sha256", "")) != 64:
             raise ValueError("需要摆位编号、数据划分和模型摘要")
@@ -229,6 +237,22 @@ class Trial:
         self.held = False
         self.first_failure = None
         self.end_ns = None
+        self.video_started = False
+        self.journal = None
+        self.auto_audit = auto_audit and origin == "real"
+        self.lock = None
+        if origin == "real":
+            self.staging = self.folder / ".capture"
+            self.lock = os.open(self.folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.staging.mkdir()
+                storage.sync_directory(self.folder)
+                storage.sync_directory(self.folder.parent)
+                self.journal = storage.Journal(self.staging, transform)
+            except BaseException:
+                os.close(self.lock)
+                raise
         self.event("record_start")
 
     def event(self, kind, **fields):
@@ -242,6 +266,13 @@ class Trial:
                 **fields,
             }
         )
+
+        if self.journal:
+            self.journal.put("event", self.events[-1])
+
+    def log_chunk(self, chunk):
+        if self.journal:
+            self.journal.put("chunk", [len(self.chunks) - 1, chunk.copy()])
 
     def prediction(self, observation, capture, requested, actions, returned):
         self.chunks.append(
@@ -263,8 +294,11 @@ class Trial:
             }
         )
 
+        self.log_chunk(self.chunks[-1])
+
     def submitted(self, sequence):
         self.chunks[-1].update(chunk_id=sequence, status="submitted")
+        self.log_chunk(self.chunks[-1])
 
     def ack(self, ack):
         kind = ack["kind"]
@@ -272,13 +306,18 @@ class Trial:
             if ack["command_id"] != len(self.traces) or ack["source"] not in ("human", "model"):
                 self.fault = "missing or invalid controller sample"
             self.traces.append(ack)
+            if self.journal:
+                self.journal.put("trace", ack)
         elif kind == "closed":
             self.closed = ack["count"]
             self.event("controller_closed", dropped_tail=ack["dropped"])
         elif kind in ("started", "discarded"):
-            for c in reversed(self.chunks):
+            for ci in reversed(range(len(self.chunks))):
+                c = self.chunks[ci]
                 if c["chunk_id"] == ack["seq"] and c["status"] == "submitted":
                     c.update(status=kind, actual_delay_frames=ack.get("offset"))
+                    if self.journal:
+                        self.journal.put("chunk", [ci, c.copy()])
                     break
             else:
                 self.fault = "unmatched controller plan"
@@ -300,6 +339,30 @@ class Trial:
         if self.traces and self.traces[-1]["source"] == "human":
             self.event("correction_end", old_source="human", new_source="stop")
         self.event("end", reason=reason)
+        try:
+            if self.journal:
+                try:
+                    self.journal.close()
+                except RuntimeError as exc:
+                    error = error or str(exc)
+                if self.video_started:
+                    try:
+                        storage.merge_segments(self.staging, self.folder)
+                    except Exception as exc:
+                        error = error or f"视频合并失败 {exc}"
+            self.write_tables(reason, error)
+            if self.journal and not self.outcome["control_error"]:
+                # The durable outcome is the commit marker. Never remove parts before it.
+                shutil.rmtree(self.staging, ignore_errors=True)
+        finally:
+            if self.lock is not None:
+                os.close(self.lock)
+                self.lock = None
+            if self.auto_audit:
+                schedule_audit(self.root)
+        self.refresh_report()
+
+    def write_tables(self, reason, error):
         for name, rows in (("applied.csv", []), ("telemetry.csv", [])):
             for i, r in enumerate(self.traces):
                 t = r["timestamp_ns"]
@@ -336,10 +399,12 @@ class Trial:
                 writer = csv.writer(file)
                 writer.writerow(self.schema[name] + (["feedback_ns"] if name == "applied.csv" else []))
                 writer.writerows(rows)
+                storage.flush(file)
         for name, lines in (("events.jsonl", self.events), ("chunks.jsonl", self.chunks)):
             with (self.folder / name).open("x") as file:
                 for row in lines:
                     file.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+                storage.flush(file)
         self.meta["session_id"] = self.traces[0]["session"] if self.traces else None
         write_json(self.folder / "meta.json", self.meta)
         human = sum(r["source"] == "human" for r in self.traces)
@@ -361,7 +426,6 @@ class Trial:
             "first_failure_frame": self.first_failure,
         }
         write_json(self.folder / "outcome.json", self.outcome)
-        self.refresh_report()
 
     def refresh_report(self):
         # Never touch Excel during control, or let a report failure invalidate the raw recording.
@@ -392,6 +456,11 @@ class Trial:
         dest.parent.mkdir(parents=True, exist_ok=True)
         self.folder.rename(dest)
         self.folder = dest
+        storage.sync_directory(dest.parent)
+        storage.sync_directory(self.root / "pending")
+        storage.sync_directory(self.root)
+        if self.auto_audit:
+            schedule_audit(self.root)
         self.refresh_report()
 
     def prompt_review(self):
@@ -422,16 +491,25 @@ class Trial:
             raise ValueError("expected <root>/pending/<trial_id>")
         trial = cls.__new__(cls)
         trial.folder = path
+        trial.auto_audit = False
         trial.root = path.parents[1]
         trial.id = path.name
         trial.meta = json.loads((path / "meta.json").read_text())
         trial.outcome = json.loads((path / "outcome.json").read_text())
-        if trial.meta["trial_id"] != trial.id or trial.outcome["valid_for_comparison"]:
-            raise ValueError("invalid or already reviewed episode")
+        if (
+            trial.meta["trial_id"] != trial.id
+            or (trial.root / "reviewed" / trial.id).exists()
+            or trial.meta.get("recovered")
+        ):
+            raise ValueError("invalid or already archived episode")
+        if trial.outcome["valid_for_comparison"]:
+            print("上次判分已写入，但归档中断。请重新确认结果。")
         return trial
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="复核已落盘的待确认回合。不会连接设备。")
     parser.add_argument("pending", type=Path)
-    Trial.pending(parser.parse_args().pending).prompt_review()
+    pending = Trial.pending(parser.parse_args().pending)
+    pending.auto_audit = pending.meta.get("data_origin", "real") == "real"
+    pending.prompt_review()
