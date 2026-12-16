@@ -24,6 +24,7 @@ Multi-Node Training:
 """
 
 import dataclasses
+import datetime
 import gc
 import json
 import logging
@@ -96,18 +97,19 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, enabled: bool = T
 def setup_ddp():
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     use_ddp = world_size > 1
+    local_rank = int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")))
+    device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
     if use_ddp and not torch.distributed.is_initialized():
         backend = "nccl" if torch.cuda.is_available() else "gloo"
-        torch.distributed.init_process_group(backend=backend, init_method="env://")
+        # Rank zero evaluates two domains and writes multi-GB checkpoints to OSS.
+        dist.init_process_group(backend=backend, init_method="env://", timeout=datetime.timedelta(minutes=45))
 
         # Set up debugging environment variables for DDP issues
         if os.environ.get("TORCH_DISTRIBUTED_DEBUG") is None:
             os.environ["TORCH_DISTRIBUTED_DEBUG"] = "INFO"
 
-    local_rank = int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")))
-    device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
-    if torch.cuda.is_available():
-        torch.cuda.set_device(device)
     return use_ddp, local_rank, device
 
 
@@ -145,6 +147,17 @@ def get_model_parameters(model):
         model.module.parameters()
         if isinstance(model, torch.nn.parallel.DistributedDataParallel)
         else model.parameters()
+    )
+
+
+def has_vlm_lora(path):
+    """LoRALinear checkpoints use sibling base/down/up projections."""
+    with safetensors.safe_open(path, framework="pt") as checkpoint:
+        keys = set(checkpoint.keys())
+    return any(
+        "lora_" in key
+        or (key.endswith(".down.weight") and key.removesuffix(".down.weight") + ".up.weight" in keys)
+        for key in keys
     )
 
 
@@ -360,18 +373,19 @@ def train_loop(config: _config.TrainConfig):
                 raise FileNotFoundError(f"No valid checkpoints found in {exp_checkpoint_dir} for resume")
         else:
             raise FileNotFoundError(f"Experiment checkpoint directory {exp_checkpoint_dir} does not exist for resume")
-    elif config.overwrite and config.checkpoint_dir.exists():
+    elif is_main and config.overwrite and config.checkpoint_dir.exists():
         shutil.rmtree(config.checkpoint_dir)
         logging.info(f"Overwriting checkpoint directory: {config.checkpoint_dir}")
 
-    # Create checkpoint directory with experiment name
+    # Create checkpoint directory with experiment name (rank 0 only to avoid DDP race)
     if not resuming:
-        # For new runs, create experiment-specific checkpoint directory
-        exp_checkpoint_dir = config.checkpoint_dir
-        exp_checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        logging.info(f"Created experiment checkpoint directory: {exp_checkpoint_dir}")
+        if is_main:
+            exp_checkpoint_dir = config.checkpoint_dir
+            exp_checkpoint_dir.mkdir(parents=True, exist_ok=True)
+            logging.info(f"Created experiment checkpoint directory: {exp_checkpoint_dir}")
+        if use_ddp:
+            dist.barrier()
     else:
-        # For resume, checkpoint_dir is already set to the experiment directory
         logging.info(f"Using existing experiment checkpoint directory: {config.checkpoint_dir}")
 
     # Initialize wandb (only on main process)
@@ -388,18 +402,38 @@ def train_loop(config: _config.TrainConfig):
     )
 
     # Pass the original batch size to data loader - it will handle DDP splitting internally
-    v3 = config.name.startswith("pi05_ur10e_yellow_v3_")
+    v3 = config.name.startswith(("pi05_ur10e_yellow_v3_", "pi05_ur10e_yellow_v4_"))
+    is_v4 = config.name.startswith("pi05_ur10e_yellow_v4_")
+    val_sim_dataset = val_sim_episodes = None
     if v3:
         import openpi.training.yellow_v3 as yellow
-        loader, data_config = yellow.make_loader(config)
-        mixed = config.name.endswith("_mix")
-        logging.info("Yellow V3 checkpoint steps: %s", config.pytorch_save_steps)
+        rank = dist.get_rank() if use_ddp else 0
+        loader, data_config = yellow.make_loader(config, rank=rank, world_size=world_size)
+        mixed, real_count, real_weight = yellow.mix_spec(config)
+        local_real_count = yellow.local_real_count(config.batch_size, real_count, rank, world_size)
+        logging.info(
+            "Yellow rank=%d local_sim=%d local_real=%d asset=%s",
+            rank, effective_batch_size - local_real_count, local_real_count, data_config.asset_id,
+        )
+        if is_main:
+            logging.info(
+                "Yellow %s checkpoint steps: %s (world_size=%d, mixed=%s, global_real=%d, local_real=%d, real_weight=%.2f)",
+                "V4" if is_v4 else "V3",
+                config.pytorch_save_steps,
+                world_size,
+                mixed,
+                real_count,
+                local_real_count,
+                real_weight,
+            )
     else:
         loader, data_config = build_datasets(config)
     eval_interval = config.ur10e_rtc_validation_interval
     if is_main and eval_interval is not None:
         if v3:
             val_dataset, val_episodes = yellow.split_data(data_config, "val", "real" if mixed else "sim")
+            if is_v4 and mixed:
+                val_sim_dataset, val_sim_episodes = yellow.split_data(data_config, "val", "sim")
         else:
             val_dataset, val_episodes = _rtc_validation.load_split(config, data_config)
         best_file = config.checkpoint_dir / "best" / "validation.json"
@@ -478,30 +512,52 @@ def train_loop(config: _config.TrainConfig):
         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128,expandable_segments:True"
         logging.info("Enabled memory optimizations for 8+ GPU training")
 
-    # Load the dense checkpoint before replacing its VLM linear layers with adapters.
+    vlm_lora = config.pytorch_vlm_lora
+    lora_checkpoint = False
     if config.pytorch_weight_path is not None:
         model_path = os.path.join(config.pytorch_weight_path, "model.safetensors")
-        load_pretrained_weights(model, model_path)
-        logging.info(f"Loaded PyTorch weights from {config.pytorch_weight_path}")
+        lora_checkpoint = has_vlm_lora(model_path)
+        if config.name.startswith("pi05_ur10e_yellow_v4_ft") and not lora_checkpoint:
+            raise ValueError(f"V4 relay requires a trained LoRA + Action Expert checkpoint: {model_path}")
 
-    vlm_lora = config.pytorch_vlm_lora
-    if vlm_lora is not None:
+    if lora_checkpoint:
+        if vlm_lora is None:
+            raise RuntimeError(f"LoRA checkpoint {config.pytorch_weight_path} requires pytorch_vlm_lora config")
         lora_parameters = model.paligemma_with_expert.add_vlm_lora(vlm_lora.rank, vlm_lora.alpha, vlm_lora.dropout)
         if not lora_parameters:
             raise RuntimeError("No VLM LoRA target layers were found")
+        load_pretrained_weights(model, model_path)
         if is_main:
             logging.info(
-                "VLM LoRA: %d layers, %s trainable parameters, peak_lr=%.2e",
+                "Warm-started VLM LoRA + Action Expert from %s (%d layers, %s trainable params, peak_lr=%.2e)",
+                config.pytorch_weight_path,
                 len(lora_parameters) // 2,
                 f"{sum(p.numel() for p in lora_parameters):,}",
                 vlm_lora.peak_lr,
             )
+    else:
+        # Load the dense checkpoint before replacing its VLM linear layers with adapters.
+        if config.pytorch_weight_path is not None:
+            load_pretrained_weights(model, model_path)
+            logging.info(f"Loaded PyTorch weights from {config.pytorch_weight_path}")
+
+        if vlm_lora is not None:
+            lora_parameters = model.paligemma_with_expert.add_vlm_lora(vlm_lora.rank, vlm_lora.alpha, vlm_lora.dropout)
+            if not lora_parameters:
+                raise RuntimeError("No VLM LoRA target layers were found")
+            if is_main:
+                logging.info(
+                    "VLM LoRA: %d layers, %s trainable parameters, peak_lr=%.2e",
+                    len(lora_parameters) // 2,
+                    f"{sum(p.numel() for p in lora_parameters):,}",
+                    vlm_lora.peak_lr,
+                )
 
     if use_ddp:
         model = torch.nn.parallel.DistributedDataParallel(
             model,
             device_ids=[device.index] if device.type == "cuda" else None,
-            find_unused_parameters=True,  # Disable for memory efficiency
+            find_unused_parameters=True,
             gradient_as_bucket_view=True,  # Enable for memory efficiency
             static_graph=world_size >= 8,  # Enable for 8+ GPUs
         )
@@ -595,7 +651,15 @@ def train_loop(config: _config.TrainConfig):
 
             # Forward pass
             if v3:
-                losses = yellow.weighted_rtc(model, observation, actions, extra[0].to(device), mixed)
+                losses = yellow.weighted_rtc(
+                    model,
+                    observation,
+                    actions,
+                    extra[0].to(device),
+                    mixed,
+                    real_count=local_real_count,
+                    real_weight=real_weight,
+                )
             else:
                 losses = model(observation, actions)
             # Ensure losses is a tensor and handle different return types
@@ -614,7 +678,16 @@ def train_loop(config: _config.TrainConfig):
                 log_memory_usage(device, global_step, "after_backward")
 
             # Gradient clipping
-            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=config.optimizer.clip_gradient_norm)
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                model.parameters(), max_norm=config.optimizer.clip_gradient_norm, error_if_nonfinite=is_v4
+            )
+            if is_v4 and global_step == 0 and vlm_lora is not None:
+                for label, group in zip(("Action Expert", "VLM LoRA"), optim.param_groups, strict=True):
+                    grads = [p.grad.detach().norm().float() for p in group["params"] if p.grad is not None]
+                    norm = torch.stack(grads).norm().item() if grads else 0.0
+                    if not 0 < norm < float("inf"):
+                        raise RuntimeError(f"Invalid initial gradient for {label}: {norm}")
+                    logging.info("Yellow rank=%d %s gradient norm after clipping=%.6g", rank, label, norm)
 
             # Optimizer step
             optim.step()
@@ -676,6 +749,11 @@ def train_loop(config: _config.TrainConfig):
                 if is_main:
                     eval_model = model.module if use_ddp else model
                     metrics = _rtc_validation.evaluate(eval_model, val_dataset, val_episodes, data_config.norm_stats, device)
+                    if val_sim_dataset is not None:
+                        sim_metrics = _rtc_validation.evaluate(
+                            eval_model, val_sim_dataset, val_sim_episodes, data_config.norm_stats, device
+                        )
+                        metrics.update({f"sim_{k}": v for k, v in sim_metrics.items()})
                     metrics["step"] = global_step
                     with (config.checkpoint_dir / "validation.jsonl").open("a") as log:
                         log.write(json.dumps(metrics) + "\n")
@@ -691,6 +769,8 @@ def train_loop(config: _config.TrainConfig):
                     dist.barrier()
             # Save checkpoint using the new mechanism
             save_checkpoint(model, optim, global_step, config, is_main, data_config)
+            if use_ddp and is_v4 and global_step in config.pytorch_save_steps:
+                dist.barrier()
 
             # Update progress bar
             if pbar is not None:
@@ -701,13 +781,16 @@ def train_loop(config: _config.TrainConfig):
 
     if v3 and is_main:
         # Fixed end point, after checkpoint selection. No feedback to training or best.
+        eval_model = model.module if use_ddp else model
         results = {}
         for domain in ("sim", "real"):
             test_ds, episodes = yellow.split_data(data_config, "test", domain)
-            out = _rtc_validation.evaluate(model, test_ds, episodes, data_config.norm_stats, device)
+            out = _rtc_validation.evaluate(eval_model, test_ds, episodes, data_config.norm_stats, device)
             results[domain] = {k.replace("val_", "test_"): v for k, v in out.items()}
-        (config.checkpoint_dir / "test_11000.json").write_text(json.dumps(results, indent=2))
-        logging.info("V3 held-out test at 11000: %s", results)
+        (config.checkpoint_dir / f"test_{config.num_train_steps}.json").write_text(json.dumps(results, indent=2))
+        logging.info("Yellow held-out test at %d: %s", config.num_train_steps, results)
+    if v3 and use_ddp:
+        dist.barrier()
 
     # Close progress bar
     if pbar is not None:

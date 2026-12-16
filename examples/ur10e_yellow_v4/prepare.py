@@ -22,7 +22,9 @@ dataset = root / "datasets/ur10e_yellow_block_slot_20261210_rtc_52_12_12"
 raw = root / "data/ur10e_yellow_block_slot_20261210/training_raw"
 cache = Path(os.environ["YELLOW_CACHE"])
 classes = ["normal", "aligned", "idle", "search", "recover"]
-multipliers = np.array([1.0, 2.0, 0.05, 0.1, 1.25])
+# V4 real-data phase weights: prioritize clean near-field grasp & closure timing,
+# while down-weighting fixed-tray slot frames so they do not override V4 ±70mm sim tray tracking.
+multipliers = np.array([1.0, 0.35, 0.05, 0.10, 0.40])
 
 
 def classify(s, a, folder):
@@ -90,6 +92,11 @@ def classify(s, a, folder):
     osc = (ag_travel[right] - ag_travel[left]) - np.abs(ag[right] - ag[left])
     bad_grip = (away & ((ag_travel[right] - ag_travel[left]) > 0.15)) | (osc > 0.12)
     weights = multipliers[labels] * ~mask
+    # Cap any normal frames near the fixed real tray to 0.35 so fixed-tray memorization stays suppressed.
+    weights[near & (labels == 0)] = np.minimum(weights[near & (labels == 0)], 0.35)
+    # Boost real approach + grasp closure + initial lift (high-value Sim-to-Real transfer).
+    grasp_win = (i >= max(0, c - 45)) & (i <= min(n - 1, c + 15)) & (labels == 0) & (~mask)
+    weights[grasp_win] = 1.75
     weights[bad_grip] = np.minimum(weights[bad_grip], 0.05)
     return labels, weights, mask
 

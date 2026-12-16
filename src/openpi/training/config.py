@@ -473,9 +473,16 @@ class LeRobotUr10eVegetableDataConfig(DataConfigFactory):
     github_preprocessing: bool = False
     default_prompt: str = ur10e_vegetable_policy.PROMPT
     weak_photometric_augmentation: bool = False
+    v4_photometric_augmentation: bool = False
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        if self.v4_photometric_augmentation:
+            train_tf = (ur10e_vegetable_policy.V4Photometric(),)
+        elif self.github_preprocessing or self.weak_photometric_augmentation:
+            train_tf = (ur10e_vegetable_policy.WeakPairedPhotometric(),)
+        else:
+            train_tf = ()
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
             prompt_from_task=True,
@@ -483,11 +490,7 @@ class LeRobotUr10eVegetableDataConfig(DataConfigFactory):
                 inputs=[ur10e_vegetable_policy.VegetableInputs(letterbox=self.github_preprocessing)],
                 outputs=[ur10e_vegetable_policy.VegetableOutputs()],
             ),
-            training_transforms=(
-                (ur10e_vegetable_policy.WeakPairedPhotometric(),)
-                if self.github_preprocessing or self.weak_photometric_augmentation
-                else ()
-            ),
+            training_transforms=train_tf,
             norm_stats_from_raw_frames=self.github_preprocessing,
             model_transforms=ModelTransformFactory(default_prompt=self.default_prompt)(model_config),
         )
@@ -1195,6 +1198,61 @@ for _variant in ("sim", "mix"):
             pytorch_save_steps=(5_000, 7_000, 9_000, _YELLOW_V3_STEPS),
         )
     )
+
+_YELLOW_V4_STEPS = 8_000
+_YELLOW_V4_FT_STEPS = 1_500
+_CONFIGS.extend(
+    [
+        dataclasses.replace(
+            _YELLOW_V2_BASE,
+            name="pi05_ur10e_yellow_v4_sim",
+            data=dataclasses.replace(
+                _YELLOW_V2_BASE.data,
+                repo_id="yellow_v4_sim/train",
+                v4_photometric_augmentation=True,
+            ),
+            lr_schedule=dataclasses.replace(_YELLOW_V2_BASE.lr_schedule, decay_steps=_YELLOW_V4_STEPS),
+            num_train_steps=_YELLOW_V4_STEPS,
+            max_train_steps=_YELLOW_V4_STEPS,
+            pytorch_save_steps=(4_000, 6_000, _YELLOW_V4_STEPS),
+        ),
+        dataclasses.replace(
+            _YELLOW_V2_BASE,
+            name="pi05_ur10e_yellow_v4_mix",
+            data=dataclasses.replace(
+                _YELLOW_V2_BASE.data,
+                repo_id="yellow_v4_mix/train",
+                v4_photometric_augmentation=True,
+            ),
+            lr_schedule=dataclasses.replace(_YELLOW_V2_BASE.lr_schedule, decay_steps=_YELLOW_V4_STEPS),
+            num_train_steps=_YELLOW_V4_STEPS,
+            max_train_steps=_YELLOW_V4_STEPS,
+            pytorch_save_steps=(3_000, 4_000, 6_000, _YELLOW_V4_STEPS),
+        ),
+        *(
+            dataclasses.replace(
+                _YELLOW_V2_BASE,
+                name=f"pi05_ur10e_yellow_v4_{variant}",
+                data=dataclasses.replace(
+                    _YELLOW_V2_BASE.data,
+                    repo_id=f"yellow_v4_{source}/train",
+                    v4_photometric_augmentation=True,
+                ),
+                pytorch_vlm_lora=dataclasses.replace(_YELLOW_V2_BASE.pytorch_vlm_lora, peak_lr=1e-5),
+                lr_schedule=_optimizer.CosineDecaySchedule(
+                    warmup_steps=100,
+                    peak_lr=1e-5,
+                    decay_steps=_YELLOW_V4_FT_STEPS,
+                    decay_lr=1e-6,
+                ),
+                num_train_steps=_YELLOW_V4_FT_STEPS,
+                max_train_steps=_YELLOW_V4_FT_STEPS,
+                pytorch_save_steps=(1_000, _YELLOW_V4_FT_STEPS),
+            )
+            for variant, source in (("ft", "sim"), ("ft_mix", "mix"))
+        ),
+    ]
+)
 
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
     raise ValueError("Config names must be unique.")

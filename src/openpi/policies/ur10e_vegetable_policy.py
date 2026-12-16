@@ -76,6 +76,31 @@ class WeakPairedPhotometric(transforms.DataTransformFn):
         return {**data, "image": images}
 
 
+class V4Photometric(transforms.DataTransformFn):
+    """Independent per-camera photometric jitter and mild sensor noise preserving the 4:3 letterbox."""
+
+    def __call__(self, data: dict) -> dict:
+        images = dict(data["image"])
+        for key in ("base_0_rgb", "left_wrist_0_rgb"):
+            image = images[key].copy()
+            roi = image[28:196].astype(np.float32)
+            brightness = np.random.uniform(0.85, 1.15)
+            contrast = np.random.uniform(0.85, 1.15)
+            saturation = np.random.uniform(0.88, 1.12)
+            rgb_gain = np.random.uniform(0.95, 1.05, size=(1, 1, 3)).astype(np.float32)
+            mean = roi.mean(axis=(0, 1), keepdims=True)
+            roi = mean + (roi - mean) * contrast
+            gray = roi.mean(axis=-1, keepdims=True)
+            roi = gray + (roi - gray) * saturation
+            roi = roi * (brightness * rgb_gain)
+            if np.random.random() < 0.5:
+                sigma = np.random.uniform(0.5, 3.0)
+                roi = roi + np.random.normal(0.0, sigma, size=roi.shape).astype(np.float32)
+            image[28:196] = np.clip(np.rint(roi), 0, 255).astype(np.uint8)
+            images[key] = image
+        return {**data, "image": images}
+
+
 class VegetableOutputs(transforms.DataTransformFn):
     def __call__(self, data: dict) -> dict:
         return {"actions": np.asarray(data["actions"])[..., :ACTION_DIM]}
