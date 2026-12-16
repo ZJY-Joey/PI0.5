@@ -474,6 +474,7 @@ class LeRobotUr10eVegetableDataConfig(DataConfigFactory):
     default_prompt: str = ur10e_vegetable_policy.PROMPT
     weak_photometric_augmentation: bool = False
     v4_photometric_augmentation: bool = False
+    advantage_conditioned: bool = False
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
@@ -487,7 +488,10 @@ class LeRobotUr10eVegetableDataConfig(DataConfigFactory):
             self.create_base_config(assets_dirs, model_config),
             prompt_from_task=True,
             data_transforms=_transforms.Group(
-                inputs=[ur10e_vegetable_policy.VegetableInputs(letterbox=self.github_preprocessing)],
+                inputs=[
+                    *([ur10e_vegetable_policy.AdvantagePrompt(self.default_prompt)] if self.advantage_conditioned else []),
+                    ur10e_vegetable_policy.VegetableInputs(letterbox=self.github_preprocessing),
+                ],
                 outputs=[ur10e_vegetable_policy.VegetableOutputs()],
             ),
             training_transforms=train_tf,
@@ -1252,6 +1256,26 @@ _CONFIGS.extend(
             for variant, source in (("ft", "sim"), ("ft_mix", "mix"))
         ),
     ]
+)
+
+# All four arms start from the same V4 LoRA checkpoint and keep its exact normalization.
+_YELLOW_V5_BASE = next(c for c in _CONFIGS if c.name == "pi05_ur10e_yellow_v4_ft")
+_CONFIGS.extend(
+    dataclasses.replace(
+        _YELLOW_V5_BASE,
+        name=f"pi05_ur10e_yellow_v5_{_variant}",
+        data=dataclasses.replace(
+            _YELLOW_V5_BASE.data,
+            repo_id="yellow_v5/train",
+            advantage_conditioned=_variant in ("recap", "joint"),
+        ),
+        lr_schedule=dataclasses.replace(_YELLOW_V5_BASE.lr_schedule, decay_steps=1_000),
+        num_train_steps=1_000,
+        max_train_steps=1_000,
+        pytorch_save_steps=(500, 1_000),
+        wandb_enabled=False,
+    )
+    for _variant in ("base", "sim", "recap", "joint")
 )
 
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):

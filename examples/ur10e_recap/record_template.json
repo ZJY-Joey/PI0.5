@@ -1,0 +1,27 @@
+{
+  "purpose": "仅定义一次真实回合要归档的字段，空值待填。时钟统一为单调纳秒。人工现场表与这个目录共用 trial_id。",
+  "meta.json": {
+    "trial_id": null, "case_id": null, "session_id": null, "operator_id": null,
+    "split": null, "start_type": null, "model_id": null, "checkpoint_path": null,
+    "model_sha256": null, "norm_stats_sha256": null, "training_config": null,
+    "client_revision": null, "server_revision": null, "camera_calibration": null,
+    "task_prompt": "Insert the yellow block into the first slot of the tray.",
+    "coordinate_frame": "ur_base", "action_units": ["m", "m", "m", "rad", "rad", "rad", "open_positive"],
+    "start_photo": null, "block_xy_yaw_mm_deg": null, "tray_xy_yaw_mm_deg": null,
+    "controller_version": null, "rtc_version": null, "horizon": null, "execute_steps": null,
+    "denoise_steps": null, "hz": 30, "seed": null, "timeout_s": null, "start_ns": null
+  },
+  "frames.csv": ["trial_id","camera_id","frame_id","capture_ns","receipt_ns","video_path","video_index"],
+  "telemetry.csv": ["trial_id","timestamp_ns","tcp_x_m","tcp_y_m","tcp_z_m","rx_rad","ry_rad","rz_rad","gripper_feedback","joint_rad_6","tcp_wrench_if_available"],
+  "chunks.jsonl": ["trial_id","chunk_id","observation_ns","base_frame_id","wrist_frame_id","state_vector_7","request_ns","returned_ns","active_ns","planned_delay_frames","actual_delay_frames","prefix_actions","predicted_actions_50x7"],
+  "applied.csv": ["trial_id","command_id","timestamp_ns","source","chunk_id","action_index","target_x_m","target_y_m","target_z_m","target_rx_rad","target_ry_rad","target_rz_rad","target_gripper","next_observation_ns"],
+  "events.jsonl": ["trial_id","timestamp_ns","event_type","old_source","new_source","queue_action","evidence_frame","notes"],
+  "outcome.json": {
+    "end_ns": null, "terminal_reason": null, "first_grasp_ns": null, "first_lift_ns": null,
+    "first_drop_ns": null, "first_near_slot_ns": null, "fully_seated_ns": null, "release_ns": null,
+    "stable_duration_s": null, "first_failure_code": null, "first_failure_frame": null, "failure_evidence": null,
+    "interventions": null, "corrections_approved": false, "autonomous_success": null, "assisted_success": null, "time_to_success_s": null,
+    "sensor_to_action_p50_ms": null, "sensor_to_action_p95_ms": null, "control_error": null,
+    "valid_for_comparison": null, "reviewer": null, "review_notes": null
+  }
+}

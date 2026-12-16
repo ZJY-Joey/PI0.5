@@ -21,6 +21,24 @@ def _rgb_image(value) -> np.ndarray:
 
 
 @dataclasses.dataclass(frozen=True)
+class AdvantagePrompt(transforms.DataTransformFn):
+    """Training supplies -1, 0 (unconditional) or +1. Default to positive in eval and serving."""
+
+    default_prompt: str
+
+    def __call__(self, data: dict) -> dict:
+        label = int(data.get("advantage", 1))
+        if label not in (-1, 0, 1):
+            raise ValueError("Invalid advantage condition")
+        prompt = str(np.asarray(data.get("prompt", self.default_prompt)).item())
+        if "advantage:" in prompt.lower():
+            raise ValueError("Supply a plain task prompt. The policy supplies the advantage.")
+        if label:
+            prompt += " Advantage: positive" if label > 0 else " Advantage: negative"
+        return {**data, "prompt": prompt}
+
+
+@dataclasses.dataclass(frozen=True)
 class VegetableInputs(transforms.DataTransformFn):
     letterbox: bool = False
 

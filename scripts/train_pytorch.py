@@ -47,7 +47,9 @@ import openpi.models_pytorch.pi0_pytorch
 import openpi.shared.normalize as _normalize
 import openpi.training.config as _config
 import openpi.training.data_loader as _data
+from openpi.training.recap import policy as recap
 import openpi.training.ur10e_rtc_validation as _rtc_validation
+import openpi.training.yellow_v3 as yellow
 
 
 def init_logging():
@@ -218,6 +220,8 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config,
             "timestamp": time.time(),
         }
         torch.save(metadata, tmp_ckpt_dir / "metadata.pt")
+        if config.name.startswith("pi05_ur10e_yellow_v5_"):
+            shutil.copyfile(config.checkpoint_dir / "sources.json", tmp_ckpt_dir / "sources.json")
 
         # save norm stats
         norm_stats = data_config.norm_stats
@@ -352,6 +356,12 @@ def train_loop(config: _config.TrainConfig):
     if config.pytorch_train_action_expert_only and not config.pytorch_weight_path:
         raise ValueError("Action-expert fine-tuning requires --pytorch-weight-path pointing to the π0.5 base weights")
 
+    is_v5 = config.name.startswith("pi05_ur10e_yellow_v5_")
+    if is_v5:
+        if config.overwrite:
+            raise ValueError("V5 requires a separate output or --resume")
+        if not has_vlm_lora(os.path.join(config.pytorch_weight_path, "model.safetensors")):
+            raise ValueError("V5 requires a V4 LoRA + Action Expert parent")
     use_ddp, local_rank, device = setup_ddp()
     is_main = (not use_ddp) or (dist.get_rank() == 0)
     set_seed(config.seed, local_rank)
@@ -381,7 +391,7 @@ def train_loop(config: _config.TrainConfig):
     if not resuming:
         if is_main:
             exp_checkpoint_dir = config.checkpoint_dir
-            exp_checkpoint_dir.mkdir(parents=True, exist_ok=True)
+            exp_checkpoint_dir.mkdir(parents=True, exist_ok=not is_v5)
             logging.info(f"Created experiment checkpoint directory: {exp_checkpoint_dir}")
         if use_ddp:
             dist.barrier()
@@ -402,37 +412,49 @@ def train_loop(config: _config.TrainConfig):
     )
 
     # Pass the original batch size to data loader - it will handle DDP splitting internally
-    v3 = config.name.startswith(("pi05_ur10e_yellow_v3_", "pi05_ur10e_yellow_v4_"))
+    yellow_run = is_v5 or config.name.startswith(("pi05_ur10e_yellow_v3_", "pi05_ur10e_yellow_v4_"))
     is_v4 = config.name.startswith("pi05_ur10e_yellow_v4_")
     val_sim_dataset = val_sim_episodes = None
-    if v3:
-        import openpi.training.yellow_v3 as yellow
+    if yellow_run:
         rank = dist.get_rank() if use_ddp else 0
-        loader, data_config = yellow.make_loader(config, rank=rank, world_size=world_size)
-        mixed, real_count, real_weight = yellow.mix_spec(config)
-        local_real_count = yellow.local_real_count(config.batch_size, real_count, rank, world_size)
-        logging.info(
-            "Yellow rank=%d local_sim=%d local_real=%d asset=%s",
-            rank, effective_batch_size - local_real_count, local_real_count, data_config.asset_id,
-        )
-        if is_main:
-            logging.info(
-                "Yellow %s checkpoint steps: %s (world_size=%d, mixed=%s, global_real=%d, local_real=%d, real_weight=%.2f)",
-                "V4" if is_v4 else "V3",
-                config.pytorch_save_steps,
-                world_size,
-                mixed,
-                real_count,
-                local_real_count,
-                real_weight,
+        if is_v5:
+            mixed = True
+            loader, data_config, provenance = recap.make_loader(
+                config, rank, world_size, step=latest_step if resuming else 0
             )
+            provenance_path = config.checkpoint_dir / "sources.json"
+            text = json.dumps(provenance, indent=2, sort_keys=True)
+            if resuming and provenance_path.read_text() != text:
+                raise ValueError("V5 parent, data or recipe changed since the last run")
+            if is_main and not resuming:
+                provenance_path.write_text(text)
+            fractions = recap.recipe(config)[1]
+        else:
+            loader, data_config = yellow.make_loader(config, rank=rank, world_size=world_size)
+            mixed, real_count, real_weight = yellow.mix_spec(config)
+            local_real_count = yellow.local_real_count(config.batch_size, real_count, rank, world_size)
+            logging.info(
+                "Yellow rank=%d local_sim=%d local_real=%d asset=%s",
+                rank, effective_batch_size - local_real_count, local_real_count, data_config.asset_id,
+            )
+            if is_main:
+                logging.info(
+                    "Yellow %s checkpoint steps: %s (world_size=%d, mixed=%s, global_real=%d, local_real=%d, real_weight=%.2f)",
+                    "V4" if is_v4 else "V3",
+                    config.pytorch_save_steps,
+                    world_size,
+                    mixed,
+                    real_count,
+                    local_real_count,
+                    real_weight,
+                )
     else:
         loader, data_config = build_datasets(config)
     eval_interval = config.ur10e_rtc_validation_interval
     if is_main and eval_interval is not None:
-        if v3:
+        if yellow_run:
             val_dataset, val_episodes = yellow.split_data(data_config, "val", "real" if mixed else "sim")
-            if is_v4 and mixed:
+            if (is_v4 or is_v5) and mixed:
                 val_sim_dataset, val_sim_episodes = yellow.split_data(data_config, "val", "sim")
         else:
             val_dataset, val_episodes = _rtc_validation.load_split(config, data_config)
@@ -440,7 +462,7 @@ def train_loop(config: _config.TrainConfig):
         best_val_rtc = json.loads(best_file.read_text())["val_loss_rtc"] if resuming and best_file.is_file() else np.inf
 
     # Log sample images to wandb on first batch
-    if is_main and config.wandb_enabled and not resuming:
+    if is_main and config.wandb_enabled and not resuming and not is_v5:
         # Create a separate data loader for sample batch to avoid consuming the main loader
         sample_data_loader = _data.create_data_loader(config, framework="pytorch", shuffle=False)
         sample_batch = next(iter(sample_data_loader))
@@ -650,7 +672,16 @@ def train_loop(config: _config.TrainConfig):
                 pg["lr"] = lr * pg.get("lr_scale", 1.0)
 
             # Forward pass
-            if v3:
+            if is_v5:
+                losses, source_means, mass = recap.weighted_rtc(
+                    model, observation, actions, extra[0].to(device), extra[1].to(device), fractions
+                )
+                if is_main and global_step % config.log_interval == 0:
+                    logging.info(
+                        "V5 step %d %s loss=%s effective_weight=%s",
+                        global_step, recap.SOURCES, source_means.tolist(), mass.tolist(),
+                    )
+            elif yellow_run:
                 losses = yellow.weighted_rtc(
                     model,
                     observation,
@@ -679,9 +710,9 @@ def train_loop(config: _config.TrainConfig):
 
             # Gradient clipping
             grad_norm = torch.nn.utils.clip_grad_norm_(
-                model.parameters(), max_norm=config.optimizer.clip_gradient_norm, error_if_nonfinite=is_v4
+                model.parameters(), max_norm=config.optimizer.clip_gradient_norm, error_if_nonfinite=is_v4 or is_v5
             )
-            if is_v4 and global_step == 0 and vlm_lora is not None:
+            if (is_v4 or is_v5) and global_step == 0 and vlm_lora is not None:
                 for label, group in zip(("Action Expert", "VLM LoRA"), optim.param_groups, strict=True):
                     grads = [p.grad.detach().norm().float() for p in group["params"] if p.grad is not None]
                     norm = torch.stack(grads).norm().item() if grads else 0.0
@@ -769,7 +800,7 @@ def train_loop(config: _config.TrainConfig):
                     dist.barrier()
             # Save checkpoint using the new mechanism
             save_checkpoint(model, optim, global_step, config, is_main, data_config)
-            if use_ddp and is_v4 and global_step in config.pytorch_save_steps:
+            if use_ddp and (is_v4 or is_v5) and global_step in config.pytorch_save_steps:
                 dist.barrier()
 
             # Update progress bar
@@ -779,7 +810,7 @@ def train_loop(config: _config.TrainConfig):
                     {"loss": f"{loss.item():.4f}", "lr": f"{optim.param_groups[0]['lr']:.2e}", "step": global_step}
                 )
 
-    if v3 and is_main:
+    if yellow_run and is_main:
         # Fixed end point, after checkpoint selection. No feedback to training or best.
         eval_model = model.module if use_ddp else model
         results = {}
@@ -789,7 +820,7 @@ def train_loop(config: _config.TrainConfig):
             results[domain] = {k.replace("val_", "test_"): v for k, v in out.items()}
         (config.checkpoint_dir / f"test_{config.num_train_steps}.json").write_text(json.dumps(results, indent=2))
         logging.info("Yellow held-out test at %d: %s", config.num_train_steps, results)
-    if v3 and use_ddp:
+    if yellow_run and use_ddp:
         dist.barrier()
 
     # Close progress bar

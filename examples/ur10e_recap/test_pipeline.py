@@ -1,0 +1,281 @@
+"""Offline pipeline regression test. Uses synthetic recordings and a tiny policy; never connects to a robot."""
+# ruff: noqa: PT009, PT027  # Keep this executable without pytest on the PPU image.
+
+import csv
+import dataclasses
+import itertools
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+import av
+import numpy as np
+import safetensors.torch
+import torch
+
+from openpi.policies.ur10e_vegetable_policy import AdvantagePrompt
+from openpi.shared import normalize
+from openpi.training.config import get_config
+from openpi.training.recap import PROMPT
+from openpi.training.recap import policy
+from openpi.training.recap import preflight
+from openpi.training.recap import prepare
+from openpi.training.recap import read_json
+from openpi.training.recap import sha256
+from openpi.training.recap import value
+from scripts import train_pytorch
+
+
+class TinyAdapters(torch.nn.Module):
+    def add_vlm_lora(self, *args):
+        self.lora_scale = torch.nn.Parameter(torch.tensor(0.3))
+        return [self.lora_scale]
+
+
+class Probe(torch.nn.Module):
+    def __init__(self, config=None):
+        super().__init__()
+        self.config = config
+        self.scale = torch.nn.Parameter(torch.tensor(0.7))
+        self.paligemma_with_expert = TinyAdapters()
+
+    def train_action_expert_only(self):
+        pass
+
+    def sample_rtc_delay(self, n, device):
+        return torch.full((n,), 5, device=device)
+
+    def forward(self, observation, actions, *args, **kwargs):
+        shift = getattr(self.paligemma_with_expert, "lora_scale", 0.0)
+        return (actions[:, :, :7] * self.scale + shift).square()
+
+    def sample_actions(self, device, observation, *, noise, **kwargs):
+        return noise
+
+
+def write_table(path, header, rows):
+    with path.open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(header)
+        w.writerows(rows)
+
+
+def recording(root, idx, split, *, success=False, assisted=False):
+    trial = f"trial_{idx}"
+    path = root / trial
+    path.mkdir(parents=True)
+    n = 112 if assisted else 65
+    times = np.arange(n) * 33_333_333 + 1_000_000_000
+    meta = {
+        "trial_id": trial,
+        "split": split,
+        "case_id": trial,
+        "task_prompt": PROMPT,
+        "model_id": "test",
+        "model_sha256": "a" * 64,
+        "coordinate_frame": "ur_base",
+        "hz": 30,
+        "start_ns": int(times[0]) - 1000,
+        "action_units": ["m", "m", "m", "rad", "rad", "rad", "open_positive"],
+    }
+    outcome = {
+        "autonomous_success": success,
+        "assisted_success": assisted,
+        "valid_for_comparison": True,
+        "control_error": None,
+        "reviewer": "test",
+        "interventions": int(assisted),
+        "terminal_reason": "done",
+        "end_ns": int(times[-1]) + 1,
+        "corrections_approved": assisted,
+    }
+    (path / "meta.json").write_text(json.dumps(meta))
+    (path / "outcome.json").write_text(json.dumps(outcome))
+    write_table(
+        path / "telemetry.csv",
+        ["trial_id", "timestamp_ns", *prepare.STATE],
+        [[trial, t - 3, *([i / 200] * 7)] for i, t in enumerate(times)],
+    )
+    write_table(
+        path / "applied.csv",
+        ["trial_id", "timestamp_ns", "source", *prepare.ACTION],
+        [[trial, t, "human" if assisted and i >= 55 else "model", *([idx / 10] * 7)] for i, t in enumerate(times)],
+    )
+    rows = []
+    for cam in ("base", "wrist"):
+        with av.open(str(path / f"{cam}.mp4"), mode="w") as video:
+            stream = video.add_stream("mpeg4", rate=30)
+            stream.width, stream.height = 64, 48
+            for i, t in enumerate(times):
+                rows.append([trial, cam, t - 2, t - 1, i])
+                img = np.full((48, 64, 3), i + idx, np.uint8)
+                video.mux(stream.encode(av.VideoFrame.from_ndarray(img, format="rgb24")))
+            video.mux(stream.encode())
+    write_table(path / "frames.csv", ["trial_id", "camera_id", "capture_ns", "receipt_ns", "video_index"], rows)
+
+
+def fixture(root):
+    recordings = root / "recordings"
+    recording(recordings, 1, "train", success=True)
+    recording(recordings, 2, "train")
+    recording(recordings, 3, "train", assisted=True)
+    recording(recordings, 4, "val", success=True)
+    recording(recordings, 5, "val")
+    prepare.prepare(recordings, root / "real")
+    value.train(root / "real", root / "labels", epochs=1)
+    parent = root / "parent"
+    stats = normalize.NormStats(mean=np.zeros(7), std=np.ones(7), q01=-np.ones(7), q99=np.ones(7))
+    normalize.save(parent / "assets/yellow_v4_mix/train", {"state": stats, "actions": stats})
+    model = Probe()
+    model.paligemma_with_expert.add_vlm_lora()
+    safetensors.torch.save_model(model, parent / "model.safetensors")
+    v4, corr = root / "v4", root / "corrections"
+    manifest = []
+    for folder in [v4, corr]:
+        (folder / "cache").mkdir(parents=True)
+    for kind, split in itertools.product(("sim", "real"), ("train", "val", "test")):
+        manifest.append({"kind": kind, "name": kind + "_" + split, "length": 72, "split": split})
+    branch = {
+        "name": "corr_P_D001",
+        "kind": "sim",
+        "split": "train",
+        "case": "D001",
+        "approved": True,
+        "source_policy": "P",
+        "model_sha256": sha256(parent / "model.safetensors"),
+        "length": 72,
+    }
+    (corr / "starts.csv").write_text("name,local_start\ncorr_P_D001,2\ncorr_P_D001,4\n")
+    for rows, folder in ((manifest, v4), ([branch], corr)):
+        (folder / "manifest.json").write_text(json.dumps(rows))
+        for r in rows:
+            file = folder / "cache" / r["name"]
+            np.savez(
+                file.with_suffix(".npz"),
+                state=np.ones((72, 7), "f"),
+                actions=np.full((72, 7), 0.5, "f"),
+                weights=np.ones(72, "f"),
+            )
+            np.save(file.with_suffix(".npy"), np.full((72, 2, 168, 224, 3), 85, np.uint8))
+    return {
+        "YELLOW_ROOT": str(v4),
+        "YELLOW_CACHE": str(v4 / "cache"),
+        "RECAP_CORRECTIONS": str(corr),
+        "RECAP_REAL": str(root / "real"),
+        "RECAP_LABELS": str(root / "labels"),
+    }
+
+
+class TestPipeline(unittest.TestCase):
+    def test_returns_and_interventions(self):
+        human = np.zeros(180, bool)
+        human[60:120] = True
+        row = {"success": False, "assisted": True, "corrections_approved": True}
+        ret = value.returns(row, human, 900)
+        assert ret[59] == -1
+        assert np.isnan(ret[75])
+        assert ret[-1] == 0
+        labels = dict(value.advantages(row, human, np.zeros(len(human)), 900))
+        assert len(labels) == 33
+        self.assertAlmostEqual(labels[10], -1 - 49 / 900, places=6)
+        self.assertAlmostEqual(labels[0], -50 / 900)
+        assert labels[60] is None
+        assert 11 not in labels
+        assert 119 not in labels
+        row["corrections_approved"] = False
+        assert len(value.advantages(row, human, np.zeros(len(human)), 900)) == 22
+
+    def test_guards(self):
+        with self.assertRaisesRegex(ValueError, "past"):
+            prepare.align(np.array([2, 3]), np.array([1]), 80)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            prepare.align(np.array([2]), np.array([90_000_000]), 80)
+        with self.assertRaisesRegex(ValueError, "leak"):
+            prepare.check_split([{"split": s, "case": "same", "applied_sha256": s} for s in ("train", "val")])
+        tf = AdvantagePrompt(PROMPT)
+        assert tf({})["prompt"] == PROMPT + " Advantage: positive"
+        assert tf({"advantage": -1})["prompt"] == PROMPT + " Advantage: negative"
+        assert tf({"advantage": 0})["prompt"] == PROMPT
+
+    def test_mask(self):
+        actions = torch.arange(1, 5, dtype=torch.float32)[:, None, None].expand(4, 50, 7).clone()
+        weights = torch.ones(4, 50)
+        weights[:, 7] = 0
+        actions[:, :5] = 1e4
+        actions[:, 7] = 1e4
+        model = Probe()
+        fractions = policy.RECIPES["joint"][1]
+        loss, means, _ = policy.weighted_rtc(model, None, actions, weights, torch.arange(4), fractions)
+        torch.testing.assert_close(means, torch.tensor([1, 4, 9, 16]) * 0.49)
+        loss.backward()
+        self.assertAlmostEqual(model.scale.grad.item(), 1.4 * (0.3 + 0.8 + 0.9 + 6.4), places=4)
+
+    def test_integration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.dict(os.environ, fixture(root)):
+                self.check_pipeline(root)
+
+    def check_pipeline(self, root):
+        labels = [json.loads(x) for x in (root / "labels/windows.jsonl").read_text().splitlines()]
+        assert {x["name"] for x in labels} == {"trial_1", "trial_2", "trial_3"}
+        assert sum(x["human"] for x in labels) == 8
+        assert all(x["positive"] for x in labels if x["human"])
+        with self.assertRaisesRegex(ValueError, "parent"):
+            policy.corrections(root / "corrections", "wrong")
+        branch_meta = root / "corrections/manifest.json"
+        original = branch_meta.read_text()
+        parent_hash = sha256(root / "parent/model.safetensors")
+        for invalid in ({"case": "H001"}, {"approved": False}, {"train_allowed": False}, {"split": "val"}):
+            branch_meta.write_text(json.dumps([{**json.loads(original)[0], **invalid}]))
+            with self.assertRaises(ValueError):
+                policy.corrections(root / "corrections", parent_hash)
+        branch_meta.write_text(original)
+        for variant, (counts, _) in policy.RECIPES.items():
+            cfg = dataclasses.replace(
+                get_config("pi05_ur10e_yellow_v5_" + variant),
+                pytorch_weight_path=str(root / "parent"),
+                num_workers=0,
+                num_train_steps=1,
+                checkpoint_base_dir=str(root),
+                exp_name="unit",
+            )
+            batches, dc, _ = policy.make_loader(cfg)
+            obs, actions, _, sources, indicator = next(batches)
+            assert tuple(actions.shape) == (32, 50, 32)
+            assert torch.isfinite(obs.state).all()
+            assert torch.bincount(sources, minlength=4).tolist() == list(counts)
+            assert (indicator[sources != 3] == 0).all()
+            assert dc.asset_id == "yellow_v5/train"
+            if counts[3]:
+                assert (indicator != 0).any()
+                tokenizer = dc.model_transforms.inputs[-2].tokenizer
+                for i in range(32):
+                    text = AdvantagePrompt(PROMPT)({"advantage": int(indicator[i])})["prompt"]
+                    # Discretization uses the original unpadded 7D state.
+                    expected, _ = tokenizer.tokenize(text, obs.state[i, :7].numpy())
+                    np.testing.assert_array_equal(expected, obs.tokenized_prompt[i].numpy())
+            assert cfg.model.rtc_training_max_delay == 15
+        preflight.check_batch(cfg)
+        with mock.patch.object(train_pytorch.openpi.models_pytorch.pi0_pytorch, "PI0Pytorch", Probe):
+            train_pytorch.train_loop(cfg)
+            assert (cfg.checkpoint_dir / "1/assets/yellow_v5/train/norm_stats.json").is_file()
+            assert read_json(cfg.checkpoint_dir / "1/sources.json")["config"] == cfg.name
+            assert (cfg.checkpoint_dir / "test_1.json").is_file()
+            train_pytorch.train_loop(dataclasses.replace(cfg, num_train_steps=2, resume=True))
+            assert (cfg.checkpoint_dir / "2/optimizer.pt").is_file()
+        with (root / "real/cache/trial_1.npz").open("ab") as file:
+            file.write(b"stale")
+        with self.assertRaisesRegex(ValueError, "rollout changed"):
+            policy.rollouts(root / "real", root / "labels")
+        with (root / "labels/windows.jsonl").open("a") as file:
+            file.write("\n")
+        with self.assertRaisesRegex(ValueError, "stale"):
+            policy.rollouts(root / "real", root / "labels")
+
+
+if __name__ == "__main__":
+    unittest.main()

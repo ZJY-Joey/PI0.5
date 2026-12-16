@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import pathlib
@@ -50,6 +51,11 @@ def create_trained_policy(
     """
     repack_transforms = repack_transforms or transforms.Group()
     checkpoint_dir = download.maybe_download(str(checkpoint_dir))
+
+    if train_config.name.startswith("pi05_ur10e_yellow_v5_"):
+        sources = json.loads((checkpoint_dir / "sources.json").read_text())
+        if sources["config"] != train_config.name:
+            raise ValueError(f"Checkpoint expects {sources['config']}, got {train_config.name}")
 
     # Check if this is a PyTorch model by looking for model.safetensors
     weight_path = os.path.join(checkpoint_dir, "model.safetensors")
