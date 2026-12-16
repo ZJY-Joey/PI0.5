@@ -71,6 +71,10 @@ def camera(folder, frames, camera_id, t, max_lag_ms, dest):
 
 def convert(folder, cache, max_lag_ms):
     meta = read_json(folder / "meta.json")
+    require(
+        meta.get("data_origin", "real") == "real" and meta.get("train_allowed", True) is True,
+        "simulation or diagnostic run excluded from real training",
+    )
     result = read_json(folder / "outcome.json")
     trial = meta["trial_id"]
     require(re.fullmatch(r"[a-zA-Z0-9_-]+", trial) and trial == folder.name, "invalid trial_id")

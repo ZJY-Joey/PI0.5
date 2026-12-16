@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>黄块入槽 · MuJoCo 接管演练</title>
+<style>
+*{box-sizing:border-box}
+:root{--paper:#f3f4f0;--text:#172726;--slate:#59706d;--line:#dce3dd;--green:#006f59;--gold:#ffd358;--orange:#935114;--mono:'SFMono-Regular',Consolas,monospace}
+body{margin:0;background:var(--paper);color:var(--text);font:14px/1.55 system-ui,"Noto Sans CJK SC",sans-serif}main{max-width:1280px;margin:auto;padding:22px clamp(14px,3vw,38px) 32px}
+header,.row,.bar,.brand,.hint,.status{display:flex;align-items:center;gap:10px}
+header,.bar{justify-content:space-between}header{margin-bottom:18px}.brand{gap:14px}.icon{height:42px;width:42px;background:#203b36;border-radius:12px;padding:8px}h1,h2,h3,p{margin:0}h1{font-size:21px;line-height:1.4;letter-spacing:.3px}h2{font-size:16px}h3{font-size:14px}
+.muted,small{color:var(--slate);font-size:12px}.tag{background:#dff1e8;color:#155f4d;padding:6px 10px;font-size:12px;border-radius:20px;font-weight:650;white-space:nowrap}.dot{display:inline-block;width:7px;height:7px;border-radius:10px;background:#078160;margin-right:7px}.layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(305px,32%);gap:16px;align-items:start}
+section,aside{background:white;border:1px solid var(--line);border-radius:16px;overflow:hidden;box-shadow:0 3px 9px #193b3204}.pad{padding:17px 19px}.space{margin-top:14px}.stack{display:grid;gap:12px}
+button,select,input{font:inherit;color:inherit}button,select,input[type=text]{border:1px solid #cfdad3;background:#fff;padding:9px 12px;border-radius:9px;min-width:0}button,select{cursor:pointer}button{font-weight:600;transition:background .12s,transform .12s;white-space:nowrap}button:active{transform:translateY(1px)}button:hover:enabled{background:#edf5f1;border-color:#8bad9e}button:disabled{opacity:.43;cursor:default}button.primary{background:var(--green);color:white;border-color:var(--green)}button.primary:hover:enabled{background:#075445}button.take{background:var(--gold);border-color:#edbf3d;color:#332b14}button.take:hover:enabled{background:#ffdf7c}button.stop{color:#993b2f;border-color:#e5c4bf;background:#fff9f8}button.stop:hover:enabled{background:#fceae6}button.wide,select,input[type=text]{width:100%}button.small{padding:6px 10px;font-size:12px}.bar{flex-wrap:wrap}.top{padding:12px 16px}.top select{width:auto;font-size:13px}kbd{font:12px var(--mono);padding:2px 5px;border:1px solid currentColor;border-radius:4px;opacity:.78;margin-left:3px}
+.mono,time{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.cams{display:grid;grid-template-columns:1fr 1fr;gap:2px;background:#0f181a}.cam{position:relative;min-width:0}.cam img{width:100%;display:block;aspect-ratio:4/3;object-fit:cover}.cam span,.overlay{position:absolute;left:10px;top:10px;padding:4px 8px;background:#091414c9;color:#fff;border-radius:6px;font-size:12px;pointer-events:none}
+.status{font-size:12px;padding:10px 16px;background:#162724;color:#c7ded5;justify-content:space-between;flex-wrap:wrap}.status b{color:#ffdf72;font-weight:550}.rec{color:#ff846e}
+.flow{display:flex;gap:6px;margin:11px 0}.flow div{flex:1;font-size:12px;text-align:center;padding:6px 3px;border-radius:6px;background:#f0f3f0;color:#71827d}.flow .done{background:#d9f0e5;color:#116147}.flow .on{background:#203f38;color:#fff}
+.tip{margin-top:12px;padding:12px 14px;background:#f1f6f1;border-radius:10px;font-size:13px;color:#335349;border-left:4px solid #85b198}.tip strong{display:block;font-size:14px;color:var(--text);margin-bottom:4px}.tip.attn{background:#fff8df;border-color:#efc446;color:#6d542c}.tip.error{background:#ffe7db;border-color:#cf5644;color:#883422}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}.number{font:600 clamp(19px,2vw,25px) var(--mono);letter-spacing:-.9px}.number span{font-size:12px;color:var(--slate);margin-left:4px}.metric{border-right:1px solid var(--line);padding:0 6px}.metric:last-child{border:0}.metric:first-child{padding-left:0}
+.keys{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}.grid3 button{padding:8px 4px}.rule{border:0;border-top:1px solid var(--line);margin:14px 0}.check{display:flex;gap:8px;font-size:13px;align-items:center}input{accent-color:#00755b}input[type=range]{margin:0;width:100%}.panel{display:grid;gap:11px}.panel[hidden],[hidden]{display:none!important}
+.trace{min-height:38px;max-height:162px;overflow:auto;font-size:12px}.trace li{display:flex;gap:10px;line-height:2;padding:2px 0;border-bottom:1px solid #f2f4f1}.trace time{color:#628379;min-width:52px}.trace li:last-child{border:none}ul{list-style:none;margin:8px 0 0;padding:0}.hint{flex-wrap:wrap}.slider{position:relative;height:9px;border-radius:20px;background:#e7eee8;margin:10px 0 5px}.slider i{position:absolute;height:100%;border-radius:8px;background:#008566}.slider #human{background:#e7ae21}.slider #flag{background:#ca4c32;width:3px;height:17px;top:-4px}.label{display:inline-flex;gap:5px;align-items:center;font-size:12px;color:#63746e}.label:before{content:"";width:9px;height:9px;border-radius:2px;background:#008566}.label.h:before{background:#e7ae21}.label.f:before{background:#ca4c32}
+#path{font:12px/1.6 var(--mono);overflow-wrap:anywhere;color:#46625a}footer{font-size:12px;color:#637770;margin-top:14px}
+@media(max-width:880px){.layout{grid-template-columns:1fr}aside{grid-row:2}main{max-width:820px;padding:12px}.pad{padding:14px}header{margin-bottom:12px}h1{font-size:18px}.top{padding:10px}.column{display:contents}.preview{grid-row:1}.info{grid-row:3}.tag{font-size:11px}.layout{gap:10px}.info{margin-top:0}}
+@media(max-width:480px){header .muted{display:none}.icon{height:32px;width:32px}.brand{gap:7px}h1{font-size:16px}.cam span{font-size:10px;left:4px;top:4px}.metrics{grid-template-columns:1fr 1fr}.metric{border:0}.flow div{font-size:11px}.top .muted{display:none}}
+</style>
+<main>
+<header><div class="brand"><svg class="icon" viewBox="0 0 28 28"><path fill="#ffdb64" d="M14 1 26 7 14 13 2 7Z"/><path fill="#f7b835" d="m2 9 11 6v12L2 21z"/><path fill="#d88f13" d="m26 9-11 6v12l11-6z"/></svg><div><h1>黄块入槽 · 接管演练</h1><p class="muted">UR10e &nbsp; / &nbsp; MuJoCo &nbsp; / &nbsp; RECAP</p></div></div><span class="tag"><i class="dot"></i>纯仿真 · 真机未连接</span></header>
+<div class="layout">
+<div class="column">
+<section class="preview">
+<div class="bar top"><div class="row"><select id="case" aria-label="测试场景"><option value="M4">Mix 4000 · 场景 07</option><option value="M8">Mix 8000 · 场景 07</option><option value="S6">Sim 6000 · 场景 05</option></select><span class="muted">V4 动作回放</span></div>
+<select id="speed" aria-label="仿真速度"><option value=".25">0.25× 慢放</option><option value=".5">0.5× 慢放</option><option value="1" selected>1× 实时</option><option value="2">2× 加速</option></select></div>
+<div class="cams"><div class="cam"><img id="base" alt="外置相机"><span>01　全局</span></div><div class="cam"><img id="wrist" alt="腕部相机"><span>02　腕部</span></div></div>
+<div class="status"><b id="phase">连接本地仿真…</b><span id="grasp">未接触</span><span class="mono" id="stamp">0.00 s · 000 帧</span></div>
+<div class="pad"><div class="bar"><h3>控制记录</h3><div class="hint"><span class="label">模型</span><span class="label h">接管后</span><span class="label f">问题标记</span></div></div>
+<div class="slider"><i id="auto"></i><i id="human"></i><i id="flag" hidden></i></div>
+<div class="bar muted"><span id="counts">尚未开始</span><span id="marks">30 Hz</span></div>
+<div class="space" id="replay" hidden><input id="seek" type="range" min="0" max="100" value="0" aria-label="回看录制帧"><div class="bar muted"><span id="replayInfo">拖动回看录制帧</span><button class="small" id="latest">回到末帧</button></div></div>
+<div class="tip" id="tip"><strong id="hint">正在加载</strong><span id="desc">请稍候</span></div>
+</div></section>
+<section class="info pad space"><div class="metrics">
+<div class="metric"><p class="muted">指尖距黄块 XY</p><div class="number" id="xy">—</div></div>
+<div class="metric"><p class="muted">偏航差</p><div class="number" id="yaw">—</div></div>
+<div class="metric"><p class="muted">TCP 高度</p><div class="number" id="height">—</div></div>
+<div class="metric"><p class="muted">夹爪闭合度</p><div class="number" id="grip">—</div></div>
+</div><hr class="rule"><div class="bar"><h3>事件记录</h3><span class="muted">按仿真时间排序</span></div><ul id="log" class="trace"></ul></section></div>
+<aside class="pad">
+<div class="bar"><h2>操作台</h2><span class="muted" id="live">等待连接</span></div>
+<div class="flow" id="flow"><div>回放</div><div>暂停</div><div>纠偏</div><div>复核</div></div>
+<div class="panel" id="ready">
+<label class="check" id="opt"><input type="checkbox" checked id="guided">抓偏前自动暂停（第 80 帧）</label>
+<button class="primary wide" id="start">开始演练 <kbd>Enter</kbd></button>
+</div>
+<div class="panel" id="running" hidden><div class="keys"><button data-cmd="flag">标记问题 <kbd>F</kbd></button><button data-cmd="take" class="take">接管 <kbd>H</kbd></button></div>
+<button class="wide" id="pause" data-cmd="pause">暂停回放</button></div>
+<div id="held" class="panel" hidden><div class="bar"><strong>匹配虚拟扳机</strong><span id="match" class="mono"></span></div><input type="range" id="trigger" min="0" max="100" value="0" step="1" aria-label="虚拟扳机闭合度"><button class="small" id="sync">匹配当前夹爪</button><button class="primary" id="arm">确认接管 <kbd>Enter</kbd></button></div>
+<div id="manual" class="panel" hidden>
+<div class="muted" id="delta">手动控制</div>
+<div class="grid3"><button data-jog="ccw">↺ 5°</button><button data-jog="y+">↑ Y+</button><button data-jog="cw">↻ 5°</button>
+<button data-jog="x-">← X−</button><button data-jog="hold">保持 1s</button><button data-jog="x+">X+ →</button>
+<button data-jog="down">下降</button><button data-jog="y-">↓ Y−</button><button data-jog="up">抬高</button></div>
+<div class="keys"><button data-jog="close">闭爪 <kbd>C</kbd></button><button data-jog="open">松爪 <kbd>O</kbd></button></div>
+<div class="muted">方向键平移 4 mm · Q / E 旋转 · W / S 升降 6 mm。无输入时冻结仿真。</div>
+<button class="primary wide" data-jog="guide">专家演示剩余动作 <kbd>G</kbd></button>
+<div class="muted">专家会读取仿真真值，动作单独标记。</div>
+</div>
+<button class="stop wide space" id="stop" data-cmd="stop" hidden>结束并判分 <kbd>空格</kbd></button>
+<div id="grade" class="panel" hidden>
+<h3>本轮最终结果</h3><p id="summary" class="muted"></p>
+<div class="keys"><button id="yes">成功 <kbd>Y</kbd></button><button id="no">失败 <kbd>N</kbd></button></div>
+<select id="reason" aria-label="首次问题"><option value="">未标记问题</option><option>抓偏</option><option>空抓</option><option>掉落</option><option>碰沿</option><option>到槽倾倒</option><option>其他</option></select>
+<label id="approveLine" class="check"><input type="checkbox" id="approve">人工纠偏可作正例（演练标签）</label>
+<button class="primary wide" id="save" disabled>确认并归档</button></div>
+<div class="panel" id="saved" hidden><h3 id="result"></h3><p id="resultInfo" class="muted"></p></div>
+<div class="panel space" id="next" hidden><button id="reset" data-cmd="reset">重新演练 <kbd>R</kbd></button><p id="path"></p></div>
+<hr class="rule"><h3>演练说明</h3>
+<p class="muted space">接管前，MuJoCo 重新执行该模型保存的 RTC 动作。接管后，你可以手动调整或让专家完成余下的动作。</p>
+<p class="muted space">本页用虚拟扳机代替 GELLO。录制文件仅保存在本机演练目录，不进入真机训练集。</p>
+</aside>
+</div><footer id="foot">本机服务 · 双相机 · 30 Hz 物理控制</footer>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let state,previous='',busy=false,answer=null,scrub=false,frameReq=0;
+const end=m=>['review','saved'].includes(m);
+const events={record_start:'开始录制',failure_mark:'标记问题',takeover_request:'请求接管',policy_stopped:'清空模型动作',correction_start:'开始接管',correction_end:'结束纠偏',controller_closed:'结束控制',end:'录制结束',sim_input:'输入'};
+const jogs={'x+':'X+','x-':'X−','y+':'Y+','y-':'Y−',up:'抬高',down:'下降',cw:'顺时针',ccw:'逆时针',open:'松爪',close:'闭爪',hold:'保持',guide:'专家演示'};
+function images(pair){['base','wrist'].forEach((id,i)=>$(id).src='data:image/jpeg;base64,'+pair[i])}
+function pick(v){answer=v;$('yes').className=v===true?'take':'';$('no').className=v===false?'take':'';$('save').disabled=v===null}
+function match(){const value=+$('trigger').value;$('match').textContent=value+'% / '+state.grip+'%';$('arm').disabled=Math.abs(value-state.grip)>3}
+function render(s){
+ state=s;const m=s.mode,change=m!==previous;previous=m;
+ if(!end(m)){scrub=false;frameReq++}
+ if(!scrub) images(s.images);
+ $('case').value=s.code;$('case').disabled=!['ready','saved'].includes(m);
+ $('speed').value=String(s.speed);$('opt').hidden=s.code!=='M4';
+ $('phase').textContent=s.phase;$('stamp').textContent=s.seconds.toFixed(2)+' s  ·  '+String(s.tick).padStart(3,'0')+' 帧';
+ $('grasp').textContent=s.success?'已稳定入槽':s.inside?'进入目标格':s.lift?'已提起过':s.touch?'双指接触':'未接触';
+ $('live').textContent=m==='ready'?'待开始':end(m)?'已停止':'● 录制中';
+ const current=['ready','auto','paused'].includes(m)?0:m==='held'?1:end(m)?3:2;
+ Array.from($('flow').children).forEach((el,i)=>el.className=i<current?'done':i===current?'on':'');
+ const hand=s.hand===null?0:s.tick-s.hand,total=end(m)?Math.max(1,s.tick):900;
+ $('auto').style.width=(s.tick-hand)/total*100+'%';$('human').style.left=$('auto').style.width;$('human').style.width=hand/total*100+'%';
+ $('flag').hidden=s.flag===null;$('flag').style.left=(s.flag||0)/total*100+'%';
+ $('counts').textContent='模型 '+(s.tick-hand)+' 帧　手动 '+(hand-s.expert)+' 帧　专家 '+s.expert+' 帧';
+ $('marks').textContent=s.flag===null?'尚未标记':'问题帧 '+s.flag;
+ for(const [id,v,unit] of [['xy',s.err,'mm'],['yaw',s.yaw,'°'],['height',s.z,'mm'],['grip',s.grip,'%']])$(id).innerHTML=v+'<span>'+unit+'</span>';
+ $('ready').hidden=m!=='ready';$('running').hidden=!['auto','paused'].includes(m);
+ $('pause').textContent=m==='paused'?'继续原模型回放':'暂停回放';$('held').hidden=m!=='held';
+ if(m==='held'){if(change)$('trigger').value=0;match()}
+ $('manual').hidden=!['manual','moving'].includes(m);$('delta').textContent='黄块相对指尖　X '+s.xy[0]+' / Y '+s.xy[1]+' mm';
+ document.querySelectorAll('[data-jog]').forEach(el=>el.disabled=m!=='manual');
+ $('stop').hidden=m==='ready'||end(m);
+ $('grade').hidden=m!=='review'||!!s.outcome?.control_error;
+ $('next').hidden=!end(m);$('saved').hidden=m!=='saved';$('replay').hidden=!end(m)||!s.tick;
+ if(end(m)){
+  $('path').textContent=s.path;
+  if(change&&m==='review'){pick(null);$('reason').value=s.flag===null?'':'抓偏';$('approve').checked=false}
+  $('approveLine').hidden=hand<50||s.expert>0;
+  $('summary').textContent='物理判定为'+(s.success?'已稳定入槽':'未稳定入槽')+'。'+(s.hand===null?'':'接管后的成功归为辅助成功。');
+  $('result').textContent=s.outcome.autonomous_success?'自主成功':s.outcome.assisted_success?'辅助成功':'未完成';
+  $('resultInfo').textContent='已保存 '+s.tick+' 帧。仿真数据已隔离。';
+  if(!scrub){$('seek').max=Math.max(0,s.tick-1);$('seek').value=$('seek').max;$('replayInfo').textContent='拖动回看录制帧'}
+ }
+ const tips={
+  ready:s.code==='M4'?['先试一次抓偏接管','点击开始。默认在第 80 帧暂停，按 F 标记，按 H 接管。']:['观察自主插入','回放该模型的已保存动作。按 H 可在任意执行阶段接管。'],
+  auto:['正在执行模型动作','F 标记问题，H 停下并请求接管，空格结束。'],
+  paused:['现在可以标记和接管','按 F 记录问题，再按 H。也可以继续回放，观察模型自己会怎么做。'],
+  held:['已停止模型，等待你确认','把虚拟扳机与夹爪匹配，再按 Enter。确认前机械臂保持静止。'],
+  manual:['已接管，试着调整夹爪','方向键平移，Q / E 旋转，W / S 升降。按 G 让专家接着演示，按空格结束。'],
+  moving:[s.phase,'当前动作结束后可继续微调。按空格可以随时结束。'],
+  review:['回看并判分','拖动滑块检查接管前后，选择结果与首次问题。仿真演练不会更新模型。'],
+  saved:['已完成一轮演练','按 R 重来，或切换左上方场景观察不同模型。']
+ };
+ $('tip').className='tip'+(s.note?' error':['held','paused'].includes(m)?' attn':'');
+ $('hint').textContent=s.note?'提示':tips[m][0];$('desc').textContent=s.note||tips[m][1];
+ $('log').replaceChildren(...s.events.slice().reverse().map(e=>{let li=document.createElement('li'),t=document.createElement('time');t.textContent=(e.frame/30).toFixed(2)+' s';li.append(t,(events[e.type]||e.type)+(e.detail?' · '+jogs[e.detail]:''));return li}));
+ if(!s.events.length)$('log').textContent='开始后可查看标记和接管时间。';
+}
+let seq=0;
+async function request(cmd,extra={}){
+ const id=++seq;
+ try{
+ let r=await fetch(cmd?'/action':'/state',cmd?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd,...extra})}:{cache:'no-store'});
+ if(!r.ok)throw Error('连接异常');let s=await r.json();if(id===seq)render(s);
+ }catch(e){$('hint').textContent='本地服务连接中断';$('desc').textContent='请检查演练服务是否仍在运行。'}
+}
+async function act(cmd,extra={}){if(busy)return;busy=true;try{await request(cmd,extra)}finally{busy=false}}
+async function poll(){if(!busy)await request();setTimeout(poll,!state||['moving','auto'].includes(state.mode)?55:550)}
+$('case').onchange=e=>act('case',{code:e.target.value});$('speed').onchange=e=>act('speed',{value:Number(e.target.value)});
+$('start').onclick=()=>act('start',{guided:$('guided').checked});
+$('sync').onclick=()=>{$('trigger').value=state.grip;match()};$('trigger').oninput=match;$('arm').onclick=()=>act('arm',{grip:Number($('trigger').value)});
+document.querySelectorAll('[data-cmd],[data-jog]').forEach(b=>b.onclick=()=>act(b.dataset.cmd||b.dataset.jog));
+$('yes').onclick=()=>pick(true);$('no').onclick=()=>pick(false);$('save').onclick=()=>act('review',{success:answer,failure:$('reason').value,approve:$('approve').checked});
+$('seek').oninput=async e=>{scrub=true;let i=Number(e.target.value),id=++frameReq;let r=await fetch('/frame/'+i);if(!r.ok)return;let v=await r.json();if(id!==frameReq)return;images(v.images);$('replayInfo').textContent='第 '+i+' 帧 · '+({model:'模型',keyboard:'手动',expert:'专家'})[v.source]};
+$('latest').onclick=()=>{scrub=false;frameReq++;render(state)};
+document.addEventListener('keydown',e=>{
+ if(!state||e.ctrlKey||e.altKey||e.metaKey||e.isComposing)return;
+ const k=e.key.toLowerCase(),m=state.mode;
+ if(e.target.tagName==='SELECT'&&['arrowup','arrowdown','enter'].includes(k))return;
+ if(e.target.type==='range'&&k.startsWith('arrow'))return;
+ if(k===' '&&!end(m)&&m!=='ready'){e.preventDefault();act('stop');return}
+ if(e.repeat&&m!=='manual')return;
+ let b=({'enter':m==='ready'?'start':m==='held'?'arm':null,'r':'reset','y':'yes','n':'no'})[k];
+ if(b){e.preventDefault();if(!$(b).closest('[hidden]')&&!$(b).disabled)$(b).click();return}
+ if(k==='f'&&!end(m)&&m!=='ready'){e.preventDefault();act('flag')}
+ if(k==='h'&&['auto','paused'].includes(m)){e.preventDefault();act('take')}
+ let j=({arrowleft:'x-',arrowright:'x+',arrowup:'y+',arrowdown:'y-',q:'ccw',e:'cw',w:'up',s:'down',o:'open',c:'close',g:'guide'})[k];
+ if(j&&m==='manual'){e.preventDefault();act(j)}
+});
+poll();
+</script></html>

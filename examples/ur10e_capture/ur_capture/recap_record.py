@@ -162,9 +162,25 @@ class PairFeed:
 
 
 class Trial:
-    def __init__(self, root, case, split, server, prompt, offset, transform, steps, limit, operator=None):
+    def __init__(
+        self,
+        root,
+        case,
+        split,
+        server,
+        prompt,
+        offset,
+        transform,
+        steps,
+        limit,
+        operator=None,
+        *,
+        clock=time.monotonic_ns,
+        origin="real",
+    ):
         if not case.strip() or split not in ("train", "val") or len(server.get("model_sha256", "")) != 64:
             raise ValueError("需要摆位编号、数据划分和模型摘要")
+        self.clock = clock
         self.root = Path(root).resolve()
         self.id = datetime.now(timezone.utc).astimezone().strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:10]  # noqa: UP017
         self.folder = self.root / "pending" / self.id
@@ -173,6 +189,8 @@ class Trial:
         self.meta = {
             **self.schema["meta.json"],
             "trial_id": self.id,
+            "data_origin": origin,
+            "train_allowed": origin == "real",
             "case_id": case.strip(),
             "split": split,
             "operator_id": operator or getpass.getuser(),
@@ -186,7 +204,7 @@ class Trial:
             "execute_steps": steps,
             "horizon": 50,
             "timeout_s": limit / 30,
-            "start_ns": time.monotonic_ns(),
+            "start_ns": self.clock(),
             **{k: server[k] for k in ("model_sha256", "norm_stats_sha256", "training_config")},
         }
         write_json(self.folder / "meta.json", self.meta)
@@ -208,7 +226,7 @@ class Trial:
             {
                 **dict.fromkeys(self.schema["events.jsonl"]),
                 "trial_id": self.id,
-                "timestamp_ns": time.monotonic_ns(),
+                "timestamp_ns": self.clock(),
                 "event_type": kind,
                 "evidence_frame": self.live_frame,
                 **fields,
@@ -265,7 +283,7 @@ class Trial:
             self.fault = ack["error"]
 
     def save(self, reason, *, error=None):
-        self.end_ns = time.monotonic_ns()
+        self.end_ns = self.clock()
         error = error or self.fault
         if self.closed != len(self.traces) or not self.traces:
             error = error or "incomplete controller trace"

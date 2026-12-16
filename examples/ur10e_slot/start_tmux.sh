@@ -4,6 +4,23 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 script="$script_dir/start_tmux.sh"
 repo="$(cd -- "$script_dir/../.." && pwd -P)"
+# Simulator must dispatch before any checkpoint, tmux, ROS or hardware operations.
+if [[ ${1:-} == --mujoco ]]; then
+    shift
+    sim_python="${PI05_SIM_PYTHON:-python3}"
+    if [[ -z ${PI05_SIM_PYTHON:-} && -x "$repo/../萌萌的数采/.venv/bin/python" ]]; then
+        sim_python="$repo/../萌萌的数采/.venv/bin/python"
+    fi
+    export MUJOCO_GL="${MUJOCO_GL:-egl}" OPENBLAS_NUM_THREADS=1
+    if [[ $MUJOCO_GL == egl ]]; then export PYOPENGL_PLATFORM=egl; fi
+    exec "$sim_python" "$script_dir/rehearse.py" "$@"
+fi
+for option in "$@"; do
+    if [[ $option == --mujoco ]]; then
+        echo '--mujoco 必须作为第一个参数' >&2
+        exit 2
+    fi
+done
 session="${PI05_SLOT_TMUX_SESSION:-pi05-ur10e-slot}"
 robot_ip="${ROBOT_IP:-192.168.56.2}"
 
@@ -73,6 +90,7 @@ usage() {
   rtc_version: 默认 v2，录制仅支持 v2
   max_steps:   $max_steps（30 Hz 下约 30 s；设为 0 表示不限制）
 
+--mujoco [--case M4|M8|S6] [--port 8768] [--output DIR] 纯仿真浏览器演练，必须放在首个参数
 --check 只验证权重和配置，不启动 tmux、相机或机器人
 --recap DIR 启用录制。h 请求接管，GELLO 扳机匹配后按回车确认，空格结束，结束后复核标签。
 V4 根目录 $v4_checkpoint_root
