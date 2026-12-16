@@ -1,0 +1,74 @@
+# 黄块 V4 / V5 真机推理与 RECAP 录制
+
+本分支把四窗格启动器、推理客户端、ROS 2 后端和标注工具放在一起。真机侧请使用同一份 `devel/recap` 工作树。单独复制 `start_tmux.sh` 会缺少配套接口。本页命令均在该分支根目录执行。
+
+## 1. 离线核对
+
+```bash
+slot=./examples/ur10e_slot/start_tmux.sh
+"$slot" --name mix/4000 --check
+"$slot" --name sim/6000 --check
+"$slot" --name ft-mix6k/1500 --check
+"$slot" --name v5/pi05_ur10e_yellow_v5_joint/round1-joint/1000 --check
+```
+
+`--check` 只核对路径、文件存在性、训练配置和归一化结构。不会加载模型、启动 tmux、访问 ROS 或连接机器人。缺少实际权重的示例将返回错误。
+
+- `PI05_V4_ROOT` 指向含 `sim/`、`mix/`、`ft-sim4k/` 等目录的父目录。默认找 `/media/changan/RTL9210C/pi0.5微调权重/黄块训练-v4/新环境重训`，找不到时尝试本地 Extreme SSD 的同一目录。
+- `PI05_V5_ROOT` 指向 V5 的 checkpoint-base-dir，即各配置名目录的父目录。也可直接传 `--checkpoint "/完整路径/步数目录"`。保留原来 V3 的 `--name ppu06-sim-5000` 等名称。
+- 自动识别 V4 的 sim、mix、ft、ft_mix 和 V5 的 base、sim、recap、joint。保留 `metadata.pt`、`model.safetensors` 和 `assets`，V5 还要有 `sources.json`。V5-RECAP、Joint 在服务端默认使用正优势条件，指令里无需手动追加。V4 的 ft 与 ft_mix 使用各自对应的 sim / mix 归一化。
+- 真机端沿用之前的 ROS 2 Humble、conda `fast`、OpenPI 模型虚拟环境和 GELLO 配置。可设置 `PI05_CONDA_SH`、`UV_PROJECT_ENVIRONMENT` 和 `TELEOP_ROOT`。录制客户端需能导入支持 mp4v 的 OpenCV。相机通过 CameraServiceClient 获取双路 4∶3 BGR 帧。
+- 实际启动前核对当前工作站的机器人地址、限位、相机和主手标定。启动器不再自动发送 Dashboard stop 来抢占先前会话。不要并行运行独立的 GELLO 发布器或另一个控制客户端。本分支由录制窗格在接管时独占主手串口，UR 仍由同一个后端控制。
+
+## 2. 现场操作
+
+以下命令会启动真机服务。应在现场按既有规程完成检查，先用离线测试和受控联调核实设备、通信、停机和记录，再投入数据采集。软件按键不能替代现场急停。
+
+```bash
+# 只推理
+"$slot" --name sim/6000
+
+# 或在独立的新会话中开启 RECAP 录制
+"$slot" --name mix/4000 --recap "$HOME/yellow-recap" --split train
+```
+
+录制开启时使用 RTC v2、默认黄块第一格任务和 900 步预算。可用 `--max-steps` 调整预算，用 `--gello-port` 指定非默认 USB 设备。先确认回位，填入摆位编号，确认后才执行本轮。用相同编号复测同一个摆位。验证摆位要另选，使用 `--split val`，与 train 采用同一个录制根目录。改变录制模式或数据划分时正常退出会话后重启。
+
+| 按键 | 行为 |
+|---|---|
+| F | 记录首次问题的相机帧和时间，不改变控制权 |
+| H | 仅限录制中。请求后端暂停策略，清空当前动作块、下一块和 RTC 预取。确认暂停后才打开主手 |
+| Enter | 暂停期间保持主手静止，将扳机闭合度匹配到提示值，按 Enter 确认。初次采样取零，收到接管确认后才开始纠偏 |
+| 空格 | 结束本轮。可以直接保留自主失败，无需接管。人工接管后也以空格结束 |
+| R / S / Q | 在本轮结束和标注后，分别执行回位确认、切换权重、退出会话。切换支持同目录步数、`sim/6000`、`mix/4000`、`ft-mix6k/1500`、`v5/配置名/实验名/步数` 和完整路径 |
+
+每轮最多一次接管。人工阶段结束后不自动交还模型，下一轮重新确认。接管后人工动作同样计入步数。串口异常、控制器错误、心跳过期或反馈缺失会停止该轮并标记待检查。未收到暂停确认时不会启用人工控制。没有接管也能正常记录成功和失败。
+
+## 3. 标注和训练
+
+1. 结束后输入 `y` 或 `n` 标本轮最终结果。发生接管后即使最终完成，也只算辅助成功。按提示填首次问题，例如空抓、偏航、碰沿、掉落或倾倒。
+2. 人工段只有明确批准后才记为可用纠偏正例。连续人工动作不足 50 帧时只能保留原始记录。短段不补帧，不跨控制来源拼接。等待匹配扳机的时间不填伪造动作。
+3. 暂不判分时保留在 `pending/<trial_id>`。主程中断或控制错误也在这里，故障回合不能批准。可先看 `base.mp4`、`wrist.mp4`、`events.jsonl`，再离线复核正常结束的回合。
+
+```bash
+python examples/ur10e_capture/ur_capture/recap_record.py "$HOME/yellow-recap/pending/$TRIAL_ID"
+```
+
+4. 完成复核的回合进入 `reviewed/<trial_id>`。`meta.json` 保留模型和归一化 SHA-256、配置、摆位、RTC 和 TCP 偏移。`frames.csv` 记录相机帧及单调时钟。`telemetry.csv` 是实测状态，`applied.csv` 是模型坐标系下的控制器回读目标、控制来源、指令时间、回读时间和动作索引。`chunks.jsonl` 保留原始预测和 RTC 前缀。`events.jsonl` 记录标记、暂停、纠偏起止及未确认尾帧数。`outcome.json` 记录判分。未确认执行的预测不会写成训练动作。
+5. 导入前将 `RECORDINGS` 指向 `reviewed`，只使用已审核的训练和验证回合。导入端还会检查时间对齐及跨集合摆位泄漏。后续步骤见 [RECAP 与仿真联合训练](../ur10e_recap/README.md)。
+
+```bash
+export RECORDINGS="$HOME/yellow-recap/reviewed"
+python -m openpi.training.recap.prepare "$RECORDINGS" "$RECAP_REAL"
+```
+
+## 4. 离线回归
+
+在 OpenPI 测试环境中执行。测试用模拟相机、模拟控制器、模拟 ROS 回调和临时目录，不加载现场控制设备。
+
+```bash
+export PYTHONPATH="$PWD/examples/ur10e_capture:$PWD/src:$PWD/packages/openpi-client/src:$PWD:${PYTHONPATH:-}"
+python -m unittest -v examples.ur10e_recap.test_capture examples.ur10e_recap.test_backend examples.ur10e_recap.test_pipeline
+```
+
+尚需在实际工作站验证 GELLO 串口、控制器回读时延、视频编码负载和 30 Hz 连续性。实际控制信号与模型输出存在延迟，优先核对录像、回读和接管标记是否一致。

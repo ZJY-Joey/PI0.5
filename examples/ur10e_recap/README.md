@@ -1,5 +1,7 @@
 # 黄块 V5 · 真机 RECAP 与 MuJoCo 专家纠偏
 
+[真机四窗格启动、GELLO 接管与数据标注](../ur10e_slot/RECAP.md)
+
 用一份 V4 的 LoRA + Action Expert 权重作为共同起点。真机采集和仿真纠偏可以并行做。先在真机回合上离线拟合价值模型并生成优势标签，再把这些窗口和监督示范送入同一次策略更新。推理只加载更新后的策略。
 
 这是面向单任务 π0.5 的实现。优势条件和人工纠正的设计参考 [RECAP 论文第四、五节](https://www.pi.website/download/pistar06.pdf)。这里选择了轻量双相机 CNN 价值模型、固定任务、50 步优势和原有 RTC 动作损失。没有复现论文的 π0.6 通用模型预训练，也没有验证实际成功率。
@@ -32,7 +34,7 @@ python -m openpi.training.recap.preflight "$PARENT"
 | `outcome.json` | 结束时间、原因、自主和辅助成功布尔值、接管次数、审核人。控制异常单独存放，合格回合 valid_for_comparison=true，control_error 为空或 false。人工动作逐段复核后，整条回合所有人工段均合格才设 corrections_approved=true |
 | `chunks.jsonl`、`events.jsonl` | 保留预测和切换日志以便复核。策略监督来源以 applied.csv 为准 |
 
-所有时间使用同一单调时钟的纳秒值。每条从模型自主开始，至少 50 帧，命令间隔需为 15–55 ms。取命令时刻已收到的最新相机观测与最近过去的遥测。默认容许最大滞后 80 ms，可用 `--max-lag-ms` 改。预处理与 V4 一致，双路缩放到 224×168 再补边，TCP 旋转向量统一到 Home 分支。
+所有时间使用同一单调时钟的纳秒值。每条从模型自主开始，至少 50 帧，同一控制段内命令间隔需为 15–55 ms。取命令时刻已收到的最新相机观测与最近过去的遥测。默认容许最大滞后 80 ms，可用 `--max-lag-ms` 改。预处理与 V4 一致，双路缩放到 224×168 再补边，TCP 旋转向量统一到 Home 分支。
 
 ```bash
 # RECAP_REAL、RECAP_LABELS 分别指向新的缓存和标注目录

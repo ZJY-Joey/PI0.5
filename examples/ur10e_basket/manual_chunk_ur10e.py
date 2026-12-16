@@ -988,12 +988,13 @@ def offset_pose(values, flange_to_tool, *, inverse=False):
 class PolicyBackendClient:
     """Send action prefixes to the running capture backend over ROS 2."""
 
-    def __init__(self, stack, *, rtc=False):
+    def __init__(self, stack, *, rtc=False, trial=None):
         import rclpy
         from rclpy.signals import SignalHandlerOptions
         from std_msgs.msg import String
         from std_srvs.srv import Trigger
 
+        self.trial = trial
         self.ros = rclpy
         self.message_type = String
         self.request_type = Trigger
@@ -1009,7 +1010,8 @@ class PolicyBackendClient:
         stack.callback(self.node.destroy_node)
         self.publisher = self.node.create_publisher(String, "Policy_Execution/command", 10)
         self.subscription = self.node.create_subscription(String, "Policy_Execution/ack", self._on_ack, 10)
-        self.start_client = self.node.create_client(Trigger, "Policy_Execution/start")
+        service = "Policy_Execution/start_recap" if trial else "Policy_Execution/start"
+        self.start_client = self.node.create_client(Trigger, service)
         self.state_client = self.node.create_client(Trigger, "Policy_Execution/state")
         ready_by = time.monotonic() + 5
         while not (self.publisher.get_subscription_count() and self.node.count_publishers("Policy_Execution/ack")):
@@ -1029,6 +1031,8 @@ class PolicyBackendClient:
         self.supports_final_block = bool(handshake.get("policy_final_block", False))
         self.supports_adaptive_handoff = bool(handshake.get("rtc_adaptive_handoff", False))
         stack.callback(self.stop)
+        if self.trial and handshake.get("recap") != 1:
+            raise RuntimeError("RECAP requires this branch's capture backend")
         if rtc and (handshake.get("rtc_prefix") is not True or handshake.get("rtc_scheduled_handoff") is not True):
             raise RuntimeError("RTC needs the updated UR backend. Restart start_ur10e_backend.sh.")
 
@@ -1037,8 +1041,12 @@ class PolicyBackendClient:
         if ack.get("session") == self.session:
             if ack["kind"] == "discarded" and ack["seq"] == self.sequence:
                 self.sequence -= 1
-            self.events.append(ack)
             self.last_event = time.monotonic()
+            if self.trial:
+                self.trial.ack(ack)
+                if ack["kind"] in ("trace","closed","holding"):
+                    return
+            self.events.append(ack)
 
     def _call(self, client):
         if not client.wait_for_service(timeout_sec=1):
@@ -1057,6 +1065,11 @@ class PolicyBackendClient:
         msg.data = json.dumps({"kind": kind, "session": self.session, "seq": self.sequence, **fields})
         self.publisher.publish(msg)
 
+    def send_control(self, kind, **fields):
+        if not self.trial or kind not in ("hold", "manual"):
+            raise RuntimeError("manual input requires a recording session")
+        self._send(kind, **fields)
+
     def state(self):
         state = json.loads(self._call(self.state_client))
         return np.asarray(state["state"], dtype=float), float(state["capture"])
@@ -1068,6 +1081,8 @@ class PolicyBackendClient:
         if self.sequence == 0:
             self.last_event = time.monotonic()
         self.sequence += 1
+        if self.trial:
+            self.trial.submitted(self.sequence)
         self.event_timeout = max(1.0, steps * PERIOD_S + 0.5) if final else 1.0
         extra = {"final": True} if final else {}
         self._send(
@@ -1100,6 +1115,10 @@ class PolicyBackendClient:
         if self.session is None:
             return
         self._send("stop")
+        if self.trial:
+            deadline = time.monotonic()+0.5
+            while self.trial.closed is None and time.monotonic()<deadline:
+                self.ros.spin_once(self.node, timeout_sec=0.01)
         self.session = None
         # The backend also stops if the client disappears or stops sending heartbeats.
         from rclpy.duration import Duration
@@ -1129,6 +1148,9 @@ class _TerminalSpaceStopper:
         self._fd = None
         self._saved = None
         self._stopped = False
+        self.takeover = False
+        self.confirm = False
+        self.flag = False
 
     def __enter__(self):
         if sys.stdin.isatty():
@@ -1155,6 +1177,12 @@ class _TerminalSpaceStopper:
             ch = os.read(self._fd, 1)
             if not ch:
                 return False
+            if ch.lower() == b"h":
+                self.takeover = True
+            if ch.lower() == b"f":
+                self.flag = True
+            if ch in (b"\r", b"\n"):
+                self.confirm = True
             if ch == b" ":
                 self._stopped = True
                 return True
@@ -1200,14 +1228,19 @@ def _prompt_checkpoint_switch(current_checkpoint):
     print(f"可选权重：{', '.join(candidates)}", flush=True)
     while True:
         try:
-            choice = input("请输入要切换的权重名（例如 4000 / 3000 / best，留空返回）：").strip()
+            choice = input("请输入要切换的权重名（例如 4000、best、sim/6000、v5/配置名/实验名/1000 或完整路径，留空返回）：").strip()
         except (EOFError, KeyboardInterrupt):
             print("", flush=True)
             return None
         if not choice:
             return None
         target = parent / choice
-        if (target / "model.safetensors").is_file():
+        if os.environ.get("PI05_SLOT_TMUX_SESSION"):
+            if choice.startswith(("sim/", "mix/", "ft-mix", "ft-sim")):
+                target = Path(os.environ["PI05_V4_ROOT"]) / choice
+            elif choice.startswith("v5/"):
+                target = Path(os.environ["PI05_V5_ROOT"]) / choice[3:]
+        if (target / "model.safetensors").is_file() and not any(k.endswith(".partial") for k in target.parts):
             return target
         print(f"未找到有效权重：{target}/model.safetensors（可选：{', '.join(candidates)}）", flush=True)
 
@@ -1223,7 +1256,7 @@ def compute_rtc_lead(latencies, *, min_lead, max_lead, period_s=PERIOD_S):
 def run_openpi_stage1(
     request_actions, observe, verify_offset, backend, steps, workspace,
     *, rtc_prefix=None, rtc_mode="v2", rtc_max_delay=None, max_steps=None, rtc_no_prefix=False,
-    stop_requested=None,
+    stop_requested=None, takeover=None,
 ):
     """Overlap inference with the current block, leaving the 30 Hz handoff to the UR backend."""
     adaptive = rtc_prefix is not None and rtc_mode == "v2"
@@ -1344,6 +1377,11 @@ def run_openpi_stage1(
                 if stop_requested is not None and stop_requested():
                     print("\n已按空格停止推理和下发。", flush=True)
                     return "stopped"
+                if takeover is not None and takeover():
+                    # The backend invalidates both blocks. A late future is never submitted.
+                    if pending is not None:
+                        pending.cancel()
+                    return "manual"
                 event = backend.poll()
                 if event is not None:
                     kind = event["kind"]
@@ -1437,6 +1475,11 @@ def run_robot(args):
 
         ws = stack.enter_context(connect(f"ws://127.0.0.1:{args.port}", max_size=None, open_timeout=5, proxy=None))
         metadata = msgpack_numpy.unpackb(ws.recv(timeout=5)) or {}
+        if os.environ.get("PI05_SLOT_TMUX_SESSION"):
+            from ur_capture.recap_record import validate_server
+            validate_server(metadata)
+        if args.recap and (not metadata.get("model_sha256") or metadata.get("rtc_mode") != "v2"):
+            raise RuntimeError("请用 slot 启动器的 --recap 选项重启模型服务")
         rtc_mode = None
         rtc_max_delay = None
         max_steps_desc = (
@@ -1538,32 +1581,38 @@ def run_robot(args):
             return np.asarray([*pose, 1 - 2 * grip_pos / 255], dtype=np.float32)
 
         last_sequence = -1
+        trial = None
+        feed = None
 
         def pair_capture_time(pair):
             return min(pair.opst_frame.capture_monotonic_ns, pair.wrist_frame.capture_monotonic_ns) / 1e9
 
         def camera_observation(not_before=None):
             nonlocal last_sequence
-            pair = camera.latest_pair()
+            stream = feed or camera
+            pair = stream.latest_pair()
             if pair.pair_sequence <= last_sequence:
-                camera.wait_next_pair(last_sequence, timeout_sec=1)
-                pair = camera.latest_pair()
+                stream.wait_next_pair(last_sequence, timeout_sec=1)
+                pair = stream.latest_pair()
             if not_before is not None:
                 deadline = time.monotonic() + 1
                 while pair_capture_time(pair) < not_before:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise RuntimeError("Missing camera pair captured after the action prefix")
-                    pair = camera.wait_next_pair(pair.pair_sequence, timeout_sec=remaining)
+                    pair = stream.wait_next_pair(pair.pair_sequence, timeout_sec=remaining)
             capture = pair_capture_time(pair)
             if pair.pair_sequence <= last_sequence or not 0 <= time.monotonic() - capture <= 0.25:
                 raise RuntimeError("Missing or stale camera pair")
             last_sequence = pair.pair_sequence
+            if trial:
+                trial.pair_id = int(last_sequence)
             external, wrist = (np.ascontiguousarray(frame.bgr[..., ::-1])
                                for frame in (pair.opst_frame, pair.wrist_frame))
             return external, wrist, capture
 
         def request_actions(observation):
+            requested_ns = time.monotonic_ns()
             ws.send(msgpack_numpy.packb(observation))
             reply = ws.recv(timeout=2 if args.execute and not args.confirm_each_chunk else 10)
             if isinstance(reply, str):
@@ -1571,7 +1620,10 @@ def run_robot(args):
             actions = msgpack_numpy.unpackb(reply)["actions"]
             if np.shape(actions) != (STAGE1_HORIZON, 7):
                 raise ValueError(f"Expected {STAGE1_HORIZON} seven-dimensional Stage 1 actions, got {np.shape(actions)}")
-            return offset_pose(first_actions(actions, STAGE1_HORIZON), flange_to_tool)
+            raw = first_actions(actions, STAGE1_HORIZON)
+            if trial:
+                trial.prediction(observation, trial.capture, requested_ns, raw, time.monotonic_ns())
+            return offset_pose(raw, flange_to_tool)
 
         def observe_stage1(not_before=None, *, snapshot=None):
             # For prefetch, use the newest pair with the backend's timestamped state.
@@ -1583,6 +1635,8 @@ def run_robot(args):
                 capture = min(capture, state_capture)
             else:
                 measured = measured_state()
+            if trial:
+                trial.capture = capture
             state = offset_pose(measured, flange_to_tool, inverse=True)
             if snapshot is None:
                 verify_active_tcp()
@@ -1631,6 +1685,8 @@ def run_robot(args):
                 )
                 if result.returncode != 0:
                     return False
+                if args.recap:
+                    return True
                 try:
                     confirmed = input(
                         "初始化完成。按 Enter 开始本轮推理和下发（推理中按空格停止，按 Ctrl+C 取消）："
@@ -1655,11 +1711,45 @@ def run_robot(args):
                 if need_homing and not run_homing_and_confirm():
                     return
                 need_homing = False
+                if args.recap:
+                    from ur_capture.recap_record import PairFeed, Trial
+                    case = input("本轮摆位编号（留空取消）：").strip()
+                    if not case:
+                        return
+                    if input("确认摆位后按 Enter 录制并执行，其他输入取消："):
+                        return
+                    trial = Trial(args.recap, case, args.split, metadata, prompt, flange_to_tool,
+                                  to_model_pose, args.execute_steps, args.max_steps)
+                    feed = PairFeed(camera, trial)
+                    print("录制中：H 请求 GELLO 接管，F 标记首次问题，空格结束并判分。", flush=True)
                 print(f"当前 prompt：{prompt}\n开始推理和下发：按空格停止，按 Ctrl+C 退出。", flush=True)
+                reason = "interrupted"
+                error = None
                 try:
+                    if feed:
+                        feed.start()
                     with ExitStack() as round_stack, _TerminalSpaceStopper() as stopper:
-                        backend = PolicyBackendClient(round_stack, rtc=args.rtc)
-                        run_openpi_stage1(
+                        backend = PolicyBackendClient(round_stack, rtc=args.rtc, trial=trial)
+
+                        def stopping():
+                            stopped = stopper.space_pressed()
+                            if trial:
+                                feed.check()
+                                if trial.fault:
+                                    raise RuntimeError(trial.fault)
+                                if stopper.flag and trial.first_failure is None:
+                                    trial.first_failure = int(feed.latest_pair().pair_sequence)
+                                    trial.event("failure_mark", evidence_frame=trial.first_failure)
+                            return stopped
+
+                        def take_control():
+                            if not stopper.takeover:
+                                return False
+                            from ur_capture.recap_manual import takeover
+                            takeover(backend, stopper, stopping, args.gello_port, verify_active_tcp)
+                            return True
+
+                        reason = run_openpi_stage1(
                             request_actions,
                             observe_stage1,
                             verify_active_tcp,
@@ -1671,14 +1761,26 @@ def run_robot(args):
                             rtc_max_delay=rtc_max_delay,
                             max_steps=args.max_steps,
                             rtc_no_prefix=args.rtc_no_prefix,
-                            stop_requested=stopper.space_pressed,
+                            stop_requested=stopping,
+                            takeover=take_control if trial else None,
                         )
-                except RuntimeError as exc:
+                except (RuntimeError, OSError, ValueError) as exc:
+                    error = str(exc)
                     if not interactive:
                         raise
                     print(f"本轮推理已中止：{exc}", flush=True)
                 finally:
                     backend = None
+                    if trial:
+                        try:
+                            feed.close()
+                        except RuntimeError as exc:
+                            error = str(exc)
+                        trial.save(reason, error=error or ("interrupted" if reason=="interrupted" else None))
+                        feed = None
+                if trial:
+                    trial.prompt_review()
+                    trial = None
 
                 if not interactive:
                     return
@@ -1818,6 +1920,9 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
 
     robot = commands.add_parser("robot", help="Live MuJoCo twin + ghost preview and Space-approved UR10e execution")
+    robot.add_argument("--recap", type=Path, help="Root for reviewed and pending RECAP episodes")
+    robot.add_argument("--split", choices=("train","val"), default="train")
+    robot.add_argument("--gello-port", help="USB GELLO leader device used only after explicit takeover")
     robot.add_argument("--robot-ip", default=DEFAULT_ROBOT_IP)
     robot.add_argument("--camera-host", default="127.0.0.1")
     robot.add_argument("--camera-port", type=int, default=8023)
@@ -1871,6 +1976,8 @@ def main():
         run_twin(args)
         return
 
+    if args.recap and not (args.direct and args.rtc and args.init_first and args.max_steps > 0):
+        parser.error("--recap requires --direct --rtc --init-first and a finite step limit")
     if args.rtc and not args.direct:
         parser.error("--rtc requires --direct")
     if args.rtc_no_prefix and not args.rtc:

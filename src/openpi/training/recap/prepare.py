@@ -91,14 +91,18 @@ def convert(folder, cache, max_lag_ms):
     require(type(success) is bool and type(assisted) is bool and result["terminal_reason"], "missing outcome")
     actions = table(folder / "applied.csv", trial)
     t = timestamps(actions, "timestamp_ns")
-    require(
-        len(t) >= HORIZON and np.all((np.diff(t) >= 15_000_000) & (np.diff(t) <= 55_000_000)),
-        f"{trial}: expected a continuous 30Hz episode",
-    )
     require(int(meta["start_ns"]) <= t[0] and t[-1] <= int(result["end_ns"]), "commands outside episode")
     source = [r["source"] for r in actions]
     require(set(source) <= {"model", "human"}, "expected applied.source = model or human")
     human = np.asarray(source) == "human"
+    # Holding the robot for explicit handoff confirmation has no action targets.
+    # Neither the value model nor the policy forms a window across this boundary.
+    same_owner = human[1:] == human[:-1]
+    intervals = np.diff(t)[same_owner]
+    require(
+        len(t) >= HORIZON and np.all((intervals >= 15_000_000) & (intervals <= 55_000_000)),
+        f"{trial}: expected a continuous 30Hz segment for each control source",
+    )
     require(
         not human[0] and (not success or not human.any()) and (not assisted or human.any()), "invalid takeover outcome"
     )

@@ -1,0 +1,295 @@
+"""Offline operator workflow. Uses a simulated controller and real dual-video encode/import."""
+
+# ruff: noqa: SLF001, PT027  # ROS mocks and unittest-only deployment image.
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import MagicMock
+from unittest.mock import patch
+
+import numpy as np
+import torch
+from ur_capture import recap_manual
+from ur_capture.recap_control import RecapControl
+from ur_capture.recap_record import PairFeed
+from ur_capture.recap_record import Trial
+from ur_capture.recap_record import validate_server
+
+from examples.ur10e_basket.manual_chunk_ur10e import run_openpi_stage1
+from openpi.training.recap import PROMPT
+from openpi.training.recap import prepare
+from openpi.training.recap import value
+from scripts import serve_policy
+
+
+class Camera:
+    def __init__(self):
+        self.i = 0
+
+    def latest_pair(self):
+        now = time.monotonic_ns()
+        pair = SimpleNamespace(pair_sequence=self.i)
+        for j, key in enumerate(("opst_frame", "wrist_frame")):
+            image = np.full((96, 128, 3), 35 + j * 50 + self.i % 128, np.uint8)
+            setattr(pair, key, SimpleNamespace(bgr=image, capture_monotonic_ns=now - 100))
+        return pair
+
+    def wait_next_pair(self, last, timeout_sec):
+        time.sleep(0.023)
+        self.i += 1
+        return self.latest_pair()
+
+
+def build_parent(path, short):
+    cfg = "pi05_ur10e_yellow_" + short
+    asset = "yellow_v5" if short.startswith("v5") else "yellow_v4_mix" if short.endswith("mix") else "yellow_v4_sim"
+    norm = path / "assets" / asset / "train"
+    norm.mkdir(parents=True)
+    stats = {"q01": [-1] * 7, "q99": [1] * 7}
+    (norm / "norm_stats.json").write_text(json.dumps({"norm_stats": {"state": stats, "actions": stats}}))
+    (path / "model.safetensors").write_bytes(b"fixture")
+    torch.save({"config": {"name": cfg}}, path / "metadata.pt")
+    if short.startswith("v5"):
+        (path / "sources.json").write_text(json.dumps({"config": cfg}))
+    return cfg
+
+
+def episode(root, server, split, manual):
+    trial = Trial(root, "case_" + split, split, server, PROMPT, np.zeros(6), np.array, 20, 900, operator="test")
+    feed = PairFeed(Camera(), trial)
+    feed.start()
+    try:
+        for i in range(110 if manual else 55):
+            if i == 55:
+                trial.ack({"kind": "held", "dropped": 1})
+                time.sleep(0.18)
+                trial.ack({"kind": "manual_ready"})
+            human = i >= 55
+            if not human and i % 20 == 0:
+                t = time.monotonic_ns()
+                trial.pair_id = feed.latest_pair().pair_sequence
+                trial.prediction({"state": np.zeros(7)}, t / 1e9, t, np.ones((50, 7)), t + 1)
+                trial.submitted(i // 20 + 1)
+                trial.ack({"kind": "started", "seq": i // 20 + 1, "offset": 0})
+            t = time.monotonic_ns()
+            trial.ack(
+                {
+                    "kind": "trace",
+                    "command_id": i,
+                    "observation_ns": t - 100,
+                    "timestamp_ns": t,
+                    "feedback_ns": t + 1000,
+                    "source": "human" if human else "model",
+                    "applied": [0.21] * 7,
+                    "state": [0.07] * 7,
+                    "chunk_id": None if human else i // 20 + 1,
+                    "action_index": i % 20,
+                    "session": "test",
+                }
+            )
+            time.sleep(1 / 30)
+        trial.ack({"kind": "closed", "count": len(trial.traces), "dropped": 0})
+    finally:
+        feed.close()
+    trial.save("manual" if manual else "stopped")
+    trial = Trial.pending(trial.folder)
+    trial.review(success=True, approve=manual)
+    return trial
+
+
+def controller():
+    driver = MagicMock()
+    driver.read_gripper_actual_position.return_value = {"open_positive": 1.0}
+    driver.read_applied_action.return_value = {
+        "target_tcp_pose_rotvec": [0.08] * 6,
+        "gripper_action_open_positive": 1.0,
+        "gripper_status": {"PRE": 0},
+    }
+    driver._rtde_receive.getTimestamp.return_value = 2
+    emit = MagicMock()
+    control = RecapControl(driver, emit, np.ones(6), np.ones(6), 0.25, 0.1)
+    obs = control.observe(np.zeros(6))
+    control.dispatched(obs, time.monotonic() - 0.012, 1, 0, 1)
+    assert control.confirm()
+    assert emit.call_args.kwargs["applied"] == [0.08] * 6 + [1.0]
+    return driver, control
+
+
+class Capture(unittest.TestCase):
+    def test_launcher(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "weights with spaces"
+            env = {**os.environ, "PI05_V4_ROOT": str(root), "PI05_V5_ROOT": str(root)}
+            for short, name in (
+                ("v4_sim", "sim/6000"),
+                ("v4_mix", "mix/4000"),
+                ("v4_ft", "ft-sim4k/1500"),
+                ("v4_ft_mix", "ft-mix6k/1500"),
+                ("v5_joint", "v5/experiment/1000"),
+                ("v5_recap", "v5/recap/500"),
+                ("v5_sim", "v5/sim/500"),
+                ("v5_base", "v5/base/1000"),
+            ):
+                path = root / name.removeprefix("v5/")
+                cfg = build_parent(path, short)
+                command = [
+                    "bash",
+                    "examples/ur10e_slot/start_tmux.sh",
+                    "--name",
+                    name,
+                    "--check",
+                    "--recap",
+                    str(root / "logs"),
+                ]
+                text = subprocess.check_output(command, env=env, text=True)
+                assert f"config={cfg}\n" in text
+                assert f"checkpoint={path}\n" in text
+                assert not (root / "logs").exists()
+            result = subprocess.run(
+                [*command, "--config", "pi05_ur10e_yellow_v4_sim"], env=env, check=False, capture_output=True
+            )
+            assert result.returncode
+            (path / "sources.json").unlink()
+            assert subprocess.run(command, env=env, check=False, capture_output=True).returncode
+
+    def test_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "checkpoint"
+            cfg = build_parent(path, "v5_joint")
+            args = serve_policy.Args(
+                policy=serve_policy.Checkpoint(config=cfg, dir=str(path)), rtc=True, rtc_version="v2"
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "PI05_CHECKPOINT": str(path),
+                    "PI05_POLICY_CONFIG": cfg,
+                    "PI05_RTC_VERSION": "v2",
+                    "PI05_RECAP_DIR": str(root),
+                },
+            ):
+                meta = serve_policy.build_policy_metadata(args, SimpleNamespace(metadata={}))
+                validate_server(meta)
+                with self.assertRaises(RuntimeError):
+                    validate_server({**meta, "checkpoint_dir": "old-server"})
+            train = episode(root, meta, "train", manual=True)
+            val = episode(root, meta, "val", manual=False)
+            assert train.outcome["assisted_success"]
+            assert not train.outcome["autonomous_success"]
+            assert val.outcome["autonomous_success"]
+            assert train.outcome["interventions"] == 1
+            prepare.prepare(root / "reviewed", root / "cache")
+            with np.load(root / "cache/cache" / (train.id + ".npz")) as z:
+                np.testing.assert_allclose(z["actions"], 0.21)
+                np.testing.assert_allclose(z["state"], 0.07)
+                assert z["human"].sum() == 55
+                rows = json.loads((root / "cache/manifest.json").read_text())
+                row = next(r for r in rows if r["name"] == train.id)
+                windows = value.advantages(row, z["human"], np.zeros(110), 900)
+                assert len(windows) == 12
+                assert sum(a is None for i, a in windows) == 6
+                assert [i for i, a in windows] == [*range(6), *range(55, 61)]
+            print("paired RGB, controller targets, 55 autonomous + 55 human steps, 6+6 eligible starts")
+
+    def test_rebase_and_feedback(self):
+        driver, control = controller()
+        control.hold(None)
+        assert driver.stop_servo.called
+        control.held_since -= 1
+        msg = {
+            "hand_seq": 0,
+            "ticks": [100] * 6 + [2305],
+            "sample_ns": time.monotonic_ns() - 50_000_000,
+            "confirmed": True,
+        }
+        control.human(msg, 1, np.zeros(6))
+        driver.rebase_gello.assert_called_once()
+        driver.send_gello_delta.assert_not_called()
+        driver.send_gripper.assert_not_called()
+        time.sleep(0.01)
+        control.confirm()
+        with self.assertRaises(RuntimeError):
+            control.human(msg, 2, np.zeros(6))
+        control.human(
+            {**msg, "hand_seq": 1, "sample_ns": time.monotonic_ns(), "ticks": [103] * 6 + [2305]}, 2, np.zeros(6)
+        )
+        driver.send_gello_delta.assert_called_once()
+        assert control.mode == "human"
+
+    def test_reject_trigger_and_stale(self):
+        for sample, trigger, confirmed in ((0.001, 1652, True), (0.5, 2305, True), (0.001, 2305, False)):
+            driver, control = controller()
+            control.hold(None)
+            control.held_since -= 1
+            msg = {
+                "hand_seq": 0,
+                "ticks": [1] * 6 + [trigger],
+                "sample_ns": time.monotonic_ns() - int(sample * 1e9),
+                "confirmed": confirmed,
+            }
+            with self.assertRaises(RuntimeError):
+                control.human(msg, 1, np.zeros(6))
+            driver.send_gello_delta.assert_not_called()
+            driver.send_gripper.assert_not_called()
+
+    def test_no_policy_after_takeover(self):
+        backend = MagicMock()
+        backend.supports_adaptive_handoff = True
+        actions = np.zeros((50, 7))
+        backend.poll.return_value = {
+            "kind": "prefetch",
+            "state": [0] * 7,
+            "capture": time.monotonic(),
+            "inference_delay": 5,
+            "previous_actions": actions[:5],
+        }
+
+        def observe(_started, snapshot=None):
+            return {}, time.monotonic()
+
+        def predict(obs):
+            if obs.get("prefix_delay"):
+                time.sleep(0.03)
+            return actions
+
+        result = run_openpi_stage1(
+            predict,
+            observe,
+            lambda: None,
+            backend,
+            20,
+            None,
+            rtc_prefix=np.array,
+            rtc_mode="v2",
+            max_steps=900,
+            takeover=iter([False, True]).__next__,
+        )
+        assert result == "manual"
+        backend.submit.assert_called_once()
+        backend.stop.assert_called_once()
+
+    def test_handshake(self):
+        backend = MagicMock()
+        backend.poll.side_effect = [{"kind": "held", "grip": 0}, None, {"kind": "manual_limit"}]
+        keys = SimpleNamespace(confirm=False)
+
+        def stopping():
+            keys.confirm = True
+            return False
+
+        with (
+            patch.object(recap_manual, "leader_port"),
+            patch.object(recap_manual, "read_all_positions", return_value=[100] * 6 + [2305]),
+        ):
+            recap_manual.takeover(backend, keys, stopping, "test", lambda: None)
+        assert [c.args[0] for c in backend.send_control.call_args_list] == ["hold", "manual"]
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -29,6 +29,7 @@ from ur_capture.gello_capture import RADIANS_PER_TICK
 from ur_capture.gello_capture import trigger_closure
 from ur_capture.policy_timing import aligned_offset
 from ur_capture.recording_gate import RecordingGate
+from ur_capture.recap_control import RecapControl
 
 
 def _require_ros2():
@@ -135,6 +136,7 @@ def main() -> None:
             self.capture_init_state = "idle"
             self.capture_init_error = ""
             self.policy_session = None
+            self.recap = None
             self.policy_block = None
             self.policy_next = None
             self.policy_prefetch = None
@@ -144,6 +146,7 @@ def main() -> None:
             self.policy_ack = self.create_publisher(String, "Policy_Execution/ack", 10)
             self.create_subscription(String, "Policy_Execution/command", self._on_policy_command, 10)
             self.create_service(Trigger, "Policy_Execution/start", self._start_policy)
+            self.create_service(Trigger, "Policy_Execution/start_recap", self._start_recap)
             self.create_service(Trigger, "Policy_Execution/state", self._read_policy_state)
             self.create_subscription(PoseStamped, args.topic, self._on_pose, 10)
             if args.enable_gripper:
@@ -307,6 +310,20 @@ def main() -> None:
                 raise RuntimeError("Invalid UR pose feedback")
             return stamp, pose
 
+        def _start_recap(self, request, response):
+            if args.skip_robot_safety_check or not args.enable_gripper:
+                response.message = "RECAP requires the normal robot checks and the gripper"
+                return response
+            signs = np.array([int(os.environ.get(f"GELLO_J{i}_SIGN", "0")) for i in range(1, 7)])
+            result = self._start_policy(request, response)
+            if result.success:
+                self.recap = RecapControl(
+                    driver, lambda kind, **fields: self._reply_policy(self.policy_sequence, kind=kind, **fields),
+                    gello_joint_gains, signs, args.stale_after, args.gripper_min_interval,
+                )
+                result.message = json.dumps({**json.loads(result.message), "recap": 1})
+            return result
+
         def _start_policy(self, request, response):
             if (self.policy_session is not None or self.capture_init_requested
                     or self.capture_init_state != "waiting_for_leader"):
@@ -332,6 +349,7 @@ def main() -> None:
             self.policy_executed = 0
             self.policy_max_steps = None
             self.policy_grip = int(applied["PRE"])
+            self.policy_heartbeat = time.monotonic()
             self.policy_idle_deadline = time.monotonic() + 3
             self.policy_original_servo = driver.servo
             driver.servo = replace(driver.servo, dt=policy_period)
@@ -440,7 +458,32 @@ def main() -> None:
                 self.policy_stop = True
             elif kind == "heartbeat":
                 self.policy_heartbeat = now
+                if self.recap is not None and self.recap.mode == "hold":
+                    self.recap.emit("holding")
+            elif self.recap is not None and not self.policy_stop and kind in ("hold", "manual"):
+                try:
+                    if now - self.policy_heartbeat > args.stale_after:
+                        raise RuntimeError("manual heartbeat lost")
+                    if kind == "hold":
+                        if self.policy_block is None:
+                            raise RuntimeError("no active block for takeover")
+                        self.policy_block = self.policy_next = self.policy_prefetch = None
+                        self.recap.hold(self.policy_workspace)
+                    else:
+                        if self.policy_max_steps is None or self.policy_executed >= self.policy_max_steps:
+                            raise RuntimeError("manual step budget exhausted")
+                        stamp, pose = self._policy_feedback()
+                        if stamp <= self.policy_previous_stamp:
+                            raise RuntimeError("stale manual feedback")
+                        self.policy_previous_stamp = stamp
+                        self.recap.human(command, stamp, pose)
+                        self.policy_executed += 1
+                except Exception as exc:
+                    self.policy_stop = True
+                    self._reply_policy(self.policy_sequence, kind="error", error=str(exc))
             elif kind == "execute":
+                if self.recap is not None and self.recap.mode != "model":
+                    return
                 seq = command.get("seq")
                 if self.policy_stop or self.policy_next is not None or seq != self.policy_sequence + 1:
                     return
@@ -502,7 +545,10 @@ def main() -> None:
         def _end_policy(self):
             try:
                 driver.stop_servo()
+                if self.recap is not None:
+                    self.recap.emit("closed", count=self.recap.count, dropped=int(self.recap.pending is not None))
             finally:
+                self.recap = None
                 driver.servo = self.policy_original_servo
                 self.policy_session = None
                 self.policy_block = None
@@ -516,6 +562,23 @@ def main() -> None:
             if self.policy_stop:
                 self._end_policy()
                 return
+            if self.recap is not None:
+                try:
+                    self.recap.confirm()
+                    if self.recap.mode != "model":
+                        if now - self.policy_heartbeat > args.stale_after:
+                            raise RuntimeError("manual heartbeat lost")
+                        if self.recap.mode == "human":
+                            if now - self.recap.last_hand_time > args.stale_after:
+                                raise RuntimeError("manual input expired")
+                            if self.policy_executed >= self.policy_max_steps and self.recap.pending is None:
+                                self.recap.emit("manual_limit")
+                                self._end_policy()
+                        return
+                except Exception as exc:
+                    self._reply_policy(self.policy_sequence, kind="error", error=str(exc))
+                    self._end_policy()
+                    return
             if self.policy_block is None:
                 if now >= self.policy_idle_deadline:
                     self._end_policy()
@@ -595,6 +658,10 @@ def main() -> None:
                         f"({tracking_err * 1000:.1f} mm > {policy_max_tracking_error_m * 1000:.1f} mm; "
                         f"target={np.round(action[:3], 4).tolist()}, actual={np.round(actual[:3], 4).tolist()})"
                     )
+                if self.recap is not None:
+                    if self.recap.pending is not None:
+                        raise RuntimeError("preceding waypoint unconfirmed")
+                    observation = self.recap.observe(actual)
                 dispatch = time.monotonic()
                 if dispatch - self.policy_due > policy_period:
                     raise RuntimeError("Policy backend missed a servo deadline")
@@ -615,6 +682,9 @@ def main() -> None:
                         capture_to_dispatch_ms=(dispatch - self.policy_capture) * 1000, **self.policy_start_event,
                     )
                     self.policy_start_event = None
+                if self.recap is not None:
+                    self.recap.dispatched(observation, dispatch, self.policy_sequence,
+                                          self.policy_offset + self.policy_index, stamp)
                 self.policy_index += 1
                 self.policy_executed += 1
                 self.policy_due = dispatch + policy_period

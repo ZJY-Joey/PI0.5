@@ -54,7 +54,21 @@ class GelloDriver(BaseDriver):
         model.verify(actual_joints, self._rtde_receive.getActualTCPPose())
         self._gello_kinematics = model
 
-    def send_gello_delta(self, delta, dt, *, settling=False):
+    def rebase_gello(self):
+        """Rebase a previously calibrated leader at the stopped current pose, without homing."""
+        if self._gello_kinematics is None:
+            raise RuntimeError("GELLO was not calibrated at initialization")
+        receiver = self._rtde_receive
+        joints = np.asarray(receiver.getActualQ(), dtype=float)
+        velocity = np.asarray(receiver.getActualQd(), dtype=float)
+        if (joints.shape != (6,) or velocity.shape != (6,) or not np.isfinite([joints, velocity]).all()
+                or np.max(np.abs(velocity)) > 0.01):
+            raise RuntimeError("cannot rebase GELLO while moving or without valid joints")
+        self._gello_kinematics.verify(joints, receiver.getActualTCPPose())
+        self.gello_commanded_joints = joints.tolist()
+        self.gello_remaining_delta.fill(0)
+
+    def send_gello_delta(self, delta, dt, *, settling=False, workspace=None):
         """Advance the RTDE setpoint once while bounding its lead over measured joints."""
         current = np.asarray(self._rtde_receive.getActualQ(), dtype=float)
         delta = np.asarray(delta, dtype=float)
@@ -108,6 +122,8 @@ class GelloDriver(BaseDriver):
         pose = self._gello_kinematics.pose(joints)
         if pose.shape != (6,) or not np.isfinite(pose).all():
             raise RuntimeError("UR forward kinematics unavailable")
+        if workspace is not None and (np.any(pose[:3] < workspace[:, 0]) or np.any(pose[:3] > workspace[:, 1])):
+            raise RuntimeError("GELLO target outside requested workspace")
         floor = self.downward_guard_status()["minimum_allowed_tcp_z_m"]
         if floor is not None and pose[2] < floor:
             raise RuntimeError("GELLO target below configured TCP floor")
