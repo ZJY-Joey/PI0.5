@@ -9,11 +9,17 @@ import json
 import os
 from pathlib import Path
 import queue
+import sys
 import threading
 import time
 import uuid
 
 import numpy as np
+
+if __package__:
+    from . import recap_excel
+else:  # Standalone offline review via python recap_record.py <pending trial>.
+    import recap_excel
 
 CAPTURE_MOUNT = Path("/media/changan/RTL9210C")
 TEMPLATE = Path(__file__).resolve().parents[2] / "ur10e_recap/record_template.json"
@@ -355,6 +361,14 @@ class Trial:
             "first_failure_frame": self.first_failure,
         }
         write_json(self.folder / "outcome.json", self.outcome)
+        self.refresh_report()
+
+    def refresh_report(self):
+        # Never touch Excel during control, or let a report failure invalidate the raw recording.
+        try:
+            recap_excel.rebuild(self.root, self.meta.get("data_origin", "real"))
+        except Exception as exc:
+            print(f"回合已保存，Excel 更新失败，可从 {self.root} 重建。{exc}", file=sys.stderr)
 
     def review(self, success, *, approve=False, failure="", reviewer=None):
         result = self.outcome
@@ -378,6 +392,7 @@ class Trial:
         dest.parent.mkdir(parents=True, exist_ok=True)
         self.folder.rename(dest)
         self.folder = dest
+        self.refresh_report()
 
     def prompt_review(self):
         print(

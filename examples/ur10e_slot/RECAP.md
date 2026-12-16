@@ -72,7 +72,25 @@ slot=./examples/ur10e_slot/start_tmux.sh
 
 每轮最多一次接管。人工阶段结束后不自动交还模型，下一轮重新确认。接管后人工动作同样计入步数。串口异常、控制器错误、心跳过期或反馈缺失会停止该轮并标记待检查。未收到暂停确认时不会启用人工控制。没有接管也能正常记录成功和失败。
 
-## 3. 标注和训练
+## 3. 自动汇总 Excel
+
+开启 `--recap` 后，录制结束、现场判分、离线补审都会在录制根目录自动更新 `RECAP实验记录.xlsx`。无需额外安装 Excel 或 Python 包。每次根据 `pending/` 和 `reviewed/` 的已落盘回合重建。每个回合 ID 只占一行，同名权重按完整 SHA-256 分组。表格写入在本轮控制结束后进行。
+
+| 工作表 | 内容 |
+|---|---|
+| 每次实验记录 | 按时间倒序列出模型、摆位、划分、判分、失败原因、耗时、人工帧数及复核状态。点击全局和腕部视频或原始目录可回看。整批迁移时保留表格和两个子目录的相对位置 |
+| 模型效果统计 | 合并 train 和 val 的有效回合，分别计算自主成功率和接管率。接管后成功率以接管回合数为分母，无接管时留空。待复核和控制异常单列，不计入分母。不同摆位分布可能影响对比 |
+| RECAP 数据库存 | 按 train、val 和首次问题汇总。最终失败指自主和接管后均未成功。真机 train 内经批准且人工段至少 50 帧的回合计为训练候选，导入时仍须通过数据校验 |
+
+Excel 用于查看。手工改表不会回写标签，下次更新会覆盖表内编辑。已打开的表格需重新打开才能看到新结果。若写表失败，终端会提示，原始回合和上一版表格仍保留。下一次保存会重试，缺少判分文件的录制中回合会等到落盘再纳入。也可以随时手动重建。
+
+```bash
+python3 examples/ur10e_capture/ur_capture/recap_excel.py /media/changan/RTL9210C/pi_recording/training_raw/recap
+```
+
+MuJoCo 在演练目录单独生成 `MuJoCo演练记录.xlsx`。手动重建时传入实际演练目录并加 `--mujoco`。仿真演练不进入真机表或训练候选。
+
+## 4. 标注和训练
 
 1. 结束后输入 `y` 或 `n` 标本轮最终结果。发生接管后即使最终完成，也只算辅助成功。按提示填首次问题，例如空抓、偏航、碰沿、掉落或倾倒。
 2. 人工段只有明确批准后才记为可用纠偏正例。连续人工动作不足 50 帧时只能保留原始记录。短段不补帧，不跨控制来源拼接。等待匹配扳机的时间不填伪造动作。
@@ -90,13 +108,13 @@ export RECORDINGS="/media/changan/RTL9210C/pi_recording/training_raw/recap/revie
 python -m openpi.training.recap.prepare "$RECORDINGS" "$RECAP_REAL"
 ```
 
-## 4. 离线回归
+## 5. 离线回归
 
 在 OpenPI 测试环境中执行。测试用模拟相机、模拟控制器、模拟 ROS 回调和临时目录，不加载现场控制设备。
 
 ```bash
 export PYTHONPATH="$PWD/examples/ur10e_capture:$PWD/src:$PWD/packages/openpi-client/src:$PWD:${PYTHONPATH:-}"
-python -m unittest -v examples.ur10e_recap.test_capture examples.ur10e_recap.test_backend examples.ur10e_recap.test_pipeline
+python -m unittest -v examples.ur10e_recap.test_capture examples.ur10e_recap.test_excel examples.ur10e_recap.test_backend examples.ur10e_recap.test_pipeline
 ```
 
 尚需在实际工作站验证 GELLO 串口、控制器回读时延、视频编码负载和 30 Hz 连续性。实际控制信号与模型输出存在延迟，优先核对录像、回读和接管标记是否一致。
