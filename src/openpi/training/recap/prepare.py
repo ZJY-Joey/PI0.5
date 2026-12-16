@@ -69,7 +69,7 @@ def camera(folder, frames, camera_id, t, max_lag_ms, dest):
     return captured[index]
 
 
-def convert(folder, cache, max_lag_ms):
+def recording_info(folder):
     meta = read_json(folder / "meta.json")
     require(
         meta.get("data_origin", "real") == "real" and meta.get("train_allowed", True) is True,
@@ -86,13 +86,12 @@ def convert(folder, cache, max_lag_ms):
         "wrong frame or units",
     )
     require(meta["model_id"] and re.fullmatch("[0-9a-f]{64}", meta["model_sha256"]), "missing policy identity")
-    require(
-        result["valid_for_comparison"] is True and not result["control_error"] and result["reviewer"],
-        f"{trial}: invalid, unreviewed or controller error",
-    )
-    success = result["autonomous_success"]
-    assisted = result["assisted_success"]
-    require(type(success) is bool and type(assisted) is bool and result["terminal_reason"], "missing outcome")
+    return meta, result
+
+
+def check_signals(folder, cache, max_lag_ms, meta, result):
+    """Decode and align signals without granting a comparison label or any training approval."""
+    trial = meta["trial_id"]
     actions = table(folder / "applied.csv", trial)
     t = timestamps(actions, "timestamp_ns")
     require(int(meta["start_ns"]) <= t[0] and t[-1] <= int(result["end_ns"]), "commands outside episode")
@@ -107,9 +106,7 @@ def convert(folder, cache, max_lag_ms):
         len(t) >= HORIZON and np.all((intervals >= 15_000_000) & (intervals <= 55_000_000)),
         f"{trial}: expected a continuous 30Hz segment for each control source",
     )
-    require(
-        not human[0] and (not success or not human.any()) and (not assisted or human.any()), "invalid takeover outcome"
-    )
+    require(not human[0], "expected an autonomous start")
     interventions = int(np.count_nonzero(human[1:] & ~human[:-1]))
     require(result["interventions"] == interventions, "takeover count disagrees with applied actions")
     telemetry = table(folder / "telemetry.csv", trial)
@@ -132,6 +129,21 @@ def convert(folder, cache, max_lag_ms):
         timestamp_ns=t,
         capture_ns=np.stack(capture, axis=1),
     )
+    return t, human, interventions
+
+
+def convert(folder, cache, max_lag_ms):
+    meta, result = recording_info(folder)
+    trial = meta["trial_id"]
+    require(
+        result["valid_for_comparison"] is True and not result["control_error"] and result["reviewer"],
+        f"{trial}: invalid, unreviewed or controller error",
+    )
+    success = result["autonomous_success"]
+    assisted = result["assisted_success"]
+    require(type(success) is bool and type(assisted) is bool and result["terminal_reason"], "missing outcome")
+    t, human, interventions = check_signals(folder, cache, max_lag_ms, meta, result)
+    require((not success or not human.any()) and (not assisted or human.any()), "invalid takeover outcome")
     return {
         "name": trial,
         "kind": "rollout",

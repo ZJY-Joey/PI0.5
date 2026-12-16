@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>黄块 V4 · 真机摆位卡</title>
+<style>
+*{box-sizing:border-box} body{margin:0;background:#eff3f6;color:#19334a;font:15px/1.6 system-ui,"Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1120px;margin:22px auto;padding:0 18px} h1,h2,h3,p{margin:0}h1{font-size:27px}h2{font-size:23px}small,.muted{color:#4a6578}button{font:inherit;color:inherit;border:1px solid #bbcbd7;background:white;border-radius:8px;padding:7px 13px;cursor:pointer}button:hover{background:#eef7fd}button:disabled{opacity:.4}
+.top,.row{display:flex;align-items:center;justify-content:space-between;gap:12px}.stage{margin:14px 0;display:grid;grid-template-columns:40% 1fr;gap:25px;background:white;border:1px solid #dce6ed;padding:18px;border-radius:16px}
+aside{background:#f1f6fa;display:flex;align-items:center;justify-content:center;border-radius:10px}svg{display:block;width:100%;max-height:445px}
+.panel{align-self:center}.metric{padding:12px 14px;border-radius:9px;margin:12px 0;border-left:5px solid #edb829;background:#fffaeb}.tray{background:#edf6f6;border-color:#237875}
+.metric strong{font-size:22px}#rule{margin:13px 0 15px;min-height:52px}.pill{font-weight:bold;border-radius:6px;background:#eaf2ff;color:#1f5187;padding:3px 9px}
+.next{background:#183d61;color:white;border:none}.next:hover{background:#31597a}
+.note{padding:12px 0} .note p{margin:5px 0} .sheets{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+section{padding:15px 17px;border-radius:12px;background:white;border:1px solid #dce6ed}
+table{width:100%;border-collapse:collapse;margin:9px 0;font-size:14px;text-align:left;white-space:nowrap}
+th,td{padding:6px 7px}th{background:#254966;color:white}td{border-bottom:1px solid #e5ebf0}
+tbody tr{cursor:pointer}tbody tr:hover,tr.active{background:#e5f3f1}td:first-child{font-weight:700}
+.printonly{display:none}.key{font-weight:bold;color:#1d5e74}#pos{font-weight:bold}
+@media(max-width:930px){.sheets,.stage{grid-template-columns:1fr}aside svg{max-height:320px}.top{flex-wrap:wrap}.stage{gap:10px}section{overflow:auto}table{font-size:13px}}
+@page{size:A4 portrait;margin:13mm}
+@media print{
+ body{background:white;color:#16334c;font-size:10pt;print-color-adjust:exact;-webkit-print-color-adjust:exact}main{margin:0;padding:0}.screen,.stage,.note,.top{display:none}.sheets{display:block}section{border:0;padding:0;break-inside:avoid}section+section{break-before:page}
+ .printonly{display:block}td.printonly,th.printonly{display:table-cell}
+ h3{font-size:15pt;margin:1mm 0}table{font-size:10pt}td{height:17mm;padding:0 4px}th{padding:5px 4px}tbody tr.active{background:transparent}p{margin:2mm 0}td svg{height:16mm;width:23mm}
+}
+</style>
+<main>
+<header class="top"><div><h1>黄块 V4 真机摆位卡</h1><div class="muted">20 个摆位，30 次尝试。图卡仅指导手工摆放，不连接机器人。</div></div><button onclick="window.print()">打印两页清单</button></header>
+<div class="stage">
+<aside id="map"></aside>
+<div class="panel">
+<div class="row"><span id="pos"></span><span class="pill" id="mode"></span></div>
+<h2 id="name"></h2>
+<div class="metric"><div>黄块中心相对基准 B0 的位移 · 长边朝向</div><strong id="block"></strong></div>
+<div class="metric tray"><div>槽盒中心相对基准 T0 的位移 · 相对转角</div><strong id="tray"></strong></div>
+<p id="rule"></p>
+<div class="row"><button id="prev">上一轮</button><span id="count"></span><button class="next" id="next">下一轮</button></div>
+<small>可用左右方向键。点击下表可切换摆位。模型和划分需在启动器中切换。</small>
+</div>
+</div>
+<div class="note" id="axes"></div>
+<div class="sheets" id="tables"></div>
+<div class="note">
+<p><b>判分</b>　完全插入第一格，松爪后直立稳定且撤离未带走，才记成功。首次接管后完成只记辅助成功。故障或无法判定时留待复核。</p>
+<p><b>记录</b>　启动时加 --recap，按 F 只标记问题。H 请求暂停，等待确认后再决定是否接管。空格结束，Q 在回合后菜单退出并触发验收。</p>
+<p><b>验证范围</b>　20 个摆位均通过 V4 MuJoCo 专家固定抓取条件下的可行性测试。模型在这些摆位的实际成功率尚未测量。现场以已核实的标定和可用区域为准。</p>
+</div>
+</main>
+<script>
+const cases=[
+  ["S01",0,0,90,0,0,0,"中央基准"],
+  ["S02",-120,0,90,0,0,0,"黄块向 −X"],
+  ["S03",120,0,90,0,0,0,"黄块向 +X"],
+  ["S04",0,-60,90,0,0,0,"黄块靠近槽盒"],
+  ["S05",0,100,90,0,0,0,"黄块远离槽盒"],
+  ["S06",0,0,45,0,0,0,"黄块转向 45°"],
+  ["S07",0,0,135,0,0,0,"黄块转向 135°"],
+  ["S08",0,0,90,60,0,0,"只平移槽盒"],
+  ["S09",-40,40,90,0,0,-8,"验证，槽盒旋转"],
+  ["S10",160,80,30,-60,40,8,"验证，位置和角度同时变化"],
+  ["C01",-80,40,60,0,0,0,"观察抓取偏差"],
+  ["C02",80,40,120,0,0,0,"观察抓取偏差"],
+  ["C03",-160,0,30,0,0,0,"观察偏航"],
+  ["C04",160,0,150,0,0,0,"观察偏航"],
+  ["C05",0,40,90,-60,0,0,"观察槽口跟随"],
+  ["C06",0,40,90,60,0,0,"观察槽口跟随"],
+  ["C07",40,40,90,0,-60,-8,"观察纵向偏差"],
+  ["C08",40,40,90,0,60,8,"观察纵向偏差"],
+  ["C09",-80,80,45,40,-40,6,"观察搬运与对齐"],
+  ["C10",80,80,135,-40,40,-6,"观察搬运与对齐"]
+];
+const groups=[
+ [0,4,"M4"],[0,8,"S4"],[4,8,"M4"],[8,9,"M4"],[8,10,"S4"],[9,10,"M4"],[10,20,"选定模型"]
+];
+const rounds=groups.flatMap(([a,b,m])=>cases.slice(a,b).map(c=>[c,m]));
+const $=s=>document.getElementById(s);
+const sign=v=>v>0?'+'+v:String(v);
+const split=i=>i===8||i===9?'val':'train';
+const axes='<p><b>先标两个基准点。</b> B0 是常用黄块中心，T0 是槽盒原始中心。V4 参考值分别为基座坐标 (−700, +220) 和 (−700.1, −51.4) mm，槽盒原始角约 −0.97°。先核对现场标定。图中虚线为原位，青绿色为第一格。</p><p><b>读数方法。</b> 位移均为毫米，每次从基准重新量。黄块沿基座 X/Y，槽盒先沿原盒 X/Y 平移，再绕中心旋转。俯视正角为逆时针。黄块长边平行 X 为 0°，平行 Y 为 90°。图中 +X 向右，+Y 向上。屏幕大图每小格 40 mm。</p>';
+$('axes').innerHTML=axes;
+function diagram(c,mini=false){
+ const [,x,y,a,u,v,b]=c, rad=-.016986086917922517;
+ let tx=-.11+u*Math.cos(rad)-v*Math.sin(rad), ty=271.37-u*Math.sin(rad)-v*Math.cos(rad);
+ let s='<svg viewBox="-243 -156 486 624" xmlns="http://www.w3.org/2000/svg" aria-label="黄块和槽盒俯视摆放示意">';
+ if(!mini){
+ for(let t=-5;t<=5;t++)s+='<path d="M'+t*40+' -120v560" stroke="#d8e5ed"/>';
+ for(let t=-3;t<=11;t++)s+='<path d="M-200 '+t*40+'h400" stroke="#d8e5ed"/>';
+ s+='<path d="M-220 0h450l-10 -6m10 6l-10 6M0 440v-580l-6 10m6 -10l6 10" stroke="#7991a0" stroke-width="2" fill="none"/><g fill="#39586d" font-size="19" font-weight="bold"><text x="199" y="-15">+X</text><text x="11" y="-126">+Y</text></g>';
+ }
+ s+='<g stroke="#6e8797" stroke-width="2.5" fill="none" stroke-dasharray="6 5"><rect x="-12.15" y="-14.85" width="24.3" height="29.7"/><rect x="-73" y="183.37" width="146" height="176" transform="rotate(.973 0 271.37)"/></g>';
+ s+='<g transform="translate('+tx+' '+ty+') rotate('+(.973-b)+')" stroke="#266466" stroke-width="3.6"><rect x="-71.2" y="-86.2" width="142.4" height="172.4" fill="#e5f4f3"/><rect x="-71.2" y="-86.2" width="35.6" height="43.1" fill="#237875"/><path d="M-35.6 -86.2v172.4 M0 -86.2v172.4 M35.6 -86.2v172.4 M-71.2 -43.1h142.4 M-71.2 0h142.4 M-71.2 43.1h142.4"/><text x="-53.4" y="-57" text-anchor="middle" font-size="25" fill="white" stroke="none">1</text></g>';
+ s+='<g transform="translate('+x+' '+(-y)+') rotate('+(-a)+')"><rect x="-14.85" y="-12.15" width="29.7" height="24.3" rx="2" fill="#ffc938" stroke="#956814" stroke-width="2"/><path d="M-11 0h22" stroke="#684412" stroke-width="3"/></g>';
+ return s+'</svg>';
+}
+function metric(x,y,a){return 'X '+sign(x)+'　Y '+sign(y)+'　'+a+'°'}
+let current=0;
+function show(n){
+ current=Math.max(0,Math.min(29,n));
+ let [c,m]=rounds[current],i=cases.indexOf(c),[id,x,y,a,u,v,b,tag]=c;
+ $('map').innerHTML=diagram(c); $('block').textContent=metric(x,y,a); $('tray').textContent=metric(u,v,sign(b));
+ $('name').textContent=id+'　'+tag; $('pos').textContent=m+'　--split '+split(i);
+ $('mode').textContent=i<10?'自主对照':'允许接管';
+ $('rule').textContent=i<10?'按照片复位，与另一模型使用相同条件。不给人工帮助。出现异常可随时停止，记录原因。':'先让模型自主完成。偏差明确且你有把握时才接管。犹豫、反复搜索或对不准，纠偏批准选 N。';
+ $('count').textContent=(current+1)+' / 30'; $('prev').disabled=current===0; $('next').disabled=current===29;
+ document.querySelectorAll('tbody tr').forEach(tr=>tr.classList.toggle('active',tr.dataset.id===id));
+}
+for(let group=0;group<2;group++){
+ const el=document.createElement('section');
+ el.innerHTML='<h3>'+(group?'第二阶段　10 次条件接管':'第一阶段　20 次自主对照')+'</h3><div class="printonly">'+axes+'</div><p>'+(group?'选定模型每个摆位一次，均为 train。只有确需帮助时才接管。':'M4 = mix/4000，S4 = sim/4000。每个位置各测一次。S09、S10 用 val，其余用 train。')+'</p><table><thead><tr><th class="printonly">俯视图</th><th>摆位</th><th>黄块 ΔX / ΔY / 角度</th><th>槽盒 ΔX / ΔY / Δ角</th><th>'+(group?'回合':'M4 / S4 轮次')+'</th></tr></thead><tbody></tbody></table>';
+ for(const c of cases.slice(group*10,group*10+10)){
+ const [id,x,y,a,u,v,b]=c, tr=document.createElement('tr'),rr=rounds.flatMap(([item],i)=>item===c?[i]:[]);
+ tr.dataset.id=id;
+ tr.innerHTML='<td class="printonly">'+diagram(c,true)+'</td><td>'+id+'</td><td>'+sign(x)+' / '+sign(y)+' / '+a+'°</td><td>'+sign(u)+' / '+sign(v)+' / '+sign(b)+'°</td><td>'+rr.sort((a,b)=>rounds[a][1].localeCompare(rounds[b][1])).map(i=>i+1).join(' / ')+'</td>';
+ tr.onclick=()=>{show(rr.find(i=>rounds[i][1]===rounds[current][1])??Math.min(...rr));window.scrollTo(0,0)};
+ el.querySelector('tbody').appendChild(tr)
+ }
+ const footer=document.createElement('p');footer.className='printonly';
+ footer.textContent=group?'先观察自主表现。确认偏差且有把握时再接管。有犹豫、反复试探或对不准，纠偏批准选 N。结束后选 Q，查看 audit/latest.txt。':'两模型沿用相同摆位和时限。首次问题按 F 标记，空格结束。若必须接管，记录为接管，不算自主成功。S09、S10 重启时加 --split val。';
+ el.appendChild(footer);
+ $('tables').appendChild(el);
+}
+$('prev').onclick=()=>show(current-1);$('next').onclick=()=>show(current+1);
+document.addEventListener('keydown',e=>{if(e.key==='ArrowRight')show(current+1);if(e.key==='ArrowLeft')show(current-1)});
+show(0);
+</script>
+</html>

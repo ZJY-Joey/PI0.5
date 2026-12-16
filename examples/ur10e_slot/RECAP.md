@@ -90,6 +90,8 @@ python3 examples/ur10e_capture/ur_capture/recap_excel.py /media/changan/RTL9210C
 
 MuJoCo 在演练目录单独生成 `MuJoCo演练记录.xlsx`。手动重建时传入实际演练目录并加 `--mujoco`。仿真演练不进入真机表或训练候选。
 
+开启 `--recap` 后，即使没有人工接管也会保存本轮录像与日志。先按空格结束或等正常到达步数上限，再判分，选 Q 可退出并后台验收。报告位于录制根目录的 `audit/latest.txt` 和 `audit/latest.json`。详见[退出验收说明](../ur10e_recap/FIELD_CHECK.md)和[30 轮摆位图卡](../ur10e_recap/field_cards.html)。
+
 ## 4. 标注和训练
 
 1. 结束后输入 `y` 或 `n` 标本轮最终结果。发生接管后即使最终完成，也只算辅助成功。按提示填首次问题，例如空抓、偏航、碰沿、掉落或倾倒。

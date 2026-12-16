@@ -409,7 +409,8 @@ class Trial:
         if self.outcome["interventions"] and self.outcome["human_steps"] < 50:
             print("本次人工段不足 50 帧，保留原始记录，不生成纠偏训练窗口。")
         elif self.outcome["interventions"]:
-            approve = input("已复核人工纠偏段，可作正例？[y/N] ").strip().lower() == "y"
+            print("人工段若有明显犹豫、反复试探或对不准，直接回车。会保留回合结果，不用这段动作训练。")
+            approve = input("已复核整段人工纠偏，可作正例？[y/N] ").strip().lower() == "y"
         self.review(outcome == "y", approve=approve, failure=failure)
         print("已归档", self.folder)
 

@@ -225,6 +225,46 @@ class TestPipeline(unittest.TestCase):
             assert any("摆位冲突" in message for message in report["blockers"])
             assert not (folder / "cache").exists()
 
+    def test_incremental_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pending, reviewed = root / "pending", root / "reviewed"
+            recording(reviewed, 1, "train", success=True)
+            recording(pending, 2, "val", assisted=True)
+            unlabeled = pending / "trial_2" / "outcome.json"
+            outcome = read_json(unlabeled)
+            unlabeled.write_text(
+                json.dumps(
+                    {
+                        **outcome,
+                        "assisted_success": None,
+                        "autonomous_success": None,
+                        "reviewer": None,
+                        "valid_for_comparison": False,
+                        "corrections_approved": False,
+                    }
+                )
+            )
+            first = audit.incremental(root)
+            assert len(first["reviewed"]) == 1
+            assert first["pending_ok"][0]["human_steps"] == 57
+            assert not read_json(unlabeled)["valid_for_comparison"]
+            assert first["coverage"]["val"]["episodes"] == 0
+            with mock.patch.object(prepare, "check_signals", side_effect=AssertionError("unexpected decode")):
+                assert len(audit.incremental(root)["reused"]) == 2
+            unlabeled.write_text(json.dumps(outcome))
+            unlabeled.parent.rename(reviewed / "trial_2")
+            next_report = audit.incremental(root)
+            assert next_report["reused"] == ["reviewed/trial_1"]
+            assert next_report["coverage"]["val"]["episodes"] == 1
+            assert not next_report["pending"]
+            assert len(audit.incremental(root, max_lag_ms=70)["reused"]) == 0
+            video = reviewed / "trial_1" / "wrist.mp4"
+            video.write_bytes(b"broken")
+            assert "trial_1" in audit.incremental(root)["rejected"]
+            assert "trial_1" in audit.incremental(root)["rejected"]
+            assert not audit.audit(root)["reused"]
+
     def test_ambiguous_pairs(self):
         row = {
             "case": "S01",

@@ -75,6 +75,7 @@ resolve_defaults() {
         "PI05_RTC_VERSION=$rtc_version" "PI05_RTC_DENOISE_STEPS=${PI05_RTC_DENOISE_STEPS:-10}"
         "PI05_SLOT_TMUX_SESSION=$session" "ROBOT_IP=$robot_ip" "PI05_PROMPT=$prompt" "PI05_MAX_STEPS=$max_steps"
         "PI05_RECAP_DIR=$record_dir" "PI05_RECAP_SPLIT=$split" "PI05_GELLO_PORT=$leader"
+        "PI05_AUDIT_PYTHON=${PI05_AUDIT_PYTHON:-}"
         "PI05_V4_ROOT=$v4_checkpoint_root" "PI05_V5_ROOT=$v5_checkpoint_root"
         "TELEOP_ROOT=${TELEOP_ROOT:-$HOME/code/teleopration-gello}"
         "PI05_CONDA_SH=${PI05_CONDA_SH:-$HOME/miniforge3/etc/profile.d/conda.sh}"
@@ -223,6 +224,12 @@ if [[ ${1:-} == --quit ]]; then
     fi
     if tmux has-session -t "=$target_session" 2>/dev/null; then
         stop_ur_dashboard
+        # Get the actual session directory, even for --quit from a fresh terminal. Never wait for video decoding.
+        audit_root="$(tmux show-option -qv -t "=$target_session:" @slot_recap_dir 2>/dev/null || true)"
+        if [[ -n "$audit_root" ]]; then
+            python3 "$repo/examples/ur10e_recap/exit_audit.py" --exit "$audit_root" ||
+                echo '后台验收未启动，原始数据仍可离线验收。' >&2
+        fi
         tmux kill-session -t "=$target_session"
     fi
     exit 0

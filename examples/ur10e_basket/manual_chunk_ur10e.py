@@ -1795,7 +1795,8 @@ def run_robot(args):
                         "请选择下一步操作：\n"
                         "  r  回位（reset）后按 Enter 继续下发\n"
                         "  s  切换当前目录权重（switch）并重载模型与本窗格\n"
-                        "  q  退出（quit：发 UR Dashboard stop 并关闭会话）",
+                        "  q  退出（发 UR Dashboard stop 并关闭会话）"
+                        + ("，后台验收录制数据，结果见 audit/latest.txt" if args.recap else ""),
                         flush=True,
                     )
                     print("请选择 [r/s/q]：", end="", flush=True)

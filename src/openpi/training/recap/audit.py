@@ -2,6 +2,7 @@
 
 import argparse
 from collections import defaultdict
+import fcntl
 import hashlib
 import itertools
 import json
@@ -115,20 +116,53 @@ def paired(rows):
     return reports
 
 
-def audit(root, *, limit=900, max_lag_ms=80):
+def fingerprint(folder, max_lag_ms):
+    """Fast local change detector. A full pre-training audit always re-reads the actual contents."""
+    signature = [1, max_lag_ms, folder.parent.name, folder.name]
+    for name in ("meta.json", "outcome.json", "frames.csv", "applied.csv", "telemetry.csv", "base.mp4", "wrist.mp4"):
+        stat = (folder / name).stat()
+        signature.append((stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return hashlib.sha256(json.dumps(signature).encode()).hexdigest()
+
+
+def inspect_pending(folder, scratch, max_lag_ms):
+    meta, result = prepare.recording_info(folder)
+    require(not result.get("control_error"), f"仅诊断 {result.get('control_error')}")
+    t, human, _ = prepare.check_signals(folder, scratch, max_lag_ms, meta, result)
+    return {"name": folder.name, "length": len(t), "human_steps": int(human.sum())}
+
+
+def audit(root, *, limit=900, max_lag_ms=80, previous=None):
     require(limit >= HORIZON and 0 < max_lag_ms < float("inf"), "无效时限或滞后参数")
     base = Path(root).resolve(strict=True)
     reviewed = base if base.name == "reviewed" else base / "reviewed"
     require(reviewed.is_dir(), "请指定包含 reviewed/ 的录制根目录或 reviewed/ 本身")
     pending = reviewed.parent / "pending"
-    rows, rejected = [], {}
-    for folder in sorted(reviewed.iterdir()):
-        if folder.is_dir():
-            with tempfile.TemporaryDirectory(prefix="recap-audit-") as scratch:
-                try:
-                    rows.append(inspect_trial(folder, Path(scratch), max_lag_ms))
-                except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
-                    rejected[folder.name] = f"{type(exc).__name__} {exc}"
+    rows, rejected, pending_ok, pending_failed = [], {}, [], {}
+    reused = []
+    for parent, inspect, passed, failed in (
+        (reviewed, inspect_trial, rows, rejected),
+        (pending, inspect_pending, pending_ok, pending_failed),
+    ):
+        if not parent.exists():
+            continue
+        for folder in sorted(parent.iterdir()):
+            if not folder.is_dir():
+                continue
+            try:
+                require(not folder.is_symlink(), "不跟随回合目录软链接")
+                require((folder / "outcome.json").is_file(), "回合尚未写完或缺少 outcome.json")
+                key = fingerprint(folder, max_lag_ms)
+                if previous is not None and key in previous:
+                    passed.append(previous[key])
+                    reused.append(f"{parent.name}/{folder.name}")
+                    continue
+                with tempfile.TemporaryDirectory(prefix="recap-audit-") as scratch:
+                    result = inspect(folder, Path(scratch), max_lag_ms)
+                require(key == fingerprint(folder, max_lag_ms), "验收期间文件已变化，请重试")
+                passed.append({**result, "fingerprint": key})
+            except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
+                failed[folder.name] = f"{type(exc).__name__} {exc}"
     blockers, warnings = [], []
     if rejected:
         blockers.append("存在不能完整导入的回合，详见逐条结果")
@@ -187,6 +221,9 @@ def audit(root, *, limit=900, max_lag_ms=80):
         "max_lag_ms": max_lag_ms,
         "pending": sorted(p.name for p in pending.iterdir() if p.is_dir()) if pending.is_dir() else [],
         "reviewed": rows,
+        "pending_ok": pending_ok,
+        "pending_failed": pending_failed,
+        "reused": reused,
         "rejected": rejected,
         "coverage": coverage,
         "models": models,
@@ -194,6 +231,30 @@ def audit(root, *, limit=900, max_lag_ms=80):
         "blockers": blockers,
         "warnings": warnings,
     }
+
+
+def incremental(root, *, limit=900, max_lag_ms=80):
+    """Serialize simultaneous exits. Never use the cache for a full check, or advance a pending label."""
+    base = Path(root).resolve(strict=True)
+    if base.name == "reviewed":
+        base = base.parent
+    require((base / "reviewed").is_dir(), "请指定含 reviewed 的录制根目录")
+    reports = base / "audit"
+    reports.mkdir(exist_ok=True)
+    path = reports / "latest.json"
+    with (reports / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            last = read_json(path)
+            cache = {row["fingerprint"]: row for key in ("reviewed", "pending_ok") for row in last[key]}
+        except (FileNotFoundError, ValueError, KeyError, TypeError):
+            cache = {}
+        report = audit(base, limit=limit, max_lag_ms=max_lag_ms, previous=cache)
+        with tempfile.TemporaryDirectory(dir=reports) as tmp:
+            staged = Path(tmp) / "report.json"
+            staged.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+            staged.replace(path)
+    return report
 
 
 def main():
@@ -205,13 +266,23 @@ def main():
     parser.add_argument("--max-lag-ms", type=float, default=80)
     parser.add_argument("--json", type=Path, help="另存为新的报告文件")
     parser.add_argument("--pretrain", action="store_true", help="存在整批训练阻断项时也返回非零退出码")
+    parser.add_argument("--incremental", action="store_true", help="复用未变动的通过记录，写入 audit/latest.json")
     args = parser.parse_args()
-    report = audit(args.root, limit=args.limit, max_lag_ms=args.max_lag_ms)
+    if args.incremental and args.pretrain:
+        parser.error("训练前请去掉 --incremental 做全量检查")
+    check = incremental if args.incremental else audit
+    report = check(args.root, limit=args.limit, max_lag_ms=args.max_lag_ms)
     if args.json:
         require(Path(report["root"]).parent not in args.json.resolve().parents, "请将报告存到录制根目录之外")
         with args.json.open("x", encoding="utf-8") as file:
             json.dump(report, file, ensure_ascii=False, indent=2, allow_nan=False)
     print(f"试导入通过 {len(report['reviewed'])}，未通过 {len(report['rejected'])}，待处理 {len(report['pending'])}")
+    if args.incremental:
+        print(f"复用 {len(report['reused'])} 条已通过记录。完整结果见录制目录的 audit/latest.json")
+    for trial, reason in report["pending_failed"].items():
+        print(f"待处理  {trial}  {reason}")
+    for item in report["pending_ok"]:
+        print(f"待人工判分  {item['name']}  信号通过，未批准训练")
     for row in report["reviewed"]:
         lag = row["max_camera_lag_ms"]
         print(
@@ -241,6 +312,8 @@ def main():
         print(f"训练前需处理  {message}")
     for message in report["warnings"]:
         print(f"需复核  {message}")
+    if args.incremental:
+        return int(bool(report["rejected"] or report["pending_failed"]))
     return int(bool(report["rejected"] or not report["reviewed"] or (args.pretrain and report["blockers"])))
 
 
