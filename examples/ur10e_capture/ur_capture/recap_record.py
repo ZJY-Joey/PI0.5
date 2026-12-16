@@ -15,6 +15,7 @@ import uuid
 
 import numpy as np
 
+CAPTURE_MOUNT = Path("/media/changan/RTL9210C")
 TEMPLATE = Path(__file__).resolve().parents[2] / "ur10e_recap/record_template.json"
 
 
@@ -182,6 +183,9 @@ class Trial:
             raise ValueError("需要摆位编号、数据划分和模型摘要")
         self.clock = clock
         self.root = Path(root).resolve()
+        # The drive may have been disconnected between trials in a long-lived tmux session.
+        if CAPTURE_MOUNT in self.root.parents and not CAPTURE_MOUNT.is_mount():
+            raise RuntimeError(f"采集盘 {CAPTURE_MOUNT} 未挂载，已取消本轮录制")
         self.id = datetime.now(timezone.utc).astimezone().strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:10]  # noqa: UP017
         self.folder = self.root / "pending" / self.id
         self.folder.mkdir(parents=True)

@@ -30,7 +30,7 @@ MUJOCO_GL=egl PYOPENGL_PLATFORM=egl OPENBLAS_NUM_THREADS=1 python examples/ur10e
 
 ```bash
 slot=./examples/ur10e_slot/start_tmux.sh
-"$slot" --name mix/4000 --check
+"$slot" --name mix/4000 --recap --check
 "$slot" --name sim/6000 --check
 "$slot" --name ft-mix6k/1500 --check
 "$slot" --name v5/pi05_ur10e_yellow_v5_joint/round1-joint/1000 --check
@@ -53,8 +53,12 @@ slot=./examples/ur10e_slot/start_tmux.sh
 "$slot" --name sim/6000
 
 # 或在独立的新会话中开启 RECAP 录制
-"$slot" --name mix/4000 --recap "$HOME/yellow-recap" --split train
+"$slot" --name mix/4000 --recap
 ```
+
+真机录制沿用 [capture-tmux.sh](../ur10e_capture/capture-tmux.sh) 的数据根目录 `/media/changan/RTL9210C/pi_recording`。在 `training_raw/recap/` 下分开存放待复核的 `pending/` 和已复核的 `reviewed/`，原来的 `training_raw/episode_*` 保持原样。启动前检查采集盘挂载和两个目录的写权限，每轮创建前再检查挂载。加 `--check` 可只查看解析出的路径，不创建目录或试写。
+
+需要自定义时，`--recap DIR` 直接指定录制目录，优先于环境变量 `PI05_RECAP_DIR`。设置该变量也会开启录制。只推理时请取消该变量并省略 `--recap`。
 
 录制开启时使用 RTC v2、默认黄块第一格任务和 900 步预算。可用 `--max-steps` 调整预算，用 `--gello-port` 指定非默认 USB 设备。先确认回位，填入摆位编号，确认后才执行本轮。用相同编号复测同一个摆位。验证摆位要另选，使用 `--split val`，与 train 采用同一个录制根目录。改变录制模式或数据划分时正常退出会话后重启。
 
@@ -75,14 +79,14 @@ slot=./examples/ur10e_slot/start_tmux.sh
 3. 暂不判分时保留在 `pending/<trial_id>`。主程中断或控制错误也在这里，故障回合不能批准。可先看 `base.mp4`、`wrist.mp4`、`events.jsonl`，再离线复核正常结束的回合。
 
 ```bash
-python examples/ur10e_capture/ur_capture/recap_record.py "$HOME/yellow-recap/pending/$TRIAL_ID"
+python examples/ur10e_capture/ur_capture/recap_record.py "/media/changan/RTL9210C/pi_recording/training_raw/recap/pending/$TRIAL_ID"
 ```
 
 4. 完成复核的回合进入 `reviewed/<trial_id>`。`meta.json` 保留模型和归一化 SHA-256、配置、摆位、RTC 和 TCP 偏移。`frames.csv` 记录相机帧及单调时钟。`telemetry.csv` 是实测状态，`applied.csv` 是模型坐标系下的控制器回读目标、控制来源、指令时间、回读时间和动作索引。`chunks.jsonl` 保留原始预测和 RTC 前缀。`events.jsonl` 记录标记、暂停、纠偏起止及未确认尾帧数。`outcome.json` 记录判分。未确认执行的预测不会写成训练动作。
 5. 导入前将 `RECORDINGS` 指向 `reviewed`，只使用已审核的训练和验证回合。导入端还会检查时间对齐及跨集合摆位泄漏。后续步骤见 [RECAP 与仿真联合训练](../ur10e_recap/README.md)。
 
 ```bash
-export RECORDINGS="$HOME/yellow-recap/reviewed"
+export RECORDINGS="/media/changan/RTL9210C/pi_recording/training_raw/recap/reviewed"
 python -m openpi.training.recap.prepare "$RECORDINGS" "$RECAP_REAL"
 ```
 

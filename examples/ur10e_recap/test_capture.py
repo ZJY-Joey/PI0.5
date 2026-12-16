@@ -16,6 +16,7 @@ import numpy as np
 import torch
 from ur_capture import recap_manual
 from ur_capture.recap_control import RecapControl
+from ur_capture.recap_record import CAPTURE_MOUNT
 from ur_capture.recap_record import PairFeed
 from ur_capture.recap_record import Trial
 from ur_capture.recap_record import validate_server
@@ -156,6 +157,38 @@ class Capture(unittest.TestCase):
             assert result.returncode
             (path / "sources.json").unlink()
             assert subprocess.run(command, env=env, check=False, capture_output=True).returncode
+
+    def test_recording_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_parent(root / "mix/4000", "v4_mix")
+            env = {**os.environ, "PI05_V4_ROOT": str(root)}
+            env.pop("PI05_RECAP_DIR", None)
+            cmd = ["bash", "examples/ur10e_slot/start_tmux.sh", "--name", "mix/4000", "--check"]
+
+            def check(*args):
+                result = subprocess.check_output([*cmd, *args], env=env, text=True)
+                return dict(line.split("=", 1) for line in result.splitlines())
+
+            capture = Path("examples/ur10e_capture/capture-tmux.sh").read_text()
+            data_root = CAPTURE_MOUNT / "pi_recording"
+            assert f"--data-root {data_root}'" in capture
+            assert check()["recap"] == "off"
+            assert check("--recap")["recap"] == str(data_root / "training_raw/recap")
+            assert check("--recap", "--split", "val")["split"] == "val"
+            env["PI05_RECAP_DIR"] = str(root / "env records")
+            assert check("--recap")["recap"] == env["PI05_RECAP_DIR"]
+            assert check("--recap", str(root / "custom records"))["recap"] == str(root / "custom records")
+            assert not (root / "custom records").exists()
+            assert not (root / "env records").exists()
+
+    def test_unmounted_between_trials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp).resolve() / "disconnected"
+            root = mount / "pi_recording/training_raw/recap"
+            with patch("ur_capture.recap_record.CAPTURE_MOUNT", mount), self.assertRaisesRegex(RuntimeError, "未挂载"):
+                Trial(root, "case", "train", {"model_sha256": "a" * 64}, PROMPT, np.zeros(6), np.array, 20, 900)
+            assert not mount.exists()
 
     def test_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:

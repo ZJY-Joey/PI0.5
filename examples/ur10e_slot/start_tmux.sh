@@ -31,6 +31,9 @@ if [[ -z ${PI05_WEIGHT_ROOT:-} && -z ${PI05_V4_ROOT:-} && ! -d $v4_checkpoint_ro
     v4_checkpoint_root='/media/zjy/Extreme SSD/暂时存放权重/黄块训练-v4/新环境重训'
 fi
 v5_checkpoint_root="${PI05_V5_ROOT:-$weights_root/黄块训练-v5}"
+# Same data root as ur10e_capture/capture-tmux.sh. Keep RECAP out of episode_*.
+capture_mount=/media/changan/RTL9210C
+default_record_dir="$capture_mount/pi_recording/training_raw/recap"
 record_dir="${PI05_RECAP_DIR:-}"
 leader="${PI05_GELLO_PORT:-}"
 split="${PI05_RECAP_SPLIT:-train}"
@@ -81,7 +84,7 @@ resolve_defaults() {
 
 usage() {
     cat <<EOF
-用法：$script [--check] [--recap DIR] [--split train|val] [--gello-port DEVICE] [--name DIRNAME] [--checkpoint DIR] [--config NAME] [--prompt TEXT] [--rtc-version v2|v1] [--max-steps N] [--detach] | --quit
+用法：$script [--check] [--recap [DIR]] [--split train|val] [--gello-port DEVICE] [--name DIRNAME] [--checkpoint DIR] [--config NAME] [--prompt TEXT] [--rtc-version v2|v1] [--max-steps N] [--detach] | --quit
 
 黄色方块插槽任务 OpenPI RTC 真机推理四窗格启动器（默认使用黄块训练-v3）：
   checkpoint:  $v3_checkpoint_root/$default_checkpoint_name（可用 --name 快速选择同目录权重）
@@ -92,14 +95,15 @@ usage() {
 
 --mujoco [--case M4|M8|S6] [--port 8768] [--output DIR] 纯仿真浏览器演练，必须放在首个参数
 --check 只验证权重和配置，不启动 tmux、相机或机器人
---recap DIR 启用录制。h 请求接管，GELLO 扳机匹配后按回车确认，空格结束，结束后复核标签。
+--recap [DIR] 启用录制，默认保存到 $default_record_dir，可用 PI05_RECAP_DIR 覆盖。
+h 请求接管，GELLO 扳机匹配后按回车确认，空格结束，结束后复核标签。
 V4 根目录 $v4_checkpoint_root
 V5 根目录 $v5_checkpoint_root
 
 示例：
   $script --name sim/6000 --check
-  $script --name ft-mix6k/1500 --recap ~/yellow-records --split train
-  $script --name v5/pi05_ur10e_yellow_v5_joint/round1-joint/1000 --recap ~/yellow-records
+  $script --name ft-mix6k/1500 --recap --split train
+  $script --name v5/pi05_ur10e_yellow_v5_joint/round1-joint/1000 --recap
 
   # 默认启动黄块 V3 sim 8000 best
   $script
@@ -194,6 +198,7 @@ run_pane() {
             done
             record_args=()
             if [[ -n "$record_dir" ]]; then
+                printf 'RECAP 录制目录 %s（%s）\n' "$record_dir" "$split"
                 record_args=(--recap "$record_dir" --split "$split")
                 if [[ -n $leader ]]; then record_args+=(--gello-port "$leader"); fi
             fi
@@ -300,10 +305,19 @@ while (( $# > 0 )); do
             check_only=1
             shift
             ;;
-        --recap|--split|--gello-port)
+        --recap)
+            record_dir="${PI05_RECAP_DIR:-$default_record_dir}"
+            override_requested=1
+            shift
+            if (( $# )) && [[ $1 != -* ]]; then
+                [[ -n $1 ]] || { usage >&2; exit 2; }
+                record_dir="$1"
+                shift
+            fi
+            ;;
+        --split|--gello-port)
             [[ -n ${2:-} && $2 != --* ]] || { usage >&2; exit 2; }
             case "$1" in
-                --recap) record_dir="$2" ;;
                 --split) split="$2" ;;
                 --gello-port) leader="$2" ;;
             esac
@@ -384,6 +398,17 @@ resolve_defaults
 if (( check_only )); then
     printf 'checkpoint=%s\nconfig=%s\nrtc=%s\nrecap=%s\nsplit=%s\n' "$checkpoint" "$policy_config" "$rtc_version" "${record_dir:-off}" "$split"
     exit 0
+fi
+if [[ -n "$record_dir" ]]; then
+    if [[ $record_dir == "$capture_mount"/* ]] && ! mountpoint -q -- "$capture_mount"; then
+        printf '采集盘 %s 未挂载，已取消启动，避免写入系统盘。\n' "$capture_mount" >&2
+        exit 1
+    fi
+    mkdir -p -- "$record_dir"/{pending,reviewed}
+    for folder in "$record_dir"/{pending,reviewed}; do
+        probe="$(mktemp -- "$folder/.recap-write.XXXXXXXX")"
+        rm -- "$probe"
+    done
 fi
 model_title="OpenPI RTC ${rtc_version^^}"
 
