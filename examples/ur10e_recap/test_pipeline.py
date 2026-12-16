@@ -20,6 +20,7 @@ from openpi.policies.ur10e_vegetable_policy import AdvantagePrompt
 from openpi.shared import normalize
 from openpi.training.config import get_config
 from openpi.training.recap import PROMPT
+from openpi.training.recap import audit
 from openpi.training.recap import policy
 from openpi.training.recap import preflight
 from openpi.training.recap import prepare
@@ -187,6 +188,62 @@ class TestPipeline(unittest.TestCase):
         assert 119 not in labels
         row["corrections_approved"] = False
         assert len(value.advantages(row, human, np.zeros(len(human)), 900)) == 22
+
+    def test_recording_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "reviewed"
+            recording(folder, 1, "train", success=True)
+            recording(folder, 2, "train", assisted=True)
+            recording(folder, 3, "val")
+            recording(folder, 4, "val", success=True)
+            (root / "pending" / "unreviewed").mkdir(parents=True)
+            path = folder / "trial_2" / "meta.json"
+            path.write_text(json.dumps({**read_json(path), "case_id": "trial_1", "model_sha256": "b" * 64}))
+            report = audit.audit(root)
+            assert not report["blockers"], report
+            assert report["pairs"][0]["outcomes"]["a_only"] == ["trial_1"]
+            assert report["pairs"][0]["takeovers"] == [0, 1]
+            assert report["pairs"][0]["n"] == 1
+            assert report["coverage"]["train"]["approved_windows"] == 8
+            assert report["coverage"]["train"]["autonomous_windows"] == 22
+            assert report["pending"] == ["unreviewed"]
+            assert report == audit.audit(folder)
+
+            # Change acquisition time only. Both videos still exist and decode, but the wrist view is stale.
+            frames = folder / "trial_3" / "frames.csv"
+            rows = prepare.table(frames, "trial_3")
+            for row in rows:
+                if row["camera_id"] == "wrist":
+                    row["capture_ns"] = int(row["capture_ns"]) - 90_000_000
+            write_table(frames, rows[0].keys(), [row.values() for row in rows])
+            path = folder / "trial_4" / "meta.json"
+            path.write_text(json.dumps({**read_json(path), "case_id": " TRIAL_1 "}))
+            report = audit.audit(root)
+            assert "wrist: stale capture" in report["rejected"]["trial_3"]
+            assert len(report["reviewed"]) == 3
+            assert any("摆位冲突" in message for message in report["blockers"])
+            assert not (folder / "cache").exists()
+
+    def test_ambiguous_pairs(self):
+        row = {
+            "case": "S01",
+            "split": "train",
+            "protocol": {"timeout_s": 30},
+            "success": True,
+            "model_sha256": "a",
+            "trace": "x",
+            "interventions": 0,
+        }
+        other = {**row, "model_sha256": "b", "trace": "y"}
+        for pair in (
+            [row, row, other],
+            [row, {**other, "protocol": {"timeout_s": 20}}],
+            [row, {**other, "trace": "x"}],
+        ):
+            comparison = audit.paired(pair)[0]
+            assert not comparison["n"]
+            assert "S01" in comparison["excluded"]
 
     def test_guards(self):
         with self.assertRaisesRegex(ValueError, "past"):

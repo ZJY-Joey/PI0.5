@@ -23,6 +23,8 @@ python -m openpi.training.recap.preflight "$PARENT"
 
 ## 2. 真机录制、导入与价值标注
 
+首条回合复核后按[真机首批验收](FIELD_CHECK.md)试导入。运行 `PYTHONPATH=src python3 -m openpi.training.recap.audit` 可检查默认录制目录，显示双路图像滞后、有效窗口、训练验证划分和可比较的摆位。
+
 见 [录制模板](record_template.json)。把一条完整回合放入 `$RECORDINGS/<trial_id>/`。只放希望导入的 train 和 val 回合，按不同摆位划分，最终测试另存。录制客户端需导出下列文件。导入器不控制机器人，也不会自动猜测旧版 `records.jsonl` 缺失的接管信息。
 
 | 文件 | 用途 |
