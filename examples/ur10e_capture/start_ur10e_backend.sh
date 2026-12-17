@@ -31,8 +31,9 @@ MAX_ACCELERATION="${MAX_ACCELERATION:-0.5}"
 TRAINING_TELEMETRY_TOPIC="${TRAINING_TELEMETRY_TOPIC:-Training_Telemetry}"
 TRAINING_TELEMETRY_RATE="${TRAINING_TELEMETRY_RATE:-30}"
 
-if [[ $# -ne 0 ]]; then
-  echo "用法：$0" >&2
+# Inference launchers must not interrupt an existing controller session.
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--no-stop" ) ]]; then
+  echo "用法：$0 [--no-stop]" >&2
   echo "机械臂初始化按键已统一移至 scripts/collect.sh。" >&2
   exit 2
 fi
@@ -62,6 +63,10 @@ if [[ ${#initial_joint_values[@]} -ne 6 ]]; then
 fi
 
 echo "UR10e safety: speed=${SPEED}m/s, max_speed=${MAX_SPEED}m/s, acceleration=${ACCELERATION}m/s^2, max_acceleration=${MAX_ACCELERATION}m/s^2, max_position=${MAX_POSITION_DELTA}m, max_angle=${MAX_ANGULAR_DELTA}rad, max_step=${MAX_TARGET_STEP}m, max_target_speed=${MAX_TARGET_SPEED}m/s, max_angular_step=${MAX_ANGULAR_STEP}rad, max_angular_speed=${MAX_ANGULAR_SPEED}rad/s, max_tcp_x=${MAX_TCP_X}m, vision_pro_max_downward_delta=${MAX_DOWNWARD_DELTA}m"
+
+if [[ $# -eq 0 ]]; then
+  "${PYTHON_BIN}" -m ur_capture.stop_dashboard "${ROBOT_IP}"
+fi
 
 "${PYTHON_BIN}" -m teleop_ur10e_rtde.preflight \
   --robot-ip "${ROBOT_IP}" \

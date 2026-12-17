@@ -178,7 +178,7 @@ run_pane() {
             ;;
         backend)
             load_robot_environment
-            exec ./examples/ur10e_capture/start_ur10e_backend.sh
+            exec ./examples/ur10e_capture/start_ur10e_backend.sh --no-stop
             ;;
         rollout)
             load_robot_environment
