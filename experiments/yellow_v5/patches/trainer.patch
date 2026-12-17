@@ -1,0 +1,59 @@
+--- a/scripts/train_pytorch.py
++++ b/scripts/train_pytorch.py
+@@ -352,7 +352,7 @@
+     )
+
+
+-def train_loop(config: _config.TrainConfig):
++def train_loop(config: _config.TrainConfig, *, continuation=None):
+     if config.pytorch_train_action_expert_only and not config.pytorch_weight_path:
+         raise ValueError("Action-expert fine-tuning requires --pytorch-weight-path pointing to the π0.5 base weights")
+
+@@ -391,7 +391,7 @@
+     if not resuming:
+         if is_main:
+             exp_checkpoint_dir = config.checkpoint_dir
+-            exp_checkpoint_dir.mkdir(parents=True, exist_ok=not is_v5)
++            exp_checkpoint_dir.mkdir(parents=True, exist_ok=not is_v5 or continuation is not None)
+             logging.info(f"Created experiment checkpoint directory: {exp_checkpoint_dir}")
+         if use_ddp:
+             dist.barrier()
+@@ -419,7 +419,8 @@
+         rank = dist.get_rank() if use_ddp else 0
+         if is_v5:
+             mixed = True
+-            loader, data_config, provenance = recap.make_loader(
++            make_loader = recap.make_loader if continuation is None else continuation.make_loader
++            loader, data_config, provenance = make_loader(
+                 config, rank, world_size, step=latest_step if resuming else 0
+             )
+             provenance_path = config.checkpoint_dir / "sources.json"
+@@ -610,6 +611,10 @@
+
+     # Load checkpoint if resuming
+     global_step = 0
++    if continuation is not None:
++        if resuming or not is_v5 or not lora_checkpoint:
++            raise ValueError("Expected a dedicated V5 LoRA continuation")
++        global_step = continuation.restore_optimizer(optim, rank, device)
+     if resuming:
+         global_step = load_checkpoint(model, optim, config.checkpoint_dir, device)
+         logging.info(f"Resumed training from step {global_step}")
+@@ -712,7 +717,7 @@
+             grad_norm = torch.nn.utils.clip_grad_norm_(
+                 model.parameters(), max_norm=config.optimizer.clip_gradient_norm, error_if_nonfinite=is_v4 or is_v5
+             )
+-            if (is_v4 or is_v5) and global_step == 0 and vlm_lora is not None:
++            if (is_v4 or is_v5) and global_step == (0 if continuation is None else continuation.step) and vlm_lora is not None:
+                 for label, group in zip(("Action Expert", "VLM LoRA"), optim.param_groups, strict=True):
+                     grads = [p.grad.detach().norm().float() for p in group["params"] if p.grad is not None]
+                     norm = torch.stack(grads).norm().item() if grads else 0.0
+@@ -810,7 +815,7 @@
+                     {"loss": f"{loss.item():.4f}", "lr": f"{optim.param_groups[0]['lr']:.2e}", "step": global_step}
+                 )
+
+-    if yellow_run and is_main:
++    if yellow_run and is_main and continuation is None:
+         # Fixed end point, after checkpoint selection. No feedback to training or best.
+         eval_model = model.module if use_ddp else model
+         results = {}

@@ -4,6 +4,20 @@ checkpoints/
 data/
 wandb/
 
+# V5 simulation runs and generated artifacts.
+/outputs/yellow-v5-*/
+/experiments/yellow_v5/**/logs/
+/experiments/yellow_v5/**/rounds/
+/experiments/yellow_v5/**/starts/
+/experiments/yellow_v5/**/trials/
+/experiments/yellow_v5/**/public/
+/experiments/yellow_v5/**/*.safetensors
+/experiments/yellow_v5/**/*.pt
+/experiments/yellow_v5/**/*.np[yz]
+/experiments/yellow_v5/**/*.json*
+/experiments/yellow_v5/**/*.csv
+/experiments/yellow_v5/**/*.zip
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

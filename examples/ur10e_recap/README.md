@@ -1,6 +1,6 @@
 # 黄块 V5 · 真机 RECAP 与 MuJoCo 专家纠偏
 
-[真机四窗格启动、GELLO 接管与数据标注](../ur10e_slot/RECAP.md)
+[真机四窗格启动、GELLO 接管与数据标注](../ur10e_slot/RECAP.md) · [V5 仿真采集、分段续训和两轮 RECAP](../../experiments/yellow_v5/README.md)
 
 策略微调只接受黄块 V5 DAgger 的 LoRA + Action Expert 检查点。先在固定验证场景上比较完整成功率和提起率，选定父权重。用自主回合离线拟合价值模型并生成优势标签，再把带标签的窗口和监督示范送入同一次策略更新。推理只加载更新后的策略。
 

@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>黄块 V5 · RECAP 逐帧价值目标</title>
+<style>
+:root{color-scheme:light;--ink:#162d43;--slate:#566d81;--accent:#086855;--line:#d7e2e7;--sky:#edf3f6;--muted:#eff5f6}
+*{box-sizing:border-box}body{font:15px/1.55 "Noto Sans CJK SC","Microsoft Yahei",system-ui,sans-serif;margin:0;color:var(--ink);background:#f3f6f8;font-variant-numeric:tabular-nums}
+main{width:min(1140px,94%);margin:26px auto}header,.row,.numbers,.controls,.jump,footer{display:flex;align-items:center;gap:12px}header,.row,footer{justify-content:space-between;flex-wrap:wrap}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(21px,3.2vw,30px);line-height:1.3}h2{font-size:18px}h3{font-size:15px}small,.note,footer{font-size:13px;color:var(--slate)}header small{font-weight:600;letter-spacing:.1em;color:var(--accent)}
+#stamp{text-align:right;color:var(--slate);font-size:13px}.numbers{margin:22px 0;justify-content:space-around;background:#102b41;color:white;border-radius:13px;padding:18px 10px;gap:0}
+.numbers div{flex:1;padding-left:4%;border-left:1px solid #41566a}.numbers div:first-child{border:0}
+.numbers span{display:block;font-size:13px;color:#b9cedc}.numbers b{font:600 clamp(23px,3vw,34px)/1.24 system-ui,sans-serif;letter-spacing:-.03em}
+.numbers div:first-child b{color:#75e3c6}.card{background:white;border:1px solid var(--line);border-radius:14px;padding:18px 22px;min-width:0}
+.grid{display:grid;grid-template-columns:minmax(0,1.12fr) minmax(0,1fr);gap:16px}
+input,select,button{font:inherit;font-size:14px;color:var(--ink);background:white;border:1px solid #c9d7df;border-radius:7px;padding:7px 9px;min-width:0}select,button,input[type=range]{cursor:pointer}
+button:hover,.entry:hover{background:#f0f8f6}button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #8bcbd0;outline-offset:1px}
+#list{overflow:auto;max-height:383px;scrollbar-width:thin}.controls{gap:6px;margin:14px 0;flex-wrap:wrap}
+#search{width:110px;flex:1}table{border-collapse:separate;border-spacing:0;width:100%;font-size:13px;text-align:right;white-space:nowrap}
+th,td{padding:9px 7px;border-bottom:1px solid var(--sky)}
+thead th{position:sticky;top:0;z-index:1;background:#edf3f6;font-weight:500;color:#435c74}td:first-child,th:first-child{text-align:left}
+.entry{cursor:pointer}.entry.sel,.entry.sel button{background:#e1f4ee;font-weight:600}
+.entry button{color:#145a92;border:0;padding:0;font-size:13px;background:none}
+.ok{color:var(--accent)}.fail{color:#a64d25}
+.panes{display:grid;grid-template-columns:1.4fr 1.1fr .7fr;gap:8px;margin-top:18px}
+.panes div{padding:11px 10px;border-radius:9px;background:var(--muted)}.panes b{display:block;font:600 clamp(17px,2.1vw,24px)/1.6 system-ui,sans-serif}
+#target{color:var(--accent)}#chart{display:block;width:100%;margin:9px 0 2px}
+.jump{gap:8px;margin:7px 0 14px}.jump input{width:80px;text-align:center}.jump button{padding:5px 11px}
+input[type=range]{width:100%;padding:0;accent-color:var(--accent);margin:3px 0}
+footer{margin-top:14px;align-items:flex-start}#warning{padding:8px;color:#9f381d;background:#fff0df}#export{border-color:#99b8b3;color:var(--accent)}
+.short{display:block;margin-top:10px}#desc{margin:5px 0}#empty{padding:24px 0;color:var(--slate)}
+@media(max-width:870px){.grid{grid-template-columns:1fr}.detail{grid-row:1}#list{max-height:265px}.card{padding:15px}#chart{max-height:180px}#stamp{text-align:left}.numbers{margin:16px 0}}
+@media(max-width:510px){main{margin:15px auto}.numbers{display:grid;grid-template-columns:1fr 1fr;row-gap:13px}.numbers div{padding-left:12px}.numbers div:nth-child(3){border:none}.panes{gap:4px}.panes div{padding:8px 5px}.panes b{font-size:16px}.controls select{max-width:45%}.jump{gap:5px}.jump button{padding:5px 10px}}
+</style>
+</head>
+<body>
+<main>
+<header><div><small>MuJoCo　/　黄块 V5</small><h1>RECAP 逐帧价值目标</h1></div><div id="stamp"></div></header>
+<section class="numbers" aria-label="标注总览"></section>
+<p id="warning" hidden></p>
+<div class="grid">
+<section class="card">
+<div class="row"><h2>自主回合</h2><span class="note" id="count"></span></div>
+<div class="controls">
+<select id="step" aria-label="训练步数"><option value="">全部步数</option></select>
+<select id="split" aria-label="数据划分"><option value="">全部分组</option><option value="train">D 训练</option><option value="val">V 验证</option></select>
+<select id="outcome" aria-label="回合结果"><option value="">全部结果</option><option value="1">成功</option><option value="0">失败</option></select>
+<input id="search" placeholder="搜索 D009" type="search" aria-label="搜索场景编号">
+</div>
+<div id="list"><table><thead><tr><th>场景</th><th>步数</th><th>结果</th><th>动作帧</th><th>首帧目标</th></tr></thead><tbody></tbody></table>
+<p hidden id="empty">没有匹配的回合，请调整筛选条件。</p></div>
+<small class="short">同一验证场景在不同步数会重复评测。每行只计一次自主执行，专家纠偏另存。</small>
+</section>
+<section class="card detail">
+<div class="row"><h2 id="title">选择一个回合</h2><button id="export">导出本条 CSV</button></div>
+<p id="desc" class="note"></p>
+<div id="details">
+<div class="panes"><div><small>价值目标 Gₜ</small><b id="target"></b></div><div><small>单步奖励</small><b id="reward"></b></div><div><small>分箱编号</small><b id="bin"></b></div></div>
+<svg id="chart" viewBox="0 0 480 202" role="img" aria-label="每帧的实际累计回报，纵轴范围负二至零"></svg>
+<input type="range" id="range" min="0" step="1" aria-label="当前动作帧">
+<div class="jump"><button id="prev" aria-label="上一帧">−</button><label for="frame">帧号</label><input id="frame" type="number" min="0" step="1"><span id="end" class="note"></span><button id="next" aria-label="下一帧">+</button><button id="last">末帧</button></div>
+<p class="note">每个非终止步扣 1/1800，末步成功记 0、失败记 −0.5。Gₜ 是从当前动作到结束的奖励之和。201 个价值刻度从 −1 到 0，间隔 0.005，编号为 0 至 200。</p>
+</div></section>
+</div>
+<footer><span>图中曲线是价值模型的训练目标。即使动作没有改善，剩余时间代价也会随帧号递减。</span><span>更新后重新打开本页查看新数据。</span></footer>
+</main>
+<script>
+const data=@@PAYLOAD@@;
+const $=s=>document.querySelector(s);
+const sum=data.summary,all=data.rows,tot=sum.totals,T=tot.train,V=tot.val;
+const fmt=n=>n.toLocaleString("en-US");
+const stateNames={paused:"采集暂停",autonomous_and_expert:"采集中",training:"训练中",completed:"任务完成",verify_and_aggregate:"汇总校验中"};
+$("#stamp").innerText=fmt(sum.step)+" 步 · "+(stateNames[sum.phase]||sum.phase)+"\n数据更新于 "+new Date(sum.updated_utc).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})+" 北京时间";
+$(".numbers").innerHTML=[["已标注自主回合",T.episodes+V.episodes],["D 组训练回合",T.episodes],["V 组验证回合",V.episodes],["已标注动作帧",T.frames+V.frames]].map(([k,n])=>"<div><span>"+k+"</span><b>"+fmt(n)+"</b></div>").join("");
+if(sum.excluded.length+sum.pending.length+Object.keys(sum.errors).length){
+ $("#warning").hidden=false;$("#warning").textContent="未计入表内的回合或检查项　已排除 "+sum.excluded.length+"　待完成 "+sum.pending.length+"　校验异常 "+Object.keys(sum.errors).length;
+}
+Object.keys(sum.by_step).reverse().forEach(k=>$("#step").add(new Option(fmt(+k)+" 步",k)));
+const v0=(n,t,ok)=>Math.fround(-(n-1-t+sum.limit*Number(!ok))/sum.reward_scale);
+function label(r,t){
+ const y=v0(r[4],t,r[3]),x=Math.fround(Math.fround(y+1)*(sum.bins-1)),lo=Math.floor(x);
+ const bin=x-lo===.5?lo+lo%2:Math.round(x);
+ return [y,bin,t===r[4]-1?y:-1/sum.reward_scale];
+}
+let selected=null,frame=0;
+function draw(t){
+ if(!selected)return;
+ const r=selected,n=r[4],ok=r[3],c=ok?"#08735e":"#b05629";
+ t=frame=Math.max(0,Math.min(n-1,Math.round(t)));
+ $("#frame").value=t;$("#range").value=t;
+ const [v,b,rew]=label(r,t);
+ $("#target").textContent=v.toFixed(6);$("#reward").textContent=rew.toFixed(6);$("#bin").textContent=b;
+ $("#target").style.color=c;
+ const y=x=>16-154*x,x=48+415*t/(n-1);
+ let svg='<g font-size="13" fill="#61758b" font-family="system-ui,sans-serif">';
+ for(const k of [0,-.25,-.5,-.75,-1]) svg+='<line x1="48" x2="463" y1="'+y(k)+'" y2="'+y(k)+'" stroke="#d3e0e7"/><text x="39" y="'+(y(k)+4)+'" text-anchor="end">'+k+'</text>';
+ svg+='<text x="48" y="193">第 0 帧</text><text x="463" y="193" text-anchor="end">第 '+(n-1)+' 帧</text></g>';
+ svg+='<path d="M48 '+y(v0(n,0,ok))+' L463 '+y(ok?0:sum.terminal_failure)+'" fill="none" stroke="'+c+'" stroke-width="3"/>';
+ svg+='<path d="M'+x+' 16V170" stroke="'+c+'" stroke-dasharray="4 3"/><circle cx="'+x+'" cy="'+y(v)+'" r="6" fill="'+c+'" stroke="white" stroke-width="2"/>';
+ $("#chart").innerHTML=svg;
+}
+function pick(r){
+ selected=r;
+ document.querySelectorAll(".entry").forEach(tr=>tr.classList.toggle("sel",!!r&&tr.dataset.key===r[0]+r[1]));
+ $("#details").hidden=$("#export").hidden=!r;
+ $("#title").textContent=r?r[1]+"　"+fmt(r[0])+" 步":"请选择回合";
+ $("#desc").textContent=r?(r[2]==="train"?"训练集":"验证集")+"　"+(r[3]?"自主成功":r[6]?"已提起，入槽失败":r[5]?"双指接触，未提起":"未夹住")+"　"+r[4]+" 帧":"";
+ if(!r)return;
+ $("#frame").max=$("#range").max=r[4]-1;$("#end").textContent="/ "+(r[4]-1);
+ draw(0);
+}
+function filter(){
+ const q=$("#search").value.trim().toUpperCase(),s=$("#step").value,g=$("#split").value,o=$("#outcome").value;
+ const shown=all.filter(r=>(!s||String(r[0])===s)&&(!g||g===r[2])&&(!o||String(+r[3])===o)&&r[1].includes(q)).sort((a,b)=>b[0]-a[0]);
+ $("#count").textContent=shown.length+" 条 · 成功 "+shown.filter(r=>r[3]).length+" 条";
+ const target=$("tbody");target.replaceChildren();
+ for(const r of shown){
+  const tr=target.insertRow();tr.className="entry";tr.dataset.key=r[0]+r[1];
+  tr.innerHTML="<td><button>"+r[1]+"</button></td><td>"+fmt(r[0])+"</td><td class="+(r[3]?"ok>成功":"fail>失败")+"</td><td>"+r[4]+"</td><td>"+v0(r[4],0,r[3]).toFixed(4)+"</td>";
+  tr.onclick=()=>pick(r);
+ }
+ $("#list").scrollTop=0;$("#empty").hidden=shown.length>0;
+ pick(shown[0]||null);
+}
+for(const id of ["step","split","outcome","search"])$("#"+id).oninput=filter;
+$("#range").oninput=e=>draw(+e.target.value);
+$("#frame").onchange=e=>draw(+e.target.value);
+$("#frame").onkeydown=e=>{if(e.key==="Enter")draw(+e.target.value)};
+$("#prev").onclick=()=>draw(frame-1);$("#next").onclick=()=>draw(frame+1);$("#last").onclick=()=>draw(selected[4]-1);
+$("#export").onclick=()=>{
+ const r=selected,lines=["frame,reward,value_target,value_bin,terminal"];
+ for(let i=0;i<r[4];i++){const [y,b,rew]=label(r,i);lines.push([i,rew,y.toPrecision(9),b,Number(i===r[4]-1)].join(","))}
+ const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([lines.join("\n")+"\n"],{type:"text/csv;charset=utf-8"}));a.download=r[0]+"_"+r[1]+".csv";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000);
+};
+filter();
+</script></body></html>

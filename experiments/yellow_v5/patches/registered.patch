@@ -1,0 +1,22 @@
+--- a/src/openpi/training/recap/policy.py
++++ b/src/openpi/training/recap/policy.py
+@@ -129,14 +129,17 @@
+     starts[name][i] = data
+
+
+-def corrections(root, parent_hash):
++def corrections(root, parent_hash, *, registered=None):
+     rows = read_json(root / "manifest.json")
+     starts = {}
+     cases = set()
+     for row in rows:
+         case = row["case"]
++        allowed = re.fullmatch(r"D(?:00[1-9]|0[1-9][0-9]|100)", case)
++        if registered is not None:
++            allowed = case.startswith("D") and case in registered and registered[case] == row["scene_sha256"]
+         require(
+-            re.fullmatch(r"D(?:00[1-9]|0[1-9][0-9]|100)", case)
++            allowed
+             and case not in cases
+             and row["kind"] == "sim"
+             and row["split"] == "train"

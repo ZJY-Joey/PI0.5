@@ -1,0 +1,1007 @@
+--- a/loop/branch.py
++++ b/loop/branch.py
+@@ -239,9 +239,11 @@
+             env.step(action, tick + j)
+         check_result(env, tick + n)
+         images.flush()
+-        with np.load(source / "trajectory.npz") as z:
++        with np.load(source / "fork_frames.npz") as z:
++            j0 = tick // 10
++            require(z["ticks"][j0] == tick, "missing fork frame")
+             pixel_delta = max(
+-                float(np.mean(np.abs(images[0, i].astype(float) - z[key][tick])))
++                float(np.mean(np.abs(images[0, i].astype(float) - z[key][j0])))
+                 for i, key in enumerate(("image", "wrist_image"))
+             )
+         require(pixel_delta <= 0.5, "camera at fork disagrees")
+@@ -285,7 +287,7 @@
+     step, idx, epoch = item
+     scene, sample, sha, noise = cases.loadcase("D", idx)
+     key = scene.stem
+-    source = ROOT / str(step) / "recap" / "D" / key
++    source = ROOT / str(step) / "rollouts" / "D" / key
+     meta, summary, proof = [read(source / f"{s}.json") for s in ("metadata", "summary", "verification")]
+     require(
+         meta["split"] == "D"
+@@ -299,7 +301,7 @@
+         and proof["verified"],
+         "wrong source branch",
+     )
+-    for f in ["metadata.json", "summary.json", "records.jsonl", "snapshots.npz", "trajectory.npz"]:
++    for f in ["metadata.json", "summary.json", "records.jsonl", "snapshots.npz", "fork_frames.npz"]:
+         require(digest(source / f) == proof["sha256"][f], "changed " + f)
+     output = ROOT / str(step) / "expert" / key
+     rows = [json.loads(line) for line in (source / "records.jsonl").read_text().splitlines()]
+--- a/loop/cadence.py
++++ b/loop/cadence.py
+@@ -1,7 +1,6 @@
+-"""Verified data revisions, including the requested intermediate collection at the manual save."""
+-
+-PAUSED = 4610
+-STEPS = (4000, PAUSED, *range(5000, 8001, 500))
++"""New Mix-3k branch. Collect once per checkpoint including the 8k final save."""
++RECOVERY_START = 3000
++STEPS = tuple(range(3000, 8001, 500))
+ STARTS = STEPS[:-1]
+
+
+--- a/loop/collect.py
++++ b/loop/collect.py
+@@ -36,7 +36,7 @@
+
+
+ def collect(step, rank, groups):
+-    config = BASE if step == 4000 else CFG
++    config = BASE if step == 3000 else CFG
+     ckpt, sha = checkpoint(step), model_hash(step)
+     require(os.environ["CUDA_VISIBLE_DEVICES"] == str(4 + rank) and torch.cuda.device_count() == 1, "device")
+     require(mujoco.__version__ == "3.5.0" and __debug__, "MuJoCo version or disabled assertions")
+@@ -51,11 +51,11 @@
+     for group, idx, epoch in todo:
+         scene, sample, scene_hash, noise = cases.loadcase(group, idx)
+         noise += 10_000_000 * epoch
+-        folder = ROOT / str(step) / "recap" / group
++        folder = ROOT / str(step) / "rollouts" / group
+         folder.mkdir(parents=True, exist_ok=True)
+         target = folder / scene.stem
+         ident = {
+-            "model_id": f"mix4k_{step}",
++            "model_id": f"mix3k_{step}",
+             "model_sha256": sha,
+             "scene_sha256": scene_hash,
+             "scene_id": scene.stem,
+@@ -65,6 +65,8 @@
+             "global_step": step,
+             "policy_branch": "autonomous",
+             "dagger_train_allowed": False,
++            "usable_for_value": False,
++            "capture": "dagger_forks" if group == "D" else "evaluation",
+             "mujoco_version": mujoco.__version__,
+             "device_name": torch.cuda.get_device_name(0),
+         }
+@@ -85,6 +87,7 @@
+                 config=config,
+                 checkpoint=ckpt,
+                 max_steps=900,
++                fork_checks=group == "D",
+                 out=out,
+                 device="cuda",
+                 threads=3,
+@@ -97,7 +100,7 @@
+                 if group == "D":
+                     Capture.buffer = []
+                     stack.enter_context(patch.object(rollout, "Workcell", Capture))
+-                rollout.run(args, sample)
++                observed = rollout.run(args, sample)
+             write(out / "metadata.json", {**read(out / "metadata.json"), **ident})
+             if group == "D":
+                 ticks, state, targets, substeps, qpos = zip(*Capture.buffer, strict=True)
+@@ -111,7 +114,7 @@
+                     seed=sample["seed"],
+                     tray=sample["tray"],
+                 )
+-            proof = verify.verify(out)
++            proof = verify.verify(out, observed=observed)
+             proof["sha256"] = {p.name: digest(p) for p in out.iterdir() if p.is_file()}
+             write(out / "verification.json", proof)
+             out.rename(target)
+--- a/loop/controller.py
++++ b/loop/controller.py
+@@ -9,7 +9,7 @@
+ import time
+ import traceback
+
+-from cadence import PAUSED
++from cadence import RECOVERY_START
+ from cadence import STEPS
+ from cadence import after
+ from pools import aggregate
+@@ -18,7 +18,7 @@
+ from quota import plan_for
+ from quota import tally
+ from shared import CKPTS
+-from shared import M4
++from shared import M3
+ from shared import MIN_CORRECTIONS
+ from shared import ROOT
+ from shared import RUN
+@@ -30,7 +30,7 @@
+ from shared import write
+
+ LOG = RUN / "logs"
+-LOOP = RUN / "loop"
++LOOP = RUN / "dagger_loop"
+
+
+ def status(step, phase, **items):
+@@ -44,12 +44,12 @@
+ def run(cmd, log):
+     with (LOG / log).open("a") as f:
+         print(time.strftime("%FT%T"), cmd, file=f, flush=True)
+-        subprocess.run([str(c) for c in cmd], check=True, stdout=f, stderr=subprocess.STDOUT, cwd=RUN / "sim")
++        subprocess.run([str(c) for c in cmd], check=True, stdout=f, stderr=subprocess.STDOUT, cwd=RUN / "dagger_sim")
+
+
+ def free_cards():
+     require(os.environ["CUDA_VISIBLE_DEVICES"] == "4,5,6,7", "wrong PPU group")
+-    for _ in range(16):
++    for _ in range(450):
+         vals = subprocess.check_output(
+             ["/usr/local/cuda/bin/nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
+             text=True,
+@@ -62,17 +62,7 @@
+
+
+ def metrics(step):
+-    if step == PAUSED:
+-        # Manual save before validation. Preserve closed-loop results without inventing offline losses.
+-        return dict(
+-            step=step,
+-            sim_rtc=None,
+-            real_rtc=None,
+-            sim_mm=None,
+-            real_mm=None,
+-            **read(ROOT / str(step) / "recap/V.json")["counts"],
+-        )
+-    path = (M4.parent if step == 4000 else CKPTS) / "validation.jsonl"
++    path = (M3.parent if step == 3000 else CKPTS) / "validation.jsonl"
+     rows = [json.loads(x) for x in path.read_text().splitlines() if json.loads(x)["step"] == step]
+     require(rows, "no offline validation")
+     row = rows[-1]
+@@ -82,30 +72,8 @@
+         real_rtc=row["val_loss_rtc"],
+         sim_mm=row["sim_val_pos_rmse_rtc_mm"],
+         real_mm=row["val_pos_rmse_rtc_mm"],
+-        **read(ROOT / str(step) / "recap/V.json")["counts"],
++        **read(ROOT / str(step) / "rollouts/V.json")["counts"],
+     )
+-
+-
+-def extend(curve):
+-    # This criterion is fixed before observing the new models. Never inspect H or D for model selection.
+-    a, b, c = [row for row in curve if row["step"] in (5000, 6000, 7000)]
+-    require([i["step"] for i in (a, b, c)] == [5000, 6000, 7000], "invalid curve")
+-    guard = (
+-        c["abort"] == 0
+-        and c["success"] >= b["success"]
+-        and c["lifted"] >= b["lifted"]
+-        and c["real_rtc"] <= 1.03 * b["real_rtc"]
+-    )
+-    falling = c["sim_rtc"] < b["sim_rtc"] and c["sim_rtc"] <= 0.99 * a["sim_rtc"]
+-    better = c["success"] >= b["success"] + 2 and c["sim_rtc"] <= 1.02 * b["sim_rtc"]
+-    return {
+-        "extend": guard and (falling or better),
+-        "guard": guard,
+-        "sim_loss_improving": falling,
+-        "closed_loop_improving": better,
+-        "budget_cap": 8000,
+-        "compared": [a, b, c],
+-    }
+
+
+ def collect_until_ready(step):
+@@ -121,7 +89,7 @@
+             group
+             for group in "VD"
+             if any(
+-                not (root / "recap" / group / f"{group}{i:03d}" / "verification.json").is_file()
++                not (root / "rollouts" / group / f"{group}{i:03d}" / "verification.json").is_file()
+                 for i, _ in split_cases(step, group)
+             )
+         )
+@@ -131,7 +99,7 @@
+             run(["bash", LOOP / "wave.sh", step, pending, wave], f"{step}.wave.log")
+         if any(
+             not (root / "expert" / f"D{i:03d}" / "branch.json").is_file()
+-            or (step >= PAUSED and not (root / "recoveries" / f"D{i:03d}" / "index.json").is_file())
++            or (step >= RECOVERY_START and not (root / "recoveries" / f"D{i:03d}" / "index.json").is_file())
+             for i, _ in split_cases(step, "D")
+         ):
+             run([sys.executable, LOOP / "branch.py", step], f"{step}.remaining.log")
+@@ -146,79 +114,3 @@
+         status(step, "supplement", **{k: v for k, v in summary.items() if k != "step"})
+         plan = dict(plan, last=plan["last"] + summary["additional_attempts"], wave=wave + 1)
+         write(root / "plan.json", plan)
+-
+-
+-def main():
+-    require((RUN / "logs/input_check.log").read_text().find("AdamW OK 670") >= 0, "preflight missing")
+-    curve = []
+-    for step in STEPS:
+-        root = ROOT / str(step)
+-        require(shutil.disk_usage(RUN).free > 50 * 2**30, "low disk space")
+-        require((checkpoint(step) / "optimizer.pt").is_file(), "missing optimizer")
+-        if (root / "DV.done").exists():
+-            # A resumed segment reuses its sealed data, including the original 107 corrections.
+-            validate_checkpoint(step)
+-            info = read(root / "pool/info.json")
+-            require(read(root / "quota.json")["ready"] and info["accepted"] >= MIN_CORRECTIONS, "unsealed pool")
+-        else:
+-            info = collect_until_ready(step)
+-        curve.append(metrics(step))
+-        write(RUN / "curve.json", curve)
+-        status(step, "verified", curve=curve[-1], pool=info)
+-        if step == 7000:
+-            decision = extend(curve)
+-            write(RUN / "extension.json", decision)
+-            if not decision["extend"]:
+-                break
+-        if step == 8000:
+-            break
+-        if checkpoint(after(step)).exists():
+-            require(
+-                read(checkpoint(after(step)) / "sources.json")["corrections"] == read(root / "chain.json"),
+-                "old checkpoint lineage mismatch",
+-            )
+-            continue
+-        start = step
+-        free_cards()
+-        status(
+-            start,
+-            "training",
+-            pool_step=step,
+-            target=after(step),
+-            devices=[4, 5, 6, 7],
+-            new_episodes=info["accepted"],
+-            total_corrections=read(root / "quota.json")["total"],
+-        )
+-        run(
+-            [
+-                sys.executable,
+-                "-u",
+-                "-m",
+-                "torch.distributed.run",
+-                "--standalone",
+-                "--nnodes=1",
+-                "--nproc_per_node=4",
+-                LOOP / "train.py",
+-                start,
+-            ],
+-            f"train-{start}-{after(step)}.log",
+-        )
+-        require((checkpoint(after(step)) / "optimizer.pt").exists(), "training ended before checkpoint")
+-    status(step, "held_out")
+-    if not (ROOT / str(step) / "H.wave-done").exists():
+-        free_cards()
+-        run(["bash", LOOP / "wave.sh", step, "H"], f"{step}.held_out.log")
+-    index(step, "H")
+-    status(
+-        step, "completed", checkpoint=str(checkpoint(step)), held_out=read(ROOT / str(step) / "recap/H.json")["counts"]
+-    )
+-
+-
+-if __name__ == "__main__":
+-    try:
+-        main()
+-    except Exception as e:
+-        traceback.print_exc()
+-        last = read(RUN / "status.json") if (RUN / "status.json").exists() else {}
+-        status(last.get("step", 4000), "failed", error=str(e), during=last.get("phase"))
+-        raise
+--- a/loop/correction_windows.py
++++ b/loop/correction_windows.py
+@@ -2,13 +2,13 @@
+
+ from collections import defaultdict
+
+-from cadence import PAUSED
++from cadence import RECOVERY_START
+ from cadence import STEPS
+ import numpy as np
+ from shared import require
+
+ DRAWS = 6
+-SPLIT_FROM = 6500
++SPLIT_FROM = 3500
+ LATEST_DRAWS = 3
+ LR_FLOOR = 1e-5
+ ENTRY_FRAMES = 10
+@@ -33,7 +33,7 @@
+ def specification():
+     return {
+         "version": 1,
+-        "from_step": PAUSED,
++        "from_step": RECOVERY_START,
+         "draws_per_update": DRAWS,
+         "within_branch": "weighted permutation, repeat only after exhaustion",
+         "history": "replay global draws, excluding previously selected starts in the first cycle",
+@@ -56,7 +56,7 @@
+     require(len(set(starts)) == len(starts), "duplicate branch start")
+     weights = np.array([boost if priority(t, phase) else 1.0 for t, phase in zip(starts, phases, strict=True)])
+     # Independent of the scene/branch stream. Append-only pools keep episode indices stable across revisions.
+-    rng = np.random.default_rng([seed, ep, PAUSED, 2])
++    rng = np.random.default_rng([seed, ep, RECOVERY_START, 2])
+     while True:
+         for index in np.argsort(rng.exponential(size=len(starts)) / weights, kind="stable"):
+             if starts[index] not in consumed:
+@@ -64,7 +64,7 @@
+         consumed = ()
+
+
+-def batches(pool, seed, start, *, switch_step=PAUSED, boost=BOOST):
++def batches(pool, seed, start, *, switch_step=RECOVERY_START, boost=BOOST):
+     """Rebuild the cursor from committed steps, never from prefetched batches or worker state."""
+     require(STEPS[0] <= start < STEPS[-1] and np.isfinite(boost) and boost > 0, "invalid sampler parameters")
+     require(
+--- a/loop/pools.py
++++ b/loop/pools.py
+@@ -11,7 +11,7 @@
+ import numpy as np
+ from quota import require_quota
+ from quota import selected_branch
+-from shared import M4
++from shared import M3
+ from shared import ROOT
+ from shared import RUN
+ from shared import digest
+@@ -24,7 +24,7 @@
+
+ def inspect_source(step, group, i, epoch):
+     scene, sample, sha, seed = cases.loadcase(group, i)
+-    folder = ROOT / str(step) / "recap" / group / scene.stem
++    folder = ROOT / str(step) / "rollouts" / group / scene.stem
+     meta, stats, proof = [read(folder / f"{key}.json") for key in ("metadata", "summary", "verification")]
+     require(
+         meta["model_sha256"] == model_hash(step)
+@@ -41,7 +41,11 @@
+         and meta["friction"] == sample["friction"],
+         "rollout identity",
+     )
+-    for f in ("metadata.json", "summary.json", "trajectory.npz", "chunks.jsonl", "records.jsonl"):
++    require(meta.get("usable_for_value") is False and proof.get("usable_for_value") is False
++            and not (folder / "trajectory.npz").exists(), "unexpected autonomous archive")
++    additional = ("snapshots.npz", "fork_frames.npz") if group == "D" else ("preview.mp4",)
++    require(group != "D" or not (folder / "preview.mp4").exists(), "unexpected D recording")
++    for f in ("metadata.json", "summary.json", "chunks.jsonl", "records.jsonl", *additional):
+         require(digest(folder / f) == proof["sha256"][f], "rollout hash mismatch: " + f)
+     return {
+         "case": scene.stem,
+@@ -57,8 +61,8 @@
+         "seed": meta["seed"],
+         "scene_sha256": sha,
+         "scene_seed": meta["scenario_seed"],
+-        "trajectory_sha256": proof["sha256"]["trajectory.npz"],
+-        "usable_for_value": stats["terminal_reason"] != "control_abort" and proof["steps"] >= 50,
++        "capture": meta["capture"],
++        "usable_for_value": False,
+     }
+
+
+@@ -73,7 +77,7 @@
+         "grasped": sum(r["grasped"] for r in rows),
+         "abort": sum(r["terminal"] == "control_abort" for r in rows),
+     }
+-    write(folder / "recap" / f"{group}.json", {"step": step, "group": group, "counts": counts, "episodes": rows})
++    write(folder / "rollouts" / f"{group}.json", {"step": step, "group": group, "counts": counts, "episodes": rows})
+     print("AUTONOMOUS", step, group, counts)
+     return rows
+
+@@ -85,7 +89,7 @@
+         cache = path / "cache"
+         cache.mkdir(parents=True)
+         manifest, starts, coverage = [], [], Counter()
+-        norm = read(M4 / "assets/yellow_v4_mix/train/norm_stats.json")["norm_stats"]
++        norm = read(M3 / "assets/yellow_v4_mix/train/norm_stats.json")["norm_stats"]
+         for src in rows:
+             key = src["case"]
+             d = selected_branch(ROOT / str(step), key)
+--- a/loop/progress.py
++++ b/loop/progress.py
+@@ -16,7 +16,7 @@
+     accepted = set()
+     for i in range(plan["first"], plan["last"] + 1):
+         key = f"D{i:03d}"
+-        trial = path / "recap/D" / key
++        trial = path / ("rollouts" if (path / "rollouts").exists() else "recap") / "D" / key
+         if not (trial / "verification.json").exists():
+             continue
+         by_outcome["autonomous"] += 1
+--- a/loop/quota.py
++++ b/loop/quota.py
+@@ -17,8 +17,8 @@
+
+
+ def first_case(step):
+-    if step == 4000:
+-        return 1
++    if step == 3000:
++        return 2001
+     return read(ROOT / str(before(step)) / "plan.json")["last"] + 1
+
+
+@@ -30,7 +30,7 @@
+     else:
+         # A batch is only an estimate. The release condition is checked after replay, for each round.
+         n = 140
+-        if step > 4000:
++        if step > 3000:
+             prev = read(ROOT / str(before(step)) / "quota.json")
+             n = next_batch(0, prev["accepted"], prev["attempted"])
+         plan = {"step": step, "target": MIN_CORRECTIONS, "first": first, "last": first + n - 1, "wave": 1}
+@@ -98,10 +98,6 @@
+     for field in ("case", "scene_seed", "scene_sha256", "name", "arrays_sha256", "snapshot_sha256"):
+         values = [r[field] for r in prior + rows]
+         require(len(values) == len(set(values)), f"duplicate D episode: {field}")
+-    if step == 4000:
+-        original = read(RUN / "bootstrap31.json")
+-        selected = {r["case"]: r for r in rows}
+-        require(len(original) == 31 and all(selected.get(r["case"]) == r for r in original), "initial 31 changed")
+     add = next_batch(len(rows), len(rows), len(registry))
+     return {
+         "step": step,
+--- a/loop/recovery.py
++++ b/loop/recovery.py
+@@ -8,7 +8,7 @@
+ import tempfile
+
+ import branch
+-from cadence import PAUSED as FIRST_STEP
++from cadence import RECOVERY_START as FIRST_STEP
+ import cases
+ import numpy as np
+ import rollout
+@@ -153,7 +153,7 @@
+     key = scene.stem
+     root = ROOT / str(step)
+     out = destination if destination is not None else root
+-    source = root / "recap" / "D" / key
++    source = root / "rollouts" / "D" / key
+     meta, summary, proof = [read(source / f"{f}.json") for f in ("metadata", "summary", "verification")]
+     require(
+         meta["split"] == "D"
+--- a/loop/replay_queue.py
++++ b/loop/replay_queue.py
+@@ -19,7 +19,7 @@
+         jobs = {}
+         while waiting or jobs:
+             for k in list(waiting):
+-                if (root / "recap" / "D" / k / "verification.json").exists():
++                if (root / "rollouts" / "D" / k / "verification.json").exists():
+                     jobs[k] = pool.submit(process, waiting.pop(k))
+             for k in list(jobs):
+                 if jobs[k].done():
+--- a/loop/shared.py
++++ b/loop/shared.py
+@@ -1,4 +1,4 @@
+-"""Paths and immutable inputs for the Mix-4k continuous experiment."""
++"""Paths and immutable inputs for the Mix-3k continuous experiment."""
+
+ import hashlib
+ import json
+@@ -6,14 +6,13 @@
+ from pathlib import Path
+ import tempfile
+
+-from cadence import PAUSED
+ from cadence import STEPS
+
+ RUN = Path(os.environ["RUN"])
+-M4 = Path(os.environ["M4"])
++M3 = Path(os.environ["M3"])
+ BASE = "pi05_ur10e_yellow_v4_mix"
+ CFG = "pi05_ur10e_yellow_v5_sim"
+-EXP = "v5_base"
++EXP = "mix3k_q100_final"
+ CKPTS = RUN / "checkpoints" / CFG / EXP
+ ROOT = RUN / "rounds"
+ MIN_CORRECTIONS, N_V, N_H = 100, 16, 20
+@@ -43,7 +42,7 @@
+
+ def checkpoint(step):
+     require(step in STEPS, "bad checkpoint step")
+-    return M4 if step == 4000 else CKPTS / str(step)
++    return M3 if step == 3000 else CKPTS / str(step)
+
+
+ def split_cases(step, group):
+@@ -56,27 +55,21 @@
+
+
+ def model_hash(step):
+-    proof = read(RUN / "m4.json") if step == 4000 else read(ROOT / str(step) / "checkpoint.json")
++    proof = read(RUN / "m3.json") if step == 3000 else read(ROOT / str(step) / "checkpoint.json")
+     return proof["sha256"]["model.safetensors"]
+
+
+ def validate_checkpoint(step):
+     ckpt = checkpoint(step)
+-    ref = read(RUN / "m4.json")
+-    norm = "assets/" + ("yellow_v4_mix" if step == 4000 else "yellow_v5") + "/train/norm_stats.json"
++    ref = read(RUN / "m3.json")
++    norm = "assets/" + ("yellow_v4_mix" if step == 3000 else "yellow_v5") + "/train/norm_stats.json"
+     files = ["model.safetensors", "metadata.pt", "optimizer.pt", norm]
+-    if step != 4000:
++    if step != 3000:
+         files.append("sources.json")
+     proof = {"source": str(ckpt), "sha256": {k: digest(ckpt / k) for k in files}}
+     require(proof["sha256"][norm] == ref["sha256"]["assets/yellow_v4_mix/train/norm_stats.json"], "norm changed")
+-    if step == 4000:
+-        require(proof == ref, "Mix 4k checksum mismatch")
+-    if step == PAUSED:
+-        saved = read(RUN / "checkpoint_now/verified.json")
+-        require(
+-            saved["global_step"] == step and saved["checkpoint"] == str(ckpt) and saved["sha256"] == proof["sha256"],
+-            "manual checkpoint changed",
+-        )
++    if step == 3000:
++        require(proof == ref, "Mix 3k checksum mismatch")
+     out = ROOT / str(step) / "checkpoint.json"
+     if out.exists():
+         require(read(out) == proof, "changed checkpoint after registration")
+--- a/loop/train.py
++++ b/loop/train.py
+@@ -1,11 +1,11 @@
+-"""Continue the Mix 4k model and both AdamW groups. One training invocation per pool version."""
++"""Continue the Mix 3k model and both AdamW groups. One training invocation per pool version."""
+
+ import dataclasses
+ import logging
+ import os
+ import sys
+
+-from cadence import PAUSED
++from cadence import RECOVERY_START
+ from cadence import STARTS
+ from cadence import after
+ from cadence import before
+@@ -21,7 +21,7 @@
+ from shared import CFG
+ from shared import CKPTS
+ from shared import EXP
+-from shared import M4
++from shared import M3
+ from shared import ROOT
+ from shared import RUN
+ from shared import checkpoint
+@@ -85,14 +85,14 @@
+         require(bool(rows), "empty training pool")
+         for r in rows:
+             require(
+-                r["source_policy"] == f"mix4k_{s}" and r["approval"] == "automatic_physics_and_replay",
++                r["source_policy"] == f"mix3k_{s}" and r["approval"] == "automatic_physics_and_replay",
+                 "unapproved policy",
+             )
+             policy.verify_rollout(path / "cache", r)
+         pool = policy.corrections(path, model_hash(s), registered=registered(s))
+         require(pool.count == x["windows"], "window count changed")
+         extras = []
+-        if s >= PAUSED:
++        if s >= RECOVERY_START:
+             extras, stats = collect_extras(root / str(s), s, rows, model_hash(s), registered(s))
+             merged.revisions.append(stats)
+         merged.append(pool, rows, root / str(s), extras, step=s)
+@@ -106,16 +106,11 @@
+     require(policy.recipe(cfg) == ((23, 6, 3, 0), (0.70, 0.20, 0.10, 0.0)), "wrong V5 loss recipe")
+     schedule = src.lr_schedule
+     lora = src.pytorch_vlm_lora
+-    if step >= correction_windows.SPLIT_FROM:
+-        # The remaining cosine tail is entirely below the floor. Express max(cosine, floor)
+-        # with equal endpoints, so that the trainer and checkpoint metadata agree.
+-        floor = correction_windows.LR_FLOOR
+-        progress = (step - schedule.warmup_steps) / (schedule.decay_steps - schedule.warmup_steps)
+-        tail = schedule.decay_lr + (schedule.peak_lr - schedule.decay_lr) * (1 + np.cos(np.pi * progress)) / 2
+-        require(0 < progress <= 1 and schedule.decay_lr <= tail <= floor, "nonconstant LR tail")
+-        require(lora.peak_lr == schedule.peak_lr, "unexpected LoRA LR scale")
+-        schedule = dataclasses.replace(schedule, peak_lr=floor, decay_lr=floor)
+-        lora = dataclasses.replace(lora, peak_lr=floor)
++    # Use the actual LR of yesterday's final three segments throughout this experiment.
++    floor = correction_windows.LR_FLOOR
++    require(step >= schedule.warmup_steps and lora.peak_lr == schedule.peak_lr, "unexpected parent schedule")
++    schedule = dataclasses.replace(schedule, peak_lr=floor, decay_lr=floor)
++    lora = dataclasses.replace(lora, peak_lr=floor)
+     return dataclasses.replace(
+         cfg,
+         pytorch_weight_path=str(checkpoint(step)),
+@@ -142,12 +137,12 @@
+         self.pool_root = pool_root
+         self.chain = read(pool_root / str(step) / "chain.json")
+         self.parent = checkpoint(step)
+-        self.norm = read(RUN / "m4.json")["sha256"]["assets/yellow_v4_mix/train/norm_stats.json"]
++        self.norm = read(RUN / "m3.json")["sha256"]["assets/yellow_v4_mix/train/norm_stats.json"]
+         self.proof = read(ROOT / str(step) / "checkpoint.json")["sha256"]
+         self.manifest = digest(yellow_v3.paths()[0] / "manifest.json")
+-        if step > 4000:
++        if step > 3000:
+             prior = read(self.parent / "sources.json")
+-            if step > PAUSED:
++            if step > RECOVERY_START:
+                 require(prior.get("window_sampler") == correction_windows.specification(), "sampler history changed")
+             if step > correction_windows.SPLIT_FROM:
+                 require(
+@@ -164,13 +159,13 @@
+             )
+
+     def make_loader(self, cfg, rank, world_size, step=0):
+-        norm, path = policy.parent_stats(M4)
++        norm, path = policy.parent_stats(M3)
+         require(
+             self.norm == digest(path) and cfg.batch_size == 32 and cfg.model.action_horizon == 50, "incompatible parent"
+         )
+         dc = dataclasses.replace(cfg.data.create(cfg.assets_dirs, cfg.model), norm_stats=norm)
+         pool = merged_pool(self.step, self.chain, root=self.pool_root)
+-        if self.step > 4000:
++        if self.step > 3000:
+             require(
+                 read(self.parent / "sources.json").get("recovery_pools", []) == pool.revisions[:-1],
+                 "historical recovery data changed",
+@@ -211,8 +206,10 @@
+             "sampling": "uniform scene, uniform approved branch, phase-weighted starts without replacement",
+             "window_sampler": correction_windows.specification(),
+             "recipe": "DAgger expert-only, V4 permutation continued with six substitutions",
++            "sampling_checkpoint": self.step,
++            "first_revision_only": self.step == 3000,
+             "lr": dataclasses.asdict(cfg.lr_schedule),
+-            "norm_parent": "yellow_v4_mix/4000",
++            "norm_parent": "yellow_v4_mix/3000",
+         }
+         if self.step >= correction_windows.SPLIT_FROM:
+             plan = correction_windows.revision_plan(self.step, self.chain)
+@@ -245,11 +242,10 @@
+
+     def restore_optimizer(self, optimizer, rank, device):
+         meta = torch.load(self.parent / "metadata.pt", map_location="cpu", weights_only=False)
+-        # Validate the parent using the settings that produced it. The first split segment
+-        # loads the original 6500-step AdamW state before applying the new learning rate.
+-        parent_cfg = cfg_for(before(self.step) if self.step > 4000 else self.step)
+-        require(
+-            meta["global_step"] == self.step and meta["config"]["name"] == (BASE if self.step == 4000 else CFG),
++        # First load the verified Mix optimizer with its original metadata.
++        parent_cfg = cfg_for(before(self.step)) if self.step > 3000 else config.get_config(BASE)
++        require(
++            meta["global_step"] == self.step and meta["config"]["name"] == (BASE if self.step == 3000 else CFG),
+             "wrong source",
+         )
+         parent_config = dataclasses.asdict(parent_cfg)
+@@ -271,8 +267,7 @@
+                     )
+         optimizer.load_state_dict(state)
+         require(len(optimizer.state) > 0, "missing AdamW state")
+-        if self.step >= correction_windows.SPLIT_FROM:
+-            require(all(g.get("lr_scale", 1.0) == 1.0 for g in optimizer.param_groups), "invalid LR multiplier")
++        require(all(g.get("lr_scale", 1.0) == 1.0 for g in optimizer.param_groups), "invalid LR multiplier")
+         # V4 did not save the worker RNGs. Use disjoint per-step streams across all rounds.
+         train_pytorch.set_seed(parent_cfg.seed + 100 * self.step, rank)
+         logging.info(
+--- a/loop/wave.sh
++++ b/loop/wave.sh
+@@ -8,7 +8,7 @@
+ python -c 'from shared import validate_checkpoint; import sys;print(validate_checkpoint(int(sys.argv[1])))' "$step"
+ pids=()
+ if [[ $groups == *D* ]]; then
+-  CUDA_VISIBLE_DEVICES="" LP_NUM_THREADS=2 python "$RUN/loop/replay_queue.py" "$step" >"$RUN/logs/$step.$sequence.expert.log" 2>&1 &
++  CUDA_VISIBLE_DEVICES="" LP_NUM_THREADS=2 python "$RUN/dagger_loop/replay_queue.py" "$step" >"$RUN/logs/$step.$sequence.expert.log" 2>&1 &
+   replay=$!
+ fi
+ # Same checkpoint on each worker, disjoint scene ids. Release all workers before torchrun.
+@@ -19,7 +19,7 @@
+   # Each worker owns disjoint scene IDs. collect.py verifies and skips any completed case.
+   for attempt in 1 2 3; do
+     if CUDA_VISIBLE_DEVICES=$gpu WORKER=$worker WORKERS=$jobs LP_NUM_THREADS=4 \
+-      python -u "$RUN/loop/collect.py" "$step" "$rank" "$groups"; then
++      python -u "$RUN/dagger_loop/collect.py" "$step" "$rank" "$groups"; then
+       return 0
+     else
+       result=$?
+--- a/through_8000/collect_only.py
++++ b/through_8000/collect_only.py
+@@ -3,7 +3,7 @@
+ import argparse
+ import traceback
+
+-from cadence import PAUSED
++from cadence import RECOVERY_START
+ from cadence import STEPS
+ from cadence import after
+ from cadence import before
+@@ -25,13 +25,12 @@
+     require(not (ROOT / str(step) / "DV.done").exists(), "collection already finished")
+     next_step = after(step) if step < STEPS[-1] else None
+     require(next_step is None or not checkpoint(next_step).exists(), "a newer checkpoint exists")
+-    src = read(checkpoint(step) / "sources.json")
+-    require(
+-        src["end_step"] == step and src["corrections"] == read(ROOT / str(before(step)) / "chain.json"),
+-        "source changed",
+-    )
+-    trained = sum(row["accepted"] for row in src["corrections"])
+-    require(trained == read(ROOT / str(before(step)) / "quota.json")["total"], "trained scene count mismatch")
++    trained = 0
++    if step > STEPS[0]:
++        src = read(checkpoint(step) / "sources.json")
++        require(src["end_step"] == step and src["corrections"] == read(ROOT / str(before(step)) / "chain.json"), "source changed")
++        trained = sum(row["accepted"] for row in src["corrections"])
++        require(trained == read(ROOT / str(before(step)) / "quota.json")["total"], "trained scene count mismatch")
+     try:
+         info = collect_until_ready(step)
+         quota = read(ROOT / str(step) / "quota.json")
+@@ -58,5 +57,5 @@
+
+ if __name__ == "__main__":
+     parser = argparse.ArgumentParser(description=__doc__)
+-    parser.add_argument("step", type=int, nargs="?", choices=STEPS[1:], default=PAUSED)
++    parser.add_argument("step", type=int, nargs="?", choices=STEPS, default=RECOVERY_START)
+     main(parser.parse_args().step)
+--- a/through_8000/through_8000.py
++++ b/through_8000/through_8000.py
+@@ -1,4 +1,4 @@
+-"""Resume the single MYK job through 8k, including the final validation and held-out evaluation."""
++"""Run the isolated MYK Mix 3k branch through 8k, including the final validation and held-out evaluation."""
+
+ import os
+ from pathlib import Path
+@@ -27,7 +27,7 @@
+ import train_segment
+
+ HERE = Path(__file__).resolve().parent
+-TARGETS = tuple(range(5500, 8001, 500))
++TARGETS = STEPS[1:]
+ FINAL = TARGETS[-1]
+
+
+@@ -37,7 +37,7 @@
+         subprocess.run(
+             [sys.executable, "-B", "-u", str(script), str(step)],
+             check=True,
+-            cwd=RUN / "sim",
++            cwd=RUN / "dagger_sim",
+             env=env,
+             stdout=log,
+             stderr=subprocess.STDOUT,
+@@ -61,15 +61,26 @@
+
+
+ def main():
+-    subprocess.run(["sha256sum", "--quiet", "-c", "active.sha256"], check=True, cwd=RUN)
++    subprocess.run(["sha256sum", "--quiet", "-c", "dagger-active.sha256"], check=True, cwd=RUN)
+     subprocess.run(["sha256sum", "--quiet", "-c", "pipeline.sha256"], check=True, cwd=HERE)
+     require(os.environ["CUDA_VISIBLE_DEVICES"] == "4,5,6,7", "wrong devices")
+-    require(STEPS[STEPS.index(5000) + 1 :] == TARGETS and FINAL == 8000, "unexpected schedule")
++    require(STEPS == tuple(range(3000, 8001, 500)) and FINAL == 8000, "unexpected schedule")
+     require(
+-        not any((ROOT / str(s) / "recap/H.json").exists() for s in STEPS if s < FINAL), "H already evaluated earlier"
++        not any((ROOT / str(s) / "rollouts/H.json").exists() for s in STEPS if s < FINAL), "H already evaluated earlier"
+     )
+     require(collect_only.__file__ == str(HERE / "collect_only.py"), "wrong collection entry point")
+-    require(checkpoint(5500).is_dir(), "first handoff must follow the 5500 save")
++    require(checkpoint(3000).is_dir(), "Mix 3k missing")
++    if not (ROOT / "3000/DV.done").exists():
++        if not (RUN / "status.json").exists():
++            status(3000, "paused", checkpoint=str(checkpoint(3000)), devices=[4,5,6,7], target=3500, collection_done=False)
++        if read(RUN / "status.json")["phase"] == "autonomous_and_expert":
++            require((RUN / "reports/collection-switch.json").exists() and not (ROOT / "3000/recap").exists(),
++                    "collection handoff incomplete")
++            status(3000, "paused", target=3500, collection_done=False, devices=[4,5,6,7])
++        collect_only.main(3000)
++    if not (RUN / "reports/verified-inputs-3000.json").exists():
++        verify(HERE / "verify_round.py",3000)
++    confirm_pool(3000)
+     for target in TARGETS:
+         start = before(target)
+         inputs = confirm_pool(start)
+@@ -111,7 +122,7 @@
+         collection_done=True,
+         devices=[4, 5, 6, 7],
+         validation=read(RUN / "curve.json")[-1],
+-        held_out=read(root / "recap/H.json")["counts"],
++        held_out=read(root / "rollouts/H.json")["counts"],
+         trained_corrections=report["prior_trained_scenes"],
+         total_corrections=report["all_scenes"],
+         new_episodes=report["new_scenes"],
+--- a/through_8000/verify_round.py
++++ b/through_8000/verify_round.py
+@@ -21,7 +21,7 @@
+
+ def verify(step):
+     root = ROOT / str(step)
+-    require(step in STEPS[1:] and (root / "DV.done").exists(), "collection is not finished")
++    require(step in STEPS and (root / "DV.done").exists(), "collection is not finished")
+     q = read(root / "quota.json")
+     stage = Round(step)
+     next_step = after(step) if step < STEPS[-1] else None
+@@ -30,7 +30,7 @@
+     ids = [ep for group in pool.families for ep in group]
+     require(sorted(ids) == list(range(len(pool.episodes))), "misassigned branch")
+     require(
+-        read(checkpoint(step) / "sources.json").get("recovery_pools", []) == pool.revisions[:-1],
++        (read(checkpoint(step) / "sources.json").get("recovery_pools", []) if step != 3000 else []) == pool.revisions[:-1],
+         "branch history mismatch",
+     )
+     for ep in ids:
+@@ -43,12 +43,28 @@
+             and np.isfinite(sample["actions"]).all(),
+             "missing data",
+         )
+-    d, v = [read(root / f"recap/{g}.json")["episodes"] for g in ("D", "V")]
+-    prev = {r["case"]: r for r in read(ROOT / str(before(step)) / "recap/V.json")["episodes"]}
++    d, v = [read(root / f"rollouts/{g}.json")["episodes"] for g in ("D", "V")]
++    prev = {r["case"]: r for r in read(RUN / "provenance/reference_v.json")["episodes"]}
+     require(len(d) == q["attempted"] and len(v) == len(prev) == 16, "incorrect split sizes")
+     require(not {x["scene_sha256"] for x in d}.intersection(x["scene_sha256"] for x in v), "split overlap")
+     keys = ("scene_sha256", "scene_seed", "seed")
+     require(all(all(r[k] == prev[r["case"]][k] for k in keys) for r in v), "validation split drift")
++    # These seed intervals are disjoint from all prior Mix-4k DAgger and RECAP collections.
++    for r in d:
++        idx = int(r["case"][1:])
++        lo = 310000000 + idx * 1000
++        require(
++            2001 <= idx < 50000
++            and lo <= r["scene_seed"] < lo + 1000
++            and r["seed"] == r["scene_seed"] + 700000000
++            and r["model_id"] == f"mix3k_{step}"
++            and r["path"].startswith(f"rounds/{step}/rollouts/D/")
++            and r["split"] == "train",
++            "foreign D rollout",
++        )
++    require(all(r["model_id"] == f"mix3k_{step}" and r["split"] == "val" for r in v), "foreign validation")
++    require(not any(r["usable_for_value"] for r in d + v), "value collection disabled")
++    require(not any((root / "rollouts").glob("*/*/trajectory.npz")), "full autonomous archive not allowed")
+     primary = {r["case"]: r for r in read(root / "pool/manifest.json")}
+     active = []
+     for r in d + v:
+--- a/through_8000/verify_segment.py
++++ b/through_8000/verify_segment.py
+@@ -72,6 +72,12 @@
+     )
+     for v in states.values():
+         require(int(v["step"]) == step and finite(v["exp_avg"]) and finite(v["exp_avg_sq"]), "invalid optimizer state")
++    require(s["lr"] == meta["config"]["lr_schedule"]
++            and s["lr"]["peak_lr"] == s["lr"]["decay_lr"] == LR_FLOOR
++            and meta["config"]["pytorch_vlm_lora"]["peak_lr"] == LR_FLOOR
++            and all(g["lr"] == LR_FLOOR for g in opt["param_groups"]), "fixed LR drift")
++    if parent == 3000:
++        require(s["first_revision_only"] and len(s["corrections"]) == 1 and "revision_plan" not in s, "unexpected history")
+     if parent >= SPLIT_FROM:
+         require(
+             s.get("revision_plan") == revision_plan(parent, s["corrections"])
+--- a/sim/rollout.py
++++ b/sim/rollout.py
+@@ -187,6 +187,7 @@
+                 "device": args.device, "state_action_units": "metres, rotation-vector radians, gripper open-positive"}
+     metadata["friction"] = sample.get("friction")
+     write_json(args.out / "metadata.json", metadata)
++    sparse = getattr(args, "fork_checks", False)
+     images, wrists, states, requested, applied = [], [], [], [], []
+     start_time = time.monotonic()
+     with ExitStack() as stack:
+@@ -209,8 +210,10 @@
+                 log_row(events, {"event": "rejected_action", "frame": tick, "chunk_id": chunk_id,
+                                  "action": desired.tolist(), "reason": error})
+                 break
+-            images.append(base)
+-            wrists.append(wrist)
++            # Keep just the two-camera frames at candidate intervention ticks.
++            if not sparse or tick % 10 == 0:
++                images.append(base)
++                wrists.append(wrist)
+             states.append(state)
+             requested.append(desired)
+             applied.append(actual)
+@@ -226,8 +229,9 @@
+                 stop = "success"
+                 break
+         base, wrist, state = sim.observe()
+-        images.append(base)
+-        wrists.append(wrist)
++        if not sparse:
++            images.append(base)
++            wrists.append(wrist)
+         states.append(state)
+         checks = sim.checks
+         success = stop == "success"
+@@ -237,20 +241,23 @@
+                    "first_grasp_s": checks.first_grasp_s, "first_lift_s": checks.first_lift_s,
+                    "block_wall_contact_s": checks.wall_contact_s, "jaw_wall_contact_s": checks.jaw_wall_contact_s,
+                    "stable_in_target_s": checks.stable_s, "last_contact_metrics": final_metrics}
+-        np.savez_compressed(args.out / "trajectory.npz", image=images, wrist_image=wrists, state=states,
+-                            actions=np.asarray(applied, dtype=np.float32).reshape(-1, 7),
+-                            requested_actions=np.asarray(requested, dtype=np.float32).reshape(-1, 7))
+-        with av.open(str(args.out / "preview.mp4"), "w") as video:
+-            stream = video.add_stream("libx264", rate=FPS)
+-            stream.width, stream.height, stream.pix_fmt = 448, 168, "yuv420p"
+-            stream.options = {"preset": "veryfast", "threads": "2"}
+-            for base, wrist in zip(images, wrists, strict=True):
+-                frame = av.VideoFrame.from_ndarray(np.concatenate((base, wrist), axis=1), format="rgb24")
+-                video.mux(stream.encode(frame))
+-            video.mux(stream.encode())
++        if sparse:
++            np.savez_compressed(args.out / "fork_frames.npz", ticks=np.arange(0, len(applied), 10),
++                                image=np.asarray(images), wrist_image=np.asarray(wrists))
++        else:
++            with av.open(str(args.out / "preview.mp4"), "w") as video:
++                stream = video.add_stream("libx264", rate=FPS)
++                stream.width, stream.height, stream.pix_fmt = 448, 168, "yuv420p"
++                stream.options = {"preset": "veryfast", "threads": "2"}
++                for base, wrist in zip(images, wrists, strict=True):
++                    frame = av.VideoFrame.from_ndarray(np.concatenate((base, wrist), axis=1), format="rgb24")
++                    video.mux(stream.encode(frame))
++                video.mux(stream.encode())
+     summary["wall_seconds"] = time.monotonic() - start_time
+     write_json(args.out / "summary.json", summary)
+     print(json.dumps(summary, indent=2), flush=True)
++    return dict(state=np.asarray(states), actions=np.asarray(applied, dtype=np.float32).reshape(-1, 7),
++                requested_actions=np.asarray(requested, dtype=np.float32).reshape(-1, 7))
+
+
+ def main():
+--- a/sim/verify.py
++++ b/sim/verify.py
+@@ -14,3 +14,3 @@
+
+-def verify(folder):
++def verify(folder, *, observed=None):
+     meta = json.loads((folder / "metadata.json").read_text())
+@@ -22,15 +22,29 @@
+     assert summary["observation_frames"] == n + 1
+-    with np.load(folder / "trajectory.npz") as data:
+-        for key in ("image", "wrist_image"):
+-            rgb = data[key]
+-            assert rgb.shape == (n + 1, 168, 224, 3) and rgb.dtype == np.uint8
+-            assert rgb.max() > rgb.min()
+-        assert data["state"].shape == (n + 1, 7)
+-        assert data["actions"].shape == data["requested_actions"].shape == (n, 7)
++    assert meta["usable_for_value"] is False and not (folder / "trajectory.npz").exists()
++    if observed is not None:
++        assert observed["state"].shape == (n + 1, 7)
++        assert observed["actions"].shape == observed["requested_actions"].shape == (n, 7)
+         for key in ("state", "actions", "requested_actions"):
+-            assert np.isfinite(data[key]).all()
+-        np.testing.assert_allclose(data["state"][:-1], [r["state"] for r in records])
+-        np.testing.assert_allclose(data["state"][1:], [r["next_state"] for r in records])
+-        np.testing.assert_allclose(data["actions"], [r["applied_action"] for r in records])
+-        np.testing.assert_allclose(data["requested_actions"], [r["requested_action"] for r in records])
++            assert np.isfinite(observed[key]).all()
++        np.testing.assert_allclose(observed["state"][:-1], [r["state"] for r in records])
++        np.testing.assert_allclose(observed["state"][1:], [r["next_state"] for r in records])
++        np.testing.assert_allclose(observed["actions"], [r["applied_action"] for r in records])
++        np.testing.assert_allclose(observed["requested_actions"], [r["requested_action"] for r in records])
++    for key in ("state", "next_state", "requested_action", "applied_action"):
++        a = np.array([r[key] for r in records])
++        assert a.shape == (n, 7) and np.isfinite(a).all()
++    np.testing.assert_allclose([r["state"] for r in records[1:]], [r["next_state"] for r in records[:-1]])
++    if meta["split"] == "D":
++        assert not (folder / "preview.mp4").exists()
++        with np.load(folder / "fork_frames.npz") as frames, np.load(folder / "snapshots.npz") as snap:
++            ticks = np.arange(0, n, 10)
++            np.testing.assert_array_equal(frames["ticks"], ticks)
++            np.testing.assert_array_equal(snap["ticks"][:len(ticks)], ticks)
++            assert set(frames.files) == {"image","wrist_image","ticks"}
++            for key in ("image", "wrist_image"):
++                rgb = frames[key]
++                assert rgb.shape == (len(ticks), 168, 224, 3) and rgb.dtype == np.uint8
++                assert rgb.max() > rgb.min()
++    else:
++        assert meta["split"] in ("V","H") and not (folder / "fork_frames.npz").exists()
+     previous_end = 0.0
+@@ -41,4 +55,5 @@
+         assert np.isclose(previous_end, (i + 1) / meta["fps"], atol=0.0006)
+-    with av.open(str(folder / "preview.mp4")) as clip:
+-        assert sum(1 for _ in clip.decode(video=0)) == n + 1
++    if meta["split"] != "D":
++        with av.open(str(folder / "preview.mp4")) as clip:
++            assert sum(1 for _ in clip.decode(video=0)) == n + 1
+     assert summary["reward"] == int(summary["success"])
+@@ -67,3 +82,4 @@
+     return {"verified": True, "source": meta["action_source"], "steps": n,
+-            "frames_per_camera": n + 1, "predictions": len(predictions),
++            "stored_fork_pairs": len(range(0,n,10)) if meta["split"] == "D" else 0,
++            "usable_for_value": False, "capture": meta["capture"], "predictions": len(predictions),
+             "rtc_handoffs": len(handoffs), "terminal_reason": summary["terminal_reason"], "reward": summary["reward"]}

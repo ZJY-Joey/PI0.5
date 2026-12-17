@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>黄块入槽 · 同场对照</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:var(--background,#fff);color:var(--foreground,#152e40);font:14px/1.55 var(--font-sans,"Noto Sans CJK SC"),"PingFang SC",sans-serif;font-variant-numeric:tabular-nums;--quiet:var(--muted-foreground,#53697a);--edge:var(--border,#d9e3ed);--one:var(--chart-1,#2556b2);--two:var(--chart-2,#c45512);--both:var(--chart-3,#008876);--rest:var(--muted-foreground,#708193)}
+header,.flex,.legend,#case{display:flex;align-items:center;flex-wrap:wrap;gap:7px 13px}
+header,.flex{justify-content:space-between}
+h3{font-size:15px;margin:0;letter-spacing:.2px}
+nav{display:flex;align-items:center;gap:4px}
+button,select{font:inherit;font-size:12px;background:transparent;color:var(--quiet);cursor:pointer;padding:5px 8px;border:1px solid transparent;border-radius:var(--radius,7px)}
+button[aria-pressed=true]{background:var(--muted,#e9f0fa);color:var(--foreground,#112c44);font-weight:650}
+button:hover,select:hover{background:var(--accent,#eaf2fc);color:var(--accent-foreground,#152b42)}
+select{background:var(--card,#fff);color:var(--card-foreground,#112c44);border-color:var(--edge)}
+option{background:var(--card,#fff);color:var(--card-foreground,#112c44)}
+button:focus-visible,select:focus-visible,svg:focus-visible{outline:2px solid var(--ring,#346ac1);outline-offset:-1px}
+table{border-collapse:collapse;width:100%;margin:9px 0 15px;text-align:right;font-size:13px}
+th,td{padding:7px 4px 7px 0;white-space:nowrap;border-bottom:1px solid var(--edge)}
+th{font-weight:500;color:var(--quiet);font-size:12px}
+td:first-child,th:first-child{text-align:left}
+td:first-child{font-weight:600}
+td span{color:var(--quiet);font-size:11px;margin-left:7px;font-weight:400}
+td.rate{font-weight:700;color:var(--one)}
+.legend{font-size:12px;color:var(--quiet);margin:8px 0 2px}
+.legend span{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.legend b{font-weight:650;color:var(--foreground,#152e40)}
+i{width:9px;height:9px;display:inline-block}
+.a{background:var(--one);border-radius:50%}
+.b{background:var(--two);transform:rotate(45deg);width:8px;height:8px}
+.c{border:2px solid var(--both);border-radius:50%;width:10px;height:10px}
+.d{border:1px solid var(--rest);opacity:.72}
+#bar{height:6px;display:flex;gap:2px;border-radius:4px;overflow:hidden;margin-top:10px}
+#map{line-height:0}
+svg{width:100%;overflow:visible;touch-action:pan-y;cursor:crosshair}
+svg text{font-family:inherit;font-size:11px;fill:var(--quiet)}
+svg .grid{stroke:var(--edge);stroke-width:.8}
+#case{font-size:12px;min-height:37px;border-top:1px solid var(--edge);border-bottom:1px solid var(--edge);padding:7px 0;color:var(--quiet)}
+#case b{color:var(--foreground,#1c3448)}
+#case strong{color:var(--both)}
+p{font-size:11.5px;color:var(--quiet);margin:7px 0 0}
+@media(max-width:540px){td span{display:none}table{font-size:12px}th,.legend,#case{font-size:11.5px}td,th{padding:7px 2px 7px 0}.legend{gap:6px 12px}header,.flex{gap:6px}select{font-size:11.5px}}
+@media(max-width:370px){th,td,table{font-size:11px}nav button{padding:4px 5px}}
+@media(min-width:980px){#lower{display:grid;grid-template-columns:minmax(270px,34%) minmax(0,1fr);gap:30px}#controls{padding:18px 0 0}#controls .flex{display:grid;gap:14px}.legend{display:grid;grid-template-columns:1fr 1fr;gap:18px 12px;margin-top:18px}table{font-size:15px}th{font-size:14px}td,th{padding:10px 9px 10px 0}}
+</style>
+</head>
+<body>
+<header><h3 id="headline">自主入槽测试</h3><nav aria-label="选择采样区域"></nav></header>
+<table><thead><tr><th>模型</th><th>夹住</th><th>提起</th><th>入槽</th><th>成功率</th><th>提起后成功</th></tr></thead><tbody></tbody></table>
+<div id="lower">
+  <section id="controls">
+    <div class="flex"><h3>相同摆位的入槽结果</h3><select aria-label="选择比较的两个模型" id="compare"></select></div>
+    <div id="bar" aria-hidden="true"></div>
+    <div class="legend"></div>
+    <p id="pairtext"></p>
+  </section>
+  <section>
+    <div id="map"></div>
+    <div id="case" aria-live="polite"></div>
+    <p>每个点代表一个黄块初始位置，坐标单位为毫米。移动指针或轻触可查看该场结果。近区和宽区按采样分组，两组的摆位范围有重叠。</p>
+  </section>
+</div>
+<script>
+const all=__TEST_ROWS__;
+const four=all[0][4].length===4;
+const names=four?['DAgger 6k','DAgger 8k','RECAP Ⅰ','RECAP Ⅱ']:['DAgger','RECAP Ⅰ','RECAP Ⅱ'];
+const short=four?['6k','8k','R1','R2']:['DAgger','R1','R2'];
+const labels=['未夹住','未提起','未到槽口','到槽未稳','控制中止','成功'];
+const steps=four?['验证选中','最终权重','6k + 500 步','6k + 500 步']:['6,000 步','+500 步','+500 步'];
+const pairs=four?[[1,0],[1,2],[1,3],[2,0],[3,0],[3,2]]:[[1,0],[2,0],[2,1]];
+const colors=['var(--one)','var(--two)','var(--both)','var(--rest)'];
+const q=s=>document.querySelector(s);
+const pct=(x,n)=>n?Number((100*x/n).toFixed(1))+'%':'—';
+let area=0,active=null;
+const values=(r,a,b)=>r[4][a]===5?(r[4][b]===5?2:0):(r[4][b]===5?1:3);
+function render(){
+ const rows=area===0?all:all.filter(t=>t[1]===area);
+ const n=rows.length;
+ q('#headline').textContent=n+' 个场景 · 每个模型各跑一次';
+ document.querySelectorAll('nav button').forEach((b,i)=>b.setAttribute('aria-pressed',String(area===i)));
+ q('tbody').innerHTML=names.map((m,i)=>{
+   const g=rows.filter(r=>r[5][i]).length,l=rows.filter(r=>r[6][i]).length,s=rows.filter(r=>r[4][i]===5).length;
+   return '<tr><td>'+m+'<span>'+steps[i]+'</span></td><td>'+g+'</td><td>'+l+'</td><td>'+s+'</td><td class="rate">'+pct(s,n)+'</td><td>'+pct(s,l)+'</td></tr>';
+ }).join('');
+ const [a,b]=pairs[+q('#compare').value];
+ const groups=[0,1,2,3].map(j=>rows.filter(r=>values(r,a,b)===j).length);
+ q('#bar').innerHTML=groups.map((v,i)=>v?'<div style="flex:'+v+';background:'+colors[i]+';opacity:'+(i===3 ? .36:1)+'"></div>':'').join('');
+ q('.legend').innerHTML=['仅 '+short[a]+' 成功','仅 '+short[b]+' 成功','都成功','都失败'].map((t,i)=>'<span><i class="'+'abcd'[i]+'"></i>'+t+' <b>'+groups[i]+'</b></span>').join('');
+ const delta=groups[0]-groups[1];
+ q('#pairtext').textContent=delta===0?'两个模型成功场数相同。':names[delta>0?a:b]+' 比 '+names[delta>0?b:a]+' 多成功 '+Math.abs(delta)+' 场。';
+ const w=Math.max(265,Math.floor(q('#map').getBoundingClientRect().width)),h=Math.min(316,Math.max(236,w*.425));
+ const x=z=>48+(z+950)/600*(w-72),y=z=>20+(450-z)/800*(h-55);
+ let svg='<svg role="img" tabindex="0" aria-label="各摆位成败散点图，左右方向键切换场景" viewBox="0 0 '+w+' '+h+'">';
+ for(const v of [-300,-100,100,300]){
+   svg+='<line class="grid" x1="48" x2="'+(w-24)+'" y1="'+y(v)+'" y2="'+y(v)+'"/><text text-anchor="end" x="40" y="'+(y(v)+4)+'">'+v+'</text>';
+ }
+ for(const v of (w<450?[-900,-750,-600,-450]:[-900,-800,-700,-600,-500,-400])){
+   svg+='<line class="grid" x1="'+x(v)+'" x2="'+x(v)+'" y1="20" y2="'+(h-35)+'"/><text text-anchor="middle" x="'+x(v)+'" y="'+(h-16)+'">'+v+'</text>';
+ }
+ svg+='<text x="12" y="18">Y</text><text x="'+(w-12)+'" y="'+(h-16)+'">X</text>';
+ const size=w<465?3.5:4.5;
+ for(const j of [3,2,0,1]){
+   rows.filter(r=>values(r,a,b)===j).forEach(r=>{
+     const cx=x(r[2]),cy=y(r[3]),c=colors[j],f=j<2?c:'var(--background,#fff)';
+     svg+='<g transform="translate('+cx+','+cy+')" fill="'+f+'" stroke="'+(j<2?'var(--background,#fff)':c)+'" stroke-width="'+(j===2?1.9:1)+'" opacity="'+(j===3 ? .65:.94)+'">';
+     if(j===0||j===2)svg+='<circle r="'+size+'"/>';
+     else svg+='<rect x="'+(-size*.8)+'" y="'+(-size*.8)+'" width="'+size*1.6+'" height="'+size*1.6+'" transform="rotate('+(j===1?45:0)+')"/>';
+     svg+='</g>';
+   });
+ }
+ q('#map').innerHTML=svg+'<circle id="ring" stroke="var(--foreground,#123147)" stroke-width="1.4" fill="none" r="'+(size+3.1)+'" /></svg>';
+ const el=q('svg');
+ const choose=r=>{
+   active=r;
+   q('#ring').setAttribute('cx',x(r[2]));q('#ring').setAttribute('cy',y(r[3]));
+   q('#case').innerHTML='<b>'+r[0]+' · '+(r[1]===1?'近区':'宽区')+'</b><span>('+r[2].toFixed(1)+', '+r[3].toFixed(1)+')</span>'+short.map((m,i)=>'<span>'+m+' '+(r[4][i]===5?'<strong>成功</strong>':labels[r[4][i]])+'</span>').join('');
+ };
+ const move=e=>{
+   const rect=el.getBoundingClientRect(),px=(e.clientX-rect.left)*w/rect.width,py=(e.clientY-rect.top)*h/rect.height;
+   const d=r=>Math.hypot(px-x(r[2]),py-y(r[3]));
+   choose(rows.reduce((best,r)=>d(best)<d(r)?best:r));
+ };
+ el.onpointermove=move;el.onpointerdown=move;
+ el.onkeydown=e=>{if(['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();choose(rows[(rows.indexOf(active)+(e.key==='ArrowRight'?1:-1)+n)%n]);}};
+ choose(rows.includes(active)?active:rows[0]);
+}
+q('#compare').innerHTML=pairs.map(([a,b],i)=>'<option value="'+i+'">'+names[a]+' 与 '+names[b]+'</option>').join('');
+q('#compare').onchange=render;
+['全部','近区','宽区'].forEach((t,i)=>{
+ const btn=document.createElement('button');btn.textContent=t;btn.onclick=()=>{area=i;render()};q('nav').appendChild(btn);
+});
+render();
+let width=q('#map').clientWidth;
+new ResizeObserver(()=>{const next=q('#map').clientWidth;if(next!==width){width=next;render();}}).observe(q('#map'));
+</script>
+</body></html>
