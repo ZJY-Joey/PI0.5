@@ -29,6 +29,7 @@ import gc
 import json
 import logging
 import os
+from pathlib import Path
 import platform
 import shutil
 import time
@@ -353,15 +354,19 @@ def log_memory_usage(device, step, phase="unknown"):
 
 
 def train_loop(config: _config.TrainConfig):
-    if config.pytorch_train_action_expert_only and not config.pytorch_weight_path:
-        raise ValueError("Action-expert fine-tuning requires --pytorch-weight-path pointing to the π0.5 base weights")
-
     is_v5 = config.name.startswith("pi05_ur10e_yellow_v5_")
     if is_v5:
         if config.overwrite:
             raise ValueError("V5 requires a separate output or --resume")
+        if not config.pytorch_weight_path:
+            raise ValueError("Pass --pytorch-weight-path with a V5 DAgger checkpoint")
+        # Reject incompatible parents before initializing DDP or creating an experiment directory.
+        recap.dagger_sources(Path(config.pytorch_weight_path))
         if not has_vlm_lora(os.path.join(config.pytorch_weight_path, "model.safetensors")):
-            raise ValueError("V5 requires a V4 LoRA + Action Expert parent")
+            raise ValueError("V5 DAgger parent is missing LoRA weights")
+    elif config.pytorch_train_action_expert_only and not config.pytorch_weight_path:
+        raise ValueError("Action-expert fine-tuning requires --pytorch-weight-path pointing to the π0.5 base weights")
+
     use_ddp, local_rank, device = setup_ddp()
     is_main = (not use_ddp) or (dist.get_rank() == 0)
     set_seed(config.seed, local_rank)

@@ -1258,18 +1258,19 @@ _CONFIGS.extend(
     ]
 )
 
-# All four arms start from the same V4 LoRA checkpoint and keep its exact normalization.
-_YELLOW_V5_BASE = next(c for c in _CONFIGS if c.name == "pi05_ur10e_yellow_v4_ft")
+# V5 post-training starts from a V5 DAgger checkpoint supplied at run time.
 _CONFIGS.extend(
     dataclasses.replace(
-        _YELLOW_V5_BASE,
+        _YELLOW_V2_BASE,
         name=f"pi05_ur10e_yellow_v5_{_variant}",
         data=dataclasses.replace(
-            _YELLOW_V5_BASE.data,
+            _YELLOW_V2_BASE.data,
             repo_id="yellow_v5/train",
+            v4_photometric_augmentation=True,
             advantage_conditioned=_variant in ("recap", "joint"),
         ),
-        lr_schedule=dataclasses.replace(_YELLOW_V5_BASE.lr_schedule, decay_steps=1_000),
+        pytorch_vlm_lora=dataclasses.replace(_YELLOW_V2_BASE.pytorch_vlm_lora, peak_lr=1e-5),
+        lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=100, peak_lr=1e-5, decay_steps=1_000, decay_lr=1e-6),
         num_train_steps=1_000,
         max_train_steps=1_000,
         pytorch_save_steps=(500, 1_000),

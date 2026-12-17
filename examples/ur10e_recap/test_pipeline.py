@@ -118,6 +118,26 @@ def recording(root, idx, split, *, success=False, assisted=False):
     write_table(path / "frames.csv", ["trial_id", "camera_id", "capture_ns", "receipt_ns", "video_index"], rows)
 
 
+def dagger_fixture(parent):
+    stats = normalize.NormStats(mean=np.zeros(7), std=np.ones(7), q01=-np.ones(7), q99=np.ones(7))
+    norm = parent / "assets/yellow_v5/train/norm_stats.json"
+    normalize.save(norm.parent, {"state": stats, "actions": stats})
+    model = Probe()
+    model.paligemma_with_expert.add_vlm_lora()
+    safetensors.torch.save_model(model, parent / "model.safetensors")
+    sources = {
+        "config": "pi05_ur10e_yellow_v5_sim",
+        "experiment": "v5_base",
+        "start_step": 4610,
+        "end_step": 5000,
+        "parent_sha256": "a" * 64,
+        "norm_sha256": sha256(norm),
+        "corrections": [{"step": 4610, "accepted": 115, "model_sha256": "a" * 64}],
+    }
+    (parent / "sources.json").write_text(json.dumps(sources))
+    return sources
+
+
 def fixture(root):
     recordings = root / "recordings"
     recording(recordings, 1, "train", success=True)
@@ -128,11 +148,7 @@ def fixture(root):
     prepare.prepare(recordings, root / "real")
     value.train(root / "real", root / "labels", epochs=1)
     parent = root / "parent"
-    stats = normalize.NormStats(mean=np.zeros(7), std=np.ones(7), q01=-np.ones(7), q99=np.ones(7))
-    normalize.save(parent / "assets/yellow_v4_mix/train", {"state": stats, "actions": stats})
-    model = Probe()
-    model.paligemma_with_expert.add_vlm_lora()
-    safetensors.torch.save_model(model, parent / "model.safetensors")
+    dagger_fixture(parent)
     v4, corr = root / "v4", root / "corrections"
     manifest = []
     for folder in [v4, corr]:
@@ -140,16 +156,17 @@ def fixture(root):
     for kind, split in itertools.product(("sim", "real"), ("train", "val", "test")):
         manifest.append({"kind": kind, "name": kind + "_" + split, "length": 72, "split": split})
     branch = {
-        "name": "corr_P_D001",
+        "name": "corr_mix4k_5000_D301",
         "kind": "sim",
         "split": "train",
-        "case": "D001",
+        "case": "D301",
         "approved": True,
-        "source_policy": "P",
+        "train_allowed": True,
+        "source_policy": "mix4k_5000",
         "model_sha256": sha256(parent / "model.safetensors"),
         "length": 72,
     }
-    (corr / "starts.csv").write_text("name,local_start\ncorr_P_D001,2\ncorr_P_D001,4\n")
+    (corr / "starts.csv").write_text(f"name,local_start\n{branch['name']},2\n{branch['name']},4\n")
     for rows, folder in ((manifest, v4), ([branch], corr)):
         (folder / "manifest.json").write_text(json.dumps(rows))
         for r in rows:
@@ -171,23 +188,132 @@ def fixture(root):
 
 
 class TestPipeline(unittest.TestCase):
+    def test_dagger_parent_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent = root / "parent"
+            sources = dagger_fixture(parent)
+            norm = parent / "assets/yellow_v5/train/norm_stats.json"
+            cfg = dataclasses.replace(
+                get_config("pi05_ur10e_yellow_v5_recap"),
+                pytorch_weight_path=str(parent),
+                checkpoint_base_dir=str(root),
+                exp_name="must-not-start",
+            )
+            self.assertEqual(policy.parent_stats(parent)[1], sources)
+            with self.assertRaisesRegex(ValueError, "V5 DAgger"):
+                train_pytorch.train_loop(dataclasses.replace(cfg, pytorch_weight_path=None))
+            source_file = parent / "sources.json"
+            for invalid in (
+                {"config": "pi05_ur10e_yellow_v4_mix"},
+                {"config": "pi05_ur10e_yellow_v5_base"},
+                {"config": "pi05_ur10e_yellow_v5_recap"},
+                {"config": "pi05_ur10e_yellow_v5_joint"},
+                {"norm_sha256": "0" * 64},
+                {"corrections": []},
+                {"corrections": [{"step": 4610, "accepted": 115}], "parent_sha256": None},
+                {"corrections": [{**sources["corrections"][0], "accepted": "115"}]},
+                {"end_step": 4610},
+                {"parent_sha256": "b" * 64},
+            ):
+                source_file.write_text(json.dumps({**sources, **invalid}))
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "V5 DAgger"):
+                    policy.make_loader(cfg)
+            source_file.write_text(json.dumps(sources))
+            # A V4 normalization file, even with identical bytes, must never be used as fallback.
+            norm.parents[1].rename(parent / "assets/yellow_v4_mix")
+            with self.assertRaisesRegex(ValueError, "yellow_v5/train"):
+                preflight.check_parent(parent)
+            source_file.unlink()
+            with self.assertRaisesRegex(ValueError, "V5 DAgger"):
+                train_pytorch.train_loop(cfg)
+            self.assertFalse(cfg.checkpoint_dir.exists())
+
+    def test_timeout_end_labels(self):
+        # Discard a timeout before the quantile calculation, even under a negative threshold.
+        row = {"name": "late", "length": 900, "success": False, "terminal_reason": "timeout"}
+        rows = [
+            row,
+            {**row, "name": "ok", "success": True, "terminal_reason": "success"},
+            {**row, "name": "other", "terminal_reason": "early_stop"},
+            {**row, "name": "history", "length": 50, "advantage_reference": False},
+            {**row, "name": "reviewed"},
+        ]
+        windows = [
+            {"name": name, "start": start, "advantage": a, "human": a is None}
+            for name, start, a in (
+                ("late", 849, -0.2),
+                ("late", 850, 0.436172),
+                ("ok", 850, 0.4),
+                ("other", 850, -0.1),
+                ("history", 0, -0.5),
+                ("reviewed", 850, None),
+            )
+        ]
+        kept, stats = value.label_windows(rows, windows, quantile=0.5)
+        assert [(w["name"], w["start"]) for w in kept] == [
+            ("late", 849),
+            ("ok", 850),
+            ("other", 850),
+            ("reviewed", 850),
+        ]
+        assert [w["positive"] for w in kept] == [False, True, False, True]
+        assert [w["advantage"] for w in kept] == [-0.2, 0.4, -0.1, None]
+        assert stats["threshold"] == -0.1
+        assert stats["timeout_windows_dropped"] == 2
+        assert stats["reference_positive"] == stats["autonomous_positive"] == 1
+        assert stats["reference_windows"] == stats["autonomous_windows"] == 3
+        with self.assertRaisesRegex(ValueError, "no valid autonomous"):
+            value.label_windows(rows, [windows[4]], quantile=0.6)
+        with mock.patch.object(policy, "_load", return_value=(None, np.zeros(900, dtype=bool))):
+            manifest = [{**row, "kind": "rollout", "split": "train"}]
+            for positive in (True, False):
+                stale = {"late": {850: {"human": False, "positive": positive}}}
+                with self.assertRaisesRegex(ValueError, "excluded autonomous timeout"):
+                    policy.ExtraPool(None, manifest, stale, correction=False)
+            valid = {"late": {849: {"human": False, "positive": False}}}
+            assert policy.ExtraPool(None, manifest, valid, correction=False).count == 1
+
     def test_returns_and_interventions(self):
         human = np.zeros(180, bool)
         human[60:120] = True
         row = {"success": False, "assisted": True, "corrections_approved": True}
         ret = value.returns(row, human, 900)
-        assert ret[59] == -1
+        assert ret[59] == -0.5
         assert np.isnan(ret[75])
         assert ret[-1] == 0
         labels = dict(value.advantages(row, human, np.zeros(len(human)), 900))
         assert len(labels) == 33
-        self.assertAlmostEqual(labels[10], -1 - 49 / 900, places=6)
-        self.assertAlmostEqual(labels[0], -50 / 900)
+        self.assertAlmostEqual(labels[10], -(900 + 49) / 1800, places=6)
+        self.assertAlmostEqual(labels[0], -50 / 1800)
         assert labels[60] is None
         assert 11 not in labels
         assert 119 not in labels
         row["corrections_approved"] = False
         assert len(value.advantages(row, human, np.zeros(len(human)), 900)) == 22
+
+    def test_value_scale_and_bins(self):
+        human = np.zeros(900, bool)
+        assert value.BINS == 201
+        assert value.POST_QUANTILE == 0.6
+        assert value.reward_scale(900) == 1800
+        for success in (False, True):
+            row = {"success": success, "assisted": False}
+            ret = value.returns(row, human, 900)
+            reward = np.full(900, -1.0)
+            reward[-1] = 0 if success else -900
+            np.testing.assert_allclose(ret, np.cumsum(reward[::-1])[::-1] / 1800, atol=1e-7)
+            assert (np.diff(ret) > 0).all()
+            # With an exact prediction all 851 windows, including the last, have zero TD error.
+            np.testing.assert_allclose([a for _, a in value.advantages(row, human, ret, 900)], 0, atol=1e-7)
+            bins = value.bin_indices(ret)
+            assert len(set(bins)) == 101
+            assert bins[-1] == (200 if success else 100)
+            assert bins[0] == (100 if success else 0)
+            np.testing.assert_allclose(np.linspace(-1, 0, 201)[bins], ret, atol=0.002501)
+        for bad in (-1.001, 0.001, float("nan")):
+            with self.assertRaisesRegex(ValueError, "invalid normalized"):
+                value.bin_indices(np.array([bad]))
 
     def test_recording_audit(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -340,7 +466,12 @@ class TestPipeline(unittest.TestCase):
                 checkpoint_base_dir=str(root),
                 exp_name="unit",
             )
-            batches, dc, _ = policy.make_loader(cfg)
+            batches, dc, provenance = policy.make_loader(cfg)
+            assert provenance["parent_step"] == 5000
+            assert provenance["parent_config"] == "pi05_ur10e_yellow_v5_sim"
+            assert provenance["parent_sha256"] == parent_hash
+            assert provenance["parent_sources_sha256"] == sha256(root / "parent/sources.json")
+            assert provenance["norm_sha256"] == sha256(root / "parent/assets/yellow_v5/train/norm_stats.json")
             obs, actions, _, sources, indicator = next(batches)
             assert tuple(actions.shape) == (32, 50, 32)
             assert torch.isfinite(obs.state).all()
