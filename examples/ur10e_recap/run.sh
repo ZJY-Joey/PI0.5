@@ -6,6 +6,7 @@ export PYTHONPATH="$repo/src:$repo/packages/openpi-client/src:$repo${PYTHONPATH:
 export WANDB_MODE=disabled PYTHONDONTWRITEBYTECODE=1
 usage() {
     cat <<'HELP'
+run.sh infer --checkpoint DIR --observation IN.npz [--output OUT.npy]  predict one chunk offline
 run.sh list                           list reviewed sessions and model hashes
 run.sh prepare [--session-id ID ...]  import reviewed recordings with matching PARENT
 run.sh features [--batch 32]          freeze and cache SigLIP from PI05_BASE/model.safetensors
@@ -19,6 +20,7 @@ HELP
 step="${1:-help}"
 shift || true
 case "$step" in
+    infer) exec python -m openpi.training.recap.real.infer "$@" ;;
     list) exec python -m openpi.training.recap.real.prepare "${RECORDINGS:?set RECORDINGS}" --list-sessions ;;
     prepare|features|value|label|check|train|resume) ;;
     help|-h|--help) usage; exit 0 ;;

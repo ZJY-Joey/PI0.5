@@ -5,10 +5,11 @@ import json
 from pathlib import Path
 import pickletools
 import re
+import sys
 import zipfile
 
 PREFIX = "pi05_ur10e_yellow_"
-NAME = re.compile(PREFIX + r"(?:v3_(?:sim|mix)|v4_(?:sim|mix|ft|ft_mix)|v5_(?:base|sim|recap|joint))")
+NAME = re.compile(PREFIX + r"(?:real_recap|v3_(?:sim|mix)|v4_(?:sim|mix|ft|ft_mix)|v5_(?:base|sim|recap|joint))")
 
 
 def resolve(path, explicit=""):
@@ -30,8 +31,15 @@ def resolve(path, explicit=""):
     if sources.exists():
         names.add(json.loads(sources.read_text())["config"])
     if len(names) != 1 or not NAME.fullmatch(next(iter(names))):
-        raise ValueError(f"无法确认唯一的黄块配置 {names}，请检查元数据或指定 --config")
+        raise ValueError(f"无法确认唯一的黄块配置 {names}。请检查元数据或指定 --config")
     cfg = names.pop()
+    if cfg == PREFIX + "real_recap":
+        # This preflight also runs under system Python before activating the model environment.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+        from openpi.training.recap.real import checkpoint  # noqa: PLC0415
+
+        checkpoint.check(path)
+        return cfg
     version, variant = cfg.removeprefix(PREFIX).split("_", 1)
     if version == "v5":
         if not sources.is_file():
@@ -54,5 +62,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         print(resolve(args.path, args.config))
-    except (ValueError, KeyError, OSError, zipfile.BadZipFile) as exc:
+    except (ValueError, TypeError, IndexError, KeyError, AttributeError, OSError, zipfile.BadZipFile) as exc:
         parser.error(str(exc))

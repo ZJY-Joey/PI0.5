@@ -61,6 +61,16 @@ resolve_defaults() {
     policy_config="$(python3 "$script_dir/checkpoint.py" "$checkpoint" "$policy_config")"
     rtc_version="${rtc_version:-v2}"
     [[ $rtc_version == v2 || $rtc_version == v1 ]] || { echo 'RTC 应为 v1 或 v2' >&2; exit 2; }
+    if [[ $policy_config == pi05_ur10e_yellow_real_recap ]]; then
+        if [[ $rtc_version != v2 || $prompt != "$default_prompt" ]]; then
+            echo '真机 RECAP 需要 RTC v2 和黄块第一格原始指令，服务端自动添加正优势条件' >&2
+            exit 2
+        fi
+        if [[ ! ${PI05_RTC_DENOISE_STEPS:-10} =~ ^[1-9][0-9]*$ ]]; then
+            echo 'RTC 去噪步数必须为正整数' >&2
+            exit 2
+        fi
+    fi
     [[ $max_steps =~ ^(0|[1-9][0-9]*)$ ]] || { echo '无效步数' >&2; exit 2; }
     [[ $split == train || $split == val ]] || { echo '只接受 --split train 或 val' >&2; exit 2; }
     if [[ -n "$record_dir" ]]; then
@@ -103,6 +113,7 @@ V5 根目录 $v5_checkpoint_root
 
 示例：
   $script --name sim/6000 --check
+  $script --checkpoint /path/to/round2_filtered/500 --check  # 真机 RECAP 推理，正优势由服务端添加
   $script --name ft-mix6k/1500 --recap --split train
   $script --name v5/pi05_ur10e_yellow_v5_joint/round1-joint/1000 --recap
 
@@ -408,6 +419,9 @@ done
 resolve_defaults
 if (( check_only )); then
     printf 'checkpoint=%s\nconfig=%s\nrtc=%s\nrecap=%s\nsplit=%s\n' "$checkpoint" "$policy_config" "$rtc_version" "${record_dir:-off}" "$split"
+    if [[ $policy_config == pi05_ur10e_yellow_real_recap ]]; then
+        printf 'default_advantage=positive\nrtc_denoise_steps=%s\n' "${PI05_RTC_DENOISE_STEPS:-10}"
+    fi
     exit 0
 fi
 if [[ -n "$record_dir" ]]; then

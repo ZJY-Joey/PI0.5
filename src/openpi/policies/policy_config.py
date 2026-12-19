@@ -11,6 +11,8 @@ import openpi.policies.policy as _policy
 import openpi.shared.download as download
 from openpi.training import checkpoints as _checkpoints
 from openpi.training import config as _config
+from openpi.training.recap import real as real_recap
+from openpi.training.recap.real import checkpoint as real_checkpoint
 import openpi.transforms as transforms
 
 
@@ -52,6 +54,24 @@ def create_trained_policy(
     repack_transforms = repack_transforms or transforms.Group()
     checkpoint_dir = download.maybe_download(str(checkpoint_dir))
 
+    if (
+        train_config.name == real_recap.CONFIG
+        or (checkpoint_dir / "assets" / real_recap.ASSET / "norm_stats.json").is_file()
+    ):
+        lora = train_config.pytorch_vlm_lora
+        if (
+            train_config.name != real_recap.CONFIG
+            or not train_config.data.advantage_conditioned
+            or (train_config.data.assets.asset_id or train_config.data.repo_id) != real_recap.ASSET
+            or norm_stats is not None
+            or lora is None
+            or (lora.rank, lora.alpha) != (16, 32)
+            or train_config.model.rtc_training_max_delay != 15
+            or rtc_mode != "v2"
+        ):
+            raise ValueError("Real RECAP requires its own normalization, positive-conditioned LoRA config and RTC v2")
+        real_checkpoint.check(checkpoint_dir)
+
     if train_config.name.startswith("pi05_ur10e_yellow_v5_"):
         sources = json.loads((checkpoint_dir / "sources.json").read_text())
         if sources["config"] != train_config.name:
@@ -90,7 +110,7 @@ def create_trained_policy(
     # Determine the device to use for PyTorch models
     if is_pytorch and pytorch_device is None:
         try:
-            import torch
+            import torch  # noqa: PLC0415
 
             pytorch_device = "cuda" if torch.cuda.is_available() else "cpu"
         except ImportError:

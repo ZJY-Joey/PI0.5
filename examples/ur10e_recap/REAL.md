@@ -82,6 +82,22 @@ export EXP_NAME=round2_filtered BATCH_SIZE=16 STEPS=1500
 
 输出在 `$RUN/checkpoints/pi05_ur10e_yellow_real_recap/$EXP_NAME/`。默认训练 1,500 步，每 500 步和最后一步验证并保存。学习率预热 50 步后衰减，衰减步数跟随 `STEPS`。同一轮断点续训需保持配置和数据不变。若验证集存在自主成功回合，另按这些回合上正条件的 RTC 动作损失保存 `best/`。它不能代替独立真机闭环成功率评估。没有自主成功验证样本时跳过 best 选模。部署保留权重、`assets`、`metadata.pt` 和 `sources.json`，配置为 `pi05_ur10e_yellow_real_recap`，发送原始任务指令即可，默认正优势。
 
+## 推理
+
+选择包含 `model.safetensors`、`sources.json` 和 `assets/yellow_real_recap/train/norm_stats.json` 的数字目录或 `best`。保留 `metadata.pt` 方便核对配置。部署无需优化器、父模型或 Value 权重。
+
+```bash
+CKPT="$RUN/checkpoints/pi05_ur10e_yellow_real_recap/$EXP_NAME/500"
+./examples/ur10e_slot/start_tmux.sh --checkpoint "$CKPT" --check
+./examples/ur10e_recap/run.sh infer --checkpoint "$CKPT" --observation frame.npz --output actions.npy
+```
+
+第一条命令只检查配置、文件长度、LoRA 和归一化，不加载模型。第二条通过服务端的策略加载器离线预测，不启动相机、ROS、网络服务或机械臂。只需设置权重和观测路径。可用 `CUDA_VISIBLE_DEVICES=""` 在 CPU 测试。
+
+- `frame.npz` 包含两路 HWC 格式的 uint8 RGB 图像 `image` 和 `wrist_image`，以及形状为 `(7,)` 的原始 TCP 和夹爪状态 `state`。坐标和单位与训练缓存保持一致。
+- 测试交接时同时传入整数 `prefix_delay=d` 和形状为 `(d, 7)` 的 `prefix_actions`，支持 1 至 15 步。输出为 `(50, 7)` 的动作块，已有输出文件不会被覆盖。
+- [真机启动器](../ur10e_slot/RECAP.md) 使用同一个 `--checkpoint "$CKPT"`。移除 `--check` 会启动真机四窗格。只在需要录制下一轮数据时添加 `--recap`。服务端对原始黄块指令自动添加一次正优势条件，默认 RTC v2、10 步去噪。服务环境使用仓库锁定的 `websockets==15.0.1`。
+
 ## 计算口径
 
 本项目将 [RECAP](https://www.pi.website/download/pistar06.pdf) 适配到单任务黄块入槽。默认共享视觉投影和状态处理，分别预测自主与人工的 201 档回报分布。策略的自主优势只取自主输出。人工监督能通过共享层影响自主预测，但人工动作是否可以模仿另由批准字段决定。

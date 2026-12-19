@@ -9,8 +9,9 @@ import tyro
 
 from openpi.policies import policy as _policy
 from openpi.policies import policy_config as _policy_config
-from openpi.serving import websocket_policy_server
 from openpi.training import config as _config
+from openpi.training.recap import real as real_recap
+from openpi.training.recap import sha256
 
 
 class EnvMode(enum.Enum):
@@ -145,9 +146,9 @@ def build_policy_metadata(args: Args, policy: _policy.Policy) -> dict | None:
     if config.name.startswith("pi05_ur10e_yellow_"):
         checkpoint = Path(args.policy.dir).resolve()
         metadata.update(training_config=config.name, checkpoint_dir=str(checkpoint))
+        if config.name == real_recap.CONFIG:
+            metadata["default_advantage"] = "positive"
         if os.environ.get("PI05_RECAP_DIR"):
-            from openpi.training.recap import sha256
-
             asset = config.data.assets.asset_id or config.data.repo_id
             metadata.update(
                 model_sha256=sha256(checkpoint / "model.safetensors"),
@@ -159,6 +160,9 @@ def build_policy_metadata(args: Args, policy: _policy.Policy) -> dict | None:
 
 
 def main(args: Args) -> None:
+    # The offline predictor also uses create_policy, without the WebSocket server dependency.
+    from openpi.serving import websocket_policy_server  # noqa: PLC0415
+
     policy = create_policy(args)
     policy_metadata = build_policy_metadata(args, policy)
 
