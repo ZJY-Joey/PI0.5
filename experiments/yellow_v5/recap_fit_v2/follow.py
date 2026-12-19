@@ -101,7 +101,9 @@ def fit(step, previous):
         require(read(root / "manifest.json")[: len(prior)] == prior, "old rollout revisions changed")
     if not final.is_dir():
         state("fitting", step, previous=previous, batch=BATCH, epochs=EPOCHS, device="cpu")
-        round_value.train(root, final, device="cpu", epochs=EPOCHS, batch=BATCH, initial=parent, seed=42 + step)
+        round_value.train(
+            root, final, device="cpu", epochs=EPOCHS, batch=BATCH, limit=900, initial=parent, seed=42 + step
+        )
     state("checking", step)
     report = validate(root, final, parent)
     shutil.copyfile(root / "manifest.json", final / "manifest.json")

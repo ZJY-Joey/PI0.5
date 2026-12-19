@@ -45,10 +45,11 @@ python -m openpi.training.recap.preflight "$PARENT"
 export RECAP_REAL="$LOCAL_SSD/real_round1"
 export RECAP_LABELS="$LOCAL_SSD/labels_round1"
 python -m openpi.training.recap.prepare "$RECORDINGS" "$RECAP_REAL"
-python -m openpi.training.recap.value "$RECAP_REAL" "$RECAP_LABELS" --epochs 8 --limit 900 --quantile 0.6
+python -m openpi.training.recap.value "$RECAP_REAL" "$RECAP_LABELS" --epochs 8 --limit 1800 --quantile 0.6
 ```
 
-- 价值模型只用 train 的自主段拟合。输入是双相机 RGB、TCP 和夹爪，预测 201 档归一化回报分布。支持区间为 [−1, 0]，每档间距 0.005。原始非终止步奖励为 −1，终止成功为 0，失败为 −limit。所有奖励和回报统一除以 2×limit，900 步超时的初始目标为 −1799/1800，末步为 −0.5。保留全部失败回报的差别，不裁剪超出旧范围的负值。101 档的旧价值权重不能用于新模型热启动。
+- 真机价值训练和验收默认使用 1800 步（30 Hz 下 60 秒）。这只改变回报的归一化和允许的回合长度。复现旧的 900 步实验时，验收与训练都传入 `--limit 900`。切换时限后应重新生成价值标签。
+- 价值模型只用 train 的自主段拟合。输入是双相机 RGB、TCP 和夹爪，预测 201 档归一化回报分布。支持区间为 [−1, 0]，每档间距 0.005。原始非终止步奖励为 −1，终止成功为 0，失败为 −limit。所有奖励和回报统一除以 2×limit，1800 步超时的初始目标为 −3599/3600，末步为 −0.5。保留全部失败回报的差别，不裁剪超出旧范围的负值。101 档的旧价值权重不能用于新模型热启动。
 - 分轮更新时，使用新的累计缓存和空输出路径，可追加 `--initial "$PREVIOUS_LABELS"`。沿用上次入选的价值权重和状态归一化，重建优化器。先在本轮验证集重新评估旧模型，再与新模型比较，`best_epoch=0` 表示旧模型更好或持平。旧模型只使用同一任务、划分和时间预算的历史训练集。省略 `--initial` 会重新初始化。每次重新保存 `predictions.npz`，对全体训练窗口统一计算优势和阈值。
 - 接管截断前一自主段，按未自主完成计算。归还控制后另起一段。人工段不参与价值拟合。任何跨控制来源、跨回合的 50 帧窗口都不进入策略训练。短于 50 帧的人工纠正不会形成训练窗口。
 - 保留每帧奖励、G 和 V，价值模型仍用所有自主训练帧。若终止原因明确为 `timeout`，仅排除覆盖该事件的最后一个纯自主动作窗口。例如动作帧为 0–899 时，排除 850–899，保留 849–898。排除的窗口不参与阈值校准，不写入 `windows.jsonl`，也不进入策略采样。训练入口拒绝仍含这些窗口的旧标签，无论其正负。报告中的 `timeout_windows_dropped` 记录排除数量。

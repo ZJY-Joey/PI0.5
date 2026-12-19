@@ -125,7 +125,7 @@ class TestRounds(unittest.TestCase):
                     row["advantage_reference"] = row.get("replay_group") == ("best" if stage == 1 else "recap")
                 root = make_cache(folder, tagged, previous)
                 labels = folder / "labels"
-                value.train(root, labels, epochs=1, batch=128)
+                value.train(root, labels, epochs=1, batch=128, limit=900)
                 result = audit_labels(root, labels, epochs=1)
                 assert abs(result["reference_positive_rate"] - 0.4) < 0.005
                 assert result["timeout_windows_dropped"] == stage + 1

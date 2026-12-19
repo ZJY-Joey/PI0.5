@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 
 HORIZON = 50
+DEFAULT_VALUE_LIMIT = 1_800  # 60 seconds of recorded actions at 30 Hz.
 PROMPT = "Insert the yellow block into the first slot of the tray."
 
 

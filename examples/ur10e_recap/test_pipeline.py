@@ -19,6 +19,7 @@ import torch
 from openpi.policies.ur10e_vegetable_policy import AdvantagePrompt
 from openpi.shared import normalize
 from openpi.training.config import get_config
+from openpi.training.recap import DEFAULT_VALUE_LIMIT
 from openpi.training.recap import PROMPT
 from openpi.training.recap import audit
 from openpi.training.recap import policy
@@ -147,6 +148,7 @@ def fixture(root):
     recording(recordings, 5, "val")
     prepare.prepare(recordings, root / "real")
     value.train(root / "real", root / "labels", epochs=1)
+    assert read_json(root / "labels/report.json")["limit"] == DEFAULT_VALUE_LIMIT
     parent = root / "parent"
     dagger_fixture(parent)
     v4, corr = root / "v4", root / "corrections"
@@ -274,6 +276,16 @@ class TestPipeline(unittest.TestCase):
             valid = {"late": {849: {"human": False, "positive": False}}}
             assert policy.ExtraPool(None, manifest, valid, correction=False).count == 1
 
+    def test_value_budget(self):
+        assert DEFAULT_VALUE_LIMIT == 1800
+        failure = {"success": False, "assisted": False}
+        human = np.zeros(DEFAULT_VALUE_LIMIT, dtype=bool)
+        assert np.isfinite(value.returns(failure, human, DEFAULT_VALUE_LIMIT)).all()
+        with self.assertRaisesRegex(ValueError, "outside common time budget"):
+            value.returns(failure, np.zeros(DEFAULT_VALUE_LIMIT + 1, dtype=bool), DEFAULT_VALUE_LIMIT)
+        with self.assertRaisesRegex(ValueError, "outside common time budget"):
+            value.returns(failure, human, 900)
+
     def test_returns_and_interventions(self):
         human = np.zeros(180, bool)
         human[60:120] = True
@@ -334,6 +346,7 @@ class TestPipeline(unittest.TestCase):
             assert report["coverage"]["train"]["approved_windows"] == 8
             assert report["coverage"]["train"]["autonomous_windows"] == 22
             assert report["pending"] == ["unreviewed"]
+            assert report["limit"] == DEFAULT_VALUE_LIMIT
             assert report == audit.audit(folder)
 
             # Change acquisition time only. Both videos still exist and decode, but the wrist view is stale.
@@ -372,6 +385,7 @@ class TestPipeline(unittest.TestCase):
                 )
             )
             first = audit.incremental(root)
+            assert first["limit"] == DEFAULT_VALUE_LIMIT
             assert len(first["reviewed"]) == 1
             assert first["pending_ok"][0]["human_steps"] == 57
             assert not read_json(unlabeled)["valid_for_comparison"]

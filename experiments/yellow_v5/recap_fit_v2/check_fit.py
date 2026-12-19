@@ -49,7 +49,7 @@ def check(tmp):
         root = tmp / f"real{i}"
         rows = fixture(root, i)
         dst = tmp / f"labels{i}"
-        round_value.train(root, dst, epochs=1, batch=32, initial=previous)
+        round_value.train(root, dst, epochs=1, batch=32, limit=900, initial=previous)
         report = validate(root, dst, previous)
         assert report["timeout_windows_dropped"] == 1
         assert report["label_rule"] == round_value.LABEL_RULE
@@ -72,7 +72,7 @@ def check(tmp):
     with (previous / "value.pt").open("ab") as file:
         file.write(b"bad checksum")
     try:
-        round_value.train(root, tmp / "bad", initial=previous, epochs=1)
+        round_value.train(root, tmp / "bad", initial=previous, epochs=1, limit=900)
     except ValueError as exc:
         if "incompatible initial" not in str(exc):
             raise

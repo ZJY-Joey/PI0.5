@@ -42,7 +42,7 @@ python3 recap-audit.pyz --incremental
 
 ## 只读检查
 
-在已配置 PyAV、NumPy、Pillow 的 Python 3.10+ 环境中运行。无需模型和 GPU。使用训练导入器解码视频，逐回合使用临时目录，默认 900 步的一条双相机图像缓存约 194 MiB。可把 TMPDIR 指向有足够空间的本地 SSD。
+在已配置 PyAV、NumPy、Pillow 的 Python 3.10+ 环境中运行。无需模型和 GPU。使用训练导入器解码视频，逐回合使用临时目录，价值模型默认时限为 1800 步（60 秒），满长回合的双相机图像缓存约 388 MiB。可把 TMPDIR 指向有足够空间的本地 SSD。
 
 ```bash
 # 在分支根目录执行。也可以在命令末尾传入自定义录制根目录或 reviewed 目录
