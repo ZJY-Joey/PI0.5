@@ -54,7 +54,7 @@ button,select,input{font:inherit;color:inherit}button,select,input[type=text]{bo
 </div>
 <div class="panel" id="running" hidden><div class="keys"><button data-cmd="flag">标记问题 <kbd>F</kbd></button><button data-cmd="take" class="take">接管 <kbd>H</kbd></button></div>
 <button class="wide" id="pause" data-cmd="pause">暂停回放</button></div>
-<div id="held" class="panel" hidden><div class="bar"><strong>匹配虚拟扳机</strong><span id="match" class="mono"></span></div><input type="range" id="trigger" min="0" max="100" value="0" step="1" aria-label="虚拟扳机闭合度"><button class="small" id="sync">匹配当前夹爪</button><button class="primary" id="arm">确认接管 <kbd>Enter</kbd></button></div>
+<div id="held" class="panel" hidden><div class="bar"><strong>匹配虚拟扳机</strong><span id="match" class="mono"></span></div><input type="range" id="trigger" min="0" max="1" value="0" step="1" aria-label="虚拟扳机开关"><button class="small" id="sync">匹配当前夹爪</button><button class="primary" id="arm">确认接管 <kbd>Enter</kbd></button></div>
 <div id="manual" class="panel" hidden>
 <div class="muted" id="delta">手动控制</div>
 <div class="grid3"><button data-jog="ccw">↺ 5°</button><button data-jog="y+">↑ Y+</button><button data-jog="cw">↻ 5°</button>
@@ -88,7 +88,13 @@ const events={record_start:'开始录制',failure_mark:'标记问题',takeover_r
 const jogs={'x+':'X+','x-':'X−','y+':'Y+','y-':'Y−',up:'抬高',down:'下降',cw:'顺时针',ccw:'逆时针',open:'松爪',close:'闭爪',hold:'保持',guide:'专家演示'};
 function images(pair){['base','wrist'].forEach((id,i)=>$(id).src='data:image/jpeg;base64,'+pair[i])}
 function pick(v){answer=v;$('yes').className=v===true?'take':'';$('no').className=v===false?'take':'';$('save').disabled=v===null}
-function match(){const value=+$('trigger').value;$('match').textContent=value+'% / '+state.grip+'%';$('arm').disabled=Math.abs(value-state.grip)>3}
+function match(){
+ const closed=$('trigger').value==='1';
+ const trigger=closed?'扣住':'松开';
+ $('trigger').setAttribute('aria-valuetext',trigger);
+ $('match').textContent='扳机'+trigger+' / 夹爪'+(state.grip_closed?'闭合':'打开');
+ $('arm').disabled=closed!==state.grip_closed;
+}
 function render(s){
  state=s;const m=s.mode,change=m!==previous;previous=m;
  if(!end(m)){scrub=false;frameReq++}
@@ -150,7 +156,9 @@ async function act(cmd,extra={}){if(busy)return;busy=true;try{await request(cmd,
 async function poll(){if(!busy)await request();setTimeout(poll,!state||['moving','auto'].includes(state.mode)?55:550)}
 $('case').onchange=e=>act('case',{code:e.target.value});$('speed').onchange=e=>act('speed',{value:Number(e.target.value)});
 $('start').onclick=()=>act('start',{guided:$('guided').checked});
-$('sync').onclick=()=>{$('trigger').value=state.grip;match()};$('trigger').oninput=match;$('arm').onclick=()=>act('arm',{grip:Number($('trigger').value)});
+$('sync').onclick=()=>{$('trigger').value=state.grip_closed?'1':'0';match()};
+$('trigger').oninput=match;
+$('arm').onclick=()=>act('arm',{grip:$('trigger').value==='1'?100:0});
 document.querySelectorAll('[data-cmd],[data-jog]').forEach(b=>b.onclick=()=>act(b.dataset.cmd||b.dataset.jog));
 $('yes').onclick=()=>pick(true);$('no').onclick=()=>pick(false);$('save').onclick=()=>act('review',{success:answer,failure:$('reason').value,approve:$('approve').checked});
 $('seek').oninput=async e=>{scrub=true;let i=Number(e.target.value),id=++frameReq;let r=await fetch('/frame/'+i);if(!r.ok)return;let v=await r.json();if(id!==frameReq)return;images(v.images);$('replayInfo').textContent='第 '+i+' 帧 · '+({model:'模型',keyboard:'手动',expert:'专家'})[v.source]};

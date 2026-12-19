@@ -19,12 +19,19 @@ def trigger_fraction(
     return 0.0 if fraction <= 0.02 else min(1.0, fraction)
 
 
+def is_gripper_closed(fraction: float) -> bool:
+    """Use the same open/closed boundary for the gripper command and GELLO."""
+    if not 0.0 <= fraction <= 1.0:
+        raise ValueError("invalid gripper closure")
+    return fraction >= TRIGGER_CLOSE_THRESHOLD
+
+
 def trigger_closure(
     ticks: int, released_ticks: int = TRIGGER_RELEASED_TICKS, pressed_ticks: int = TRIGGER_PRESSED_TICKS
 ) -> float:
     """Use only fully open or fully closed commands for GELLO."""
     fraction = trigger_fraction(ticks, released_ticks, pressed_ticks)
-    return 1.0 if fraction >= TRIGGER_CLOSE_THRESHOLD else 0.0
+    return float(is_gripper_closed(fraction))
 
 
 class GelloDeltas:

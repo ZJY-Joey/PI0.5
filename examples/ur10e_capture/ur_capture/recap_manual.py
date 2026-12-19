@@ -2,7 +2,8 @@
 
 import time
 
-from ur_capture.gello_capture import trigger_fraction
+from ur_capture.gello_capture import is_gripper_closed
+from ur_capture.gello_capture import trigger_closure
 from ur_capture.leader_serial import DEFAULT_SERIAL_PORT
 from ur_capture.leader_serial import leader_port
 from ur_capture.leader_serial import read_all_positions
@@ -27,11 +28,9 @@ def takeover(backend, keys, stopping, port, verify_offset):
             raise RuntimeError("未收到后端暂停确认，拒绝人工输入")
     else:
         return
-    threshold = reply.get("trigger_threshold")
-    if threshold is not None:
-        print(f"接管后扳机达到 {threshold:.0%} 全闭，低于 {threshold:.0%} 全开。接管时保持原夹爪指令。", flush=True)
-    grip = reply["grip"] / 255
-    print(f"模型已暂停。请保持 GELLO 静止并匹配扳机闭合度 {grip:.0%}，按 Enter 接管，空格结束。", flush=True)
+    closed = is_gripper_closed(reply["grip"] / 255)
+    instruction = "夹爪闭合，请扣住扳机" if closed else "夹爪打开，请松开扳机"
+    print(f"模型已暂停。{instruction}。保持 GELLO 静止，按 Enter 接管，空格结束。", flush=True)
     keys.confirm = False
     seq = 0
     due = time.monotonic()
@@ -53,9 +52,8 @@ def takeover(backend, keys, stopping, port, verify_offset):
                 if not keys.confirm:
                     continue
                 keys.confirm = False
-                trigger = trigger_fraction(ticks[6])
-                if abs(trigger - grip) > 0.03:
-                    print(f"当前扳机 {trigger:.0%}，请匹配后再按 Enter。", flush=True)
+                if bool(trigger_closure(ticks[6])) != closed:
+                    print(f"{instruction}后再按 Enter。", flush=True)
                     continue
             verify_offset()
             backend.send_control("manual", hand_seq=seq, ticks=ticks, sample_ns=stamp, confirmed=seq == 0)
