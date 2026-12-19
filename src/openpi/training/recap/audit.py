@@ -13,6 +13,7 @@ import unicodedata
 
 import numpy as np
 
+from openpi.training.recap import DEFAULT_VALUE_LIMIT
 from openpi.training.recap import HORIZON
 from openpi.training.recap import prepare
 from openpi.training.recap import read_json
@@ -133,7 +134,7 @@ def inspect_pending(folder, scratch, max_lag_ms):
     return {"name": folder.name, "length": len(t), "human_steps": int(human.sum())}
 
 
-def audit(root, *, limit=900, max_lag_ms=80, previous=None):
+def audit(root, *, limit=DEFAULT_VALUE_LIMIT, max_lag_ms=80, previous=None):
     require(limit >= HORIZON and 0 < max_lag_ms < float("inf"), "无效时限或滞后参数")
     base = Path(root).resolve(strict=True)
     reviewed = base if base.name == "reviewed" else base / "reviewed"
@@ -251,7 +252,7 @@ def audit(root, *, limit=900, max_lag_ms=80, previous=None):
     }
 
 
-def incremental(root, *, limit=900, max_lag_ms=80):
+def incremental(root, *, limit=DEFAULT_VALUE_LIMIT, max_lag_ms=80):
     """Serialize simultaneous exits. Never use the cache for a full check, or advance a pending label."""
     base = Path(root).resolve(strict=True)
     if base.name == "reviewed":
@@ -280,7 +281,9 @@ def main():
     parser.add_argument(
         "root", type=Path, nargs="?", default=Path("/media/changan/RTL9210C/pi_recording/training_raw/recap")
     )
-    parser.add_argument("--limit", type=int, default=900)
+    parser.add_argument(
+        "--limit", type=int, default=DEFAULT_VALUE_LIMIT, help="Value time budget in recorded steps (default: %(default)s)"
+    )
     parser.add_argument("--max-lag-ms", type=float, default=80)
     parser.add_argument("--json", type=Path, help="另存为新的报告文件")
     parser.add_argument("--pretrain", action="store_true", help="存在整批训练阻断项时也返回非零退出码")
