@@ -7,6 +7,7 @@ from unittest.mock import call
 import numpy as np
 import pytest
 from ur_capture import recap_control
+from ur_capture import recap_manual
 from ur_capture.recap_control import RecapControl
 
 
@@ -65,27 +66,54 @@ def test_close_at_ten_percent_and_release_below_it(handoff):
     assert send.call_args_list == [call(1.0, gello=True), call(0.0, gello=True)]
 
 
-def test_partial_handoff_never_snaps_on_confirmation_or_small_jitter(handoff):
-    send, sample = handoff(128)
-    for ticks in (1977, 1976, 1978, 2100):
+@pytest.mark.parametrize(
+    ("preset", "ticks", "deeper", "other", "target"),
+    [
+        (245, 1887, 1652, 2240, 0.0),  # Closed command at 96%, trigger at 64%.
+        (26, 2239, 1652, 2240, 0.0),
+        (25, 2240, 2305, 2239, 1.0),
+        (0, 2240, 2305, 2239, 1.0),
+    ],
+)
+def test_handoff_holds_until_trigger_switches_state(handoff, preset, ticks, deeper, other, target):
+    send, sample = handoff(preset)
+    sample(ticks)
+    sample(deeper)
+    sample(ticks)
+    send.assert_not_called()
+    sample(other)
+    sample(other)
+    send.assert_called_once_with(target, gello=True)
+
+
+@pytest.mark.parametrize(("preset", "ticks"), [(245, 2305), (26, 2240), (25, 2239), (0, 1652)])
+def test_mismatched_states_cannot_arm(handoff, preset, ticks):
+    send, sample = handoff(preset)
+    with pytest.raises(RuntimeError, match="matched trigger"):
         sample(ticks)
     send.assert_not_called()
-    sample(1940)
-    send.assert_called_once_with(1.0, gello=True)
 
 
-def test_partial_handoff_can_open_directly(handoff):
-    send, sample = handoff(128)
-    sample(1977)
-    sample(2240)
-    send.assert_called_once_with(0.0, gello=True)
+@pytest.mark.parametrize(
+    ("preset", "ticks", "instruction", "match"),
+    [(245, 1887, "扣住扳机", True), (5, 2240, "松开扳机", True), (245, 2305, "扣住扳机", False)],
+)
+def test_operator_only_matches_open_or_closed(monkeypatch, capsys, preset, ticks, instruction, match):
+    backend = MagicMock()
+    backend.poll.side_effect = [{"kind": "held", "grip": preset}, None, {"kind": "manual_limit"}]
+    keys = SimpleNamespace(confirm=False)
 
+    def stopping():
+        keys.confirm = True
+        return False
 
-def test_trigger_match_checks_travel_even_below_ten_percent(handoff):
-    send, sample = handoff(0)
-    with pytest.raises(RuntimeError, match="matched trigger"):
-        sample(2240)
-    send.assert_not_called()
+    monkeypatch.setattr(recap_manual, "leader_port", MagicMock())
+    monkeypatch.setattr(recap_manual, "read_all_positions", lambda _fd: [100] * 6 + [ticks])
+    recap_manual.takeover(backend, keys, stopping, "test", lambda: None)
+    text = capsys.readouterr().out
+    assert instruction in text
+    assert "%" not in text
+    assert [item.args[0] for item in backend.send_control.call_args_list] == (["hold", "manual"] if match else ["hold"])
 
 
 def test_rapid_changes_respect_existing_command_interval(handoff):

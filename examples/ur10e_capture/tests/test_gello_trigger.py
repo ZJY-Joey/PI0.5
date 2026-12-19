@@ -4,11 +4,19 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from ur_capture.gello_capture import GelloDeltas
+from ur_capture.gello_capture import is_gripper_closed
 from ur_capture.gello_capture import trigger_closure
 from ur_capture.gello_capture import trigger_fraction
 from ur_capture.gripper_trigger import closure
 from ur_capture.gripper_trigger import trigger_released
 from ur_capture.publish_gello import GelloPublisher
+
+
+def test_gripper_and_trigger_use_the_same_state_boundary():
+    assert not is_gripper_closed(25 / 255)
+    assert is_gripper_closed(26 / 255)
+    assert is_gripper_closed(0.10)
+    assert is_gripper_closed(0.96) == is_gripper_closed(0.64)
 
 
 def test_full_stroke_has_only_two_targets():
