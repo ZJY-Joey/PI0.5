@@ -151,6 +151,7 @@ run_pane() {
             ;;
         backend)
             load_robot_environment
+            export PI05_SLOT_HOMING=1
             stop_ur_dashboard
             exec ./examples/ur10e_capture/start_ur10e_backend.sh
             ;;

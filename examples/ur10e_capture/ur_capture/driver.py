@@ -1,8 +1,39 @@
 """GELLO joint following through the shared UR RTDE connection."""
 
+import os
+
 import numpy as np
 from teleop_ur10e_rtde.driver import UR10eRtdeDriver as BaseDriver
-from teleop_ur10e_rtde.math_utils import quat_multiply_wxyz, rotvec_to_quat_wxyz
+from teleop_ur10e_rtde.math_utils import quat_multiply_wxyz
+from teleop_ur10e_rtde.math_utils import rotvec_to_quat_wxyz
+
+_SLOT_J6_LIMIT_RAD = 1.1
+
+
+class _SlotHomingFeedback:
+    """Check the exact post-stop sample used by the scalar-only RTDE homing routine."""
+
+    def __init__(self, receiver, target, max_joint_delta):
+        self._receiver = receiver
+        self._target = target
+        self._limits = np.full(6, max_joint_delta, dtype=float)
+        self._limits[5] = _SLOT_J6_LIMIT_RAD
+
+    def __getattr__(self, name):
+        return getattr(self._receiver, name)
+
+    def getActualQ(self):  # noqa: N802 - RTDE interface
+        actual = np.asarray(self._receiver.getActualQ(), dtype=float).reshape(-1)
+        if actual.shape != (6,) or not np.isfinite(actual).all():
+            raise RuntimeError(f"invalid actual joint readback: {actual!r}")
+        delta = np.abs(actual - self._target)
+        exceeded = np.flatnonzero(delta > self._limits)
+        if exceeded.size:
+            i = exceeded[0]
+            raise RuntimeError(
+                f"capture initialization J{i + 1} delta {delta[i]:.4f} rad exceeds {self._limits[i]:.4f} rad"
+            )
+        return actual
 
 
 class GelloDriver(BaseDriver):
@@ -35,6 +66,21 @@ class GelloDriver(BaseDriver):
         self.gello_joint_max_interval_s = intervals
         self.gello_joint_max_lead_rad = np.deg2rad(leads)
         super().__init__(*args, **kwargs)
+
+    def initialize_capture_pose(self, joints, *, max_joint_delta, **kwargs):
+        """Only slot inference with the default 1 rad limit opts into the J6 allowance."""
+        receiver = self._rtde_receive
+        if os.environ.get("PI05_SLOT_HOMING") != "1" or max_joint_delta != 1.0 or receiver is None:
+            return super().initialize_capture_pose(joints, max_joint_delta=max_joint_delta, **kwargs)
+
+        # Keep the base driver's servo stop, controller safety check, moveJ and final tolerance.
+        # A separate preflight read could differ from the joint sample taken after servoStop.
+        target = np.asarray(joints, dtype=float).reshape(-1).copy()
+        try:
+            self._rtde_receive = _SlotHomingFeedback(receiver, target, max_joint_delta)
+            return super().initialize_capture_pose(target, max_joint_delta=_SLOT_J6_LIMIT_RAD, **kwargs)
+        finally:
+            self._rtde_receive = receiver
 
     def stop_gello(self):
         self.gello_remaining_delta.fill(0)
