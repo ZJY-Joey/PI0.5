@@ -43,10 +43,11 @@ python -m openpi.training.recap.preflight "$PARENT"
 export RECAP_REAL="$LOCAL_SSD/real_round1"
 export RECAP_LABELS="$LOCAL_SSD/labels_round1"
 python -m openpi.training.recap.prepare "$RECORDINGS" "$RECAP_REAL"
-python -m openpi.training.recap.value "$RECAP_REAL" "$RECAP_LABELS" --epochs 8 --limit 900 --quantile 0.7
+python -m openpi.training.recap.value "$RECAP_REAL" "$RECAP_LABELS" --epochs 8 --limit 1800 --quantile 0.7
 ```
 
-- 价值模型只用 train 的真机自主段拟合。输入是双相机 RGB、TCP 和夹爪，预测 101 档归一化回报分布。非终止步为 −1/900，终止成功为 0，终止失败为 −1。若时限不同，统一修改 `--limit`。
+- 真机价值训练和验收默认使用 1800 步（30 Hz 下 60 秒）。这只改变回报的归一化和允许的回合长度。复现旧的 900 步实验时，验收与训练都传入 `--limit 900`。切换时限后应重新生成价值标签。
+- 价值模型只用 train 的真机自主段拟合。输入是双相机 RGB、TCP 和夹爪，预测 101 档归一化回报分布。非终止步为 −1/1800，终止成功为 0，终止失败为 −1。若时限不同，统一修改 `--limit`。
 - 接管截断前一自主段，按未自主完成计算。归还控制后另起一段。人工段不参与价值拟合。任何跨控制来源、跨回合的 50 帧窗口都不进入策略训练。短于 50 帧的人工纠正不会形成训练窗口。
 - 非终止窗口优势为 `V(t+50) − V(t) − 50/limit`，到达终止时改用实际剩余回报减去 `V(t)`。按 train 自主窗口的第 70 百分位切分正负，审核通过的人工纠正直接标正。每次取真机交互窗口有 30% 概率不带条件，其余输入带正或负标签。普通示范和仿真纠偏始终采用无条件监督。
 - 所有比例都是实验起点。检查 `report.json` 里的留出回合 MAE、首末价值、正负和人工窗口数量。验证集按完整回合平均误差选择价值模型。若几乎只有一种结局或价值排序不稳定，先补采和检查。`windows.jsonl` 只含训练回合。更改录制或标注后用新目录重新生成。

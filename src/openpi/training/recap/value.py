@@ -10,6 +10,7 @@ import torch
 from torch import nn
 from torch.nn import functional
 
+from openpi.training.recap import DEFAULT_VALUE_LIMIT
 from openpi.training.recap import HORIZON
 from openpi.training.recap import new_directory
 from openpi.training.recap import read_json
@@ -120,7 +121,7 @@ class Frames(torch.utils.data.Dataset):
         return np.concatenate(values)
 
 
-def train(root, output, *, device="cpu", epochs=8, batch=32, limit=900, quantile=0.7, seed=42):
+def train(root, output, *, device="cpu", epochs=8, batch=32, limit=DEFAULT_VALUE_LIMIT, quantile=0.7, seed=42):
     require(epochs > 0 and batch > 0 and 0 < quantile < 1, "invalid training arguments")
     torch.manual_seed(seed)
     rows = read_json(root / "manifest.json")
@@ -224,7 +225,9 @@ if __name__ == "__main__":
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--epochs", type=int, default=8)
     parser.add_argument("--batch", type=int, default=32)
-    parser.add_argument("--limit", type=int, default=900)
+    parser.add_argument(
+        "--limit", type=int, default=DEFAULT_VALUE_LIMIT, help="Value time budget in recorded steps (default: %(default)s)"
+    )
     parser.add_argument("--quantile", type=float, default=0.7)
     parser.add_argument("--seed", type=int, default=42)
     train(**vars(parser.parse_args()))
