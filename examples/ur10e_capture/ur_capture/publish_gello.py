@@ -9,8 +9,9 @@ from ur_capture.gello_capture import (
     GELLO_DELTA_TOPIC,
     GELLO_QUEUE_DEPTH,
     RADIANS_PER_TICK,
+    TRIGGER_RELEASED_TICKS,
     GelloDeltas,
-    trigger_closure,
+    trigger_fraction,
 )
 from ur_capture.leader_serial import (
     DEFAULT_SERIAL_PORT,
@@ -98,7 +99,7 @@ class GelloPublisher:
             self.last_joint_report = now
 
     def publish(self, started, ticks):
-        if self.epoch < 0 or (self.waiting_for_release and trigger_closure(ticks[6])):
+        if self.epoch < 0 or (self.waiting_for_release and trigger_fraction(ticks[6])):
             # Disarmed frames only advertise serial/trigger readiness.
             if self.epoch < 0 and self.deltas.previous is None:
                 self.deltas.update(ticks[:6])
@@ -111,7 +112,7 @@ class GelloPublisher:
             delta = self.deltas.update(joint_ticks)
             if self.joint is not None:
                 self.joint_input_ticks += int(delta[self.joint - 1])
-            trigger = ticks[6] if self.joint is None else 2305
+            trigger = ticks[6] if self.joint is None else TRIGGER_RELEASED_TICKS
             data = [self.epoch, started, self.sample_seq, *delta.tolist(), trigger]
             self.sample_seq += 1
         msg = self.message_type()

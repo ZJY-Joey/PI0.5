@@ -5,8 +5,10 @@ import time
 import numpy as np
 
 from ur_capture.gello_capture import RADIANS_PER_TICK
+from ur_capture.gello_capture import TRIGGER_CLOSE_THRESHOLD
 from ur_capture.gello_capture import GelloDeltas
 from ur_capture.gello_capture import trigger_closure
+from ur_capture.gello_capture import trigger_fraction
 
 
 class RecapControl:
@@ -24,6 +26,7 @@ class RecapControl:
         self.count = 0
         self.hand_seq = -1
         self.deltas = GelloDeltas()
+        self.takeover_trigger = 0.0
         self.last_grip_time = 0.0
         self.last_hand_time = 0.0
         self.workspace = None
@@ -88,7 +91,12 @@ class RecapControl:
         if not 0 <= self.grip <= 255:
             raise RuntimeError("bad gripper feedback")
         self.held_since = time.monotonic()
-        self.emit("held", grip=self.grip, dropped=self.dropped)
+        self.emit(
+            "held",
+            grip=self.grip,
+            dropped=self.dropped,
+            trigger_threshold=TRIGGER_CLOSE_THRESHOLD,
+        )
 
     def human(self, message, stamp, pose):
         if self.mode not in ("hold", "human") or self.pending is not None:
@@ -108,16 +116,17 @@ class RecapControl:
             raise RuntimeError("GELLO sampling discontinuity")
         if not 0 <= ticks[6] < 4096:
             raise RuntimeError("invalid trigger")
-        grip = trigger_closure(ticks[6])
         delta = self.deltas.update(ticks[:6]) * self.signs * self.gains * RADIANS_PER_TICK
         if self.workspace is not None and (
             (pose[:3] < self.workspace[:, 0]).any() or (pose[:3] > self.workspace[:, 1]).any()
         ):
             raise RuntimeError("manual state outside requested workspace")
         if seq == 0:
-            if message.get("confirmed") is not True or abs(grip - self.grip / 255) > 0.03 or np.any(delta):
+            trigger = trigger_fraction(ticks[6])
+            if message.get("confirmed") is not True or abs(trigger - self.grip / 255) > 0.03 or np.any(delta):
                 raise RuntimeError("confirm takeover with matched trigger")
             self.driver.rebase_gello()
+            self.takeover_trigger = trigger
             self.last_grip_time = now
             self.mode = "human"
             self.emit("manual_ready")
@@ -127,10 +136,22 @@ class RecapControl:
             raise RuntimeError("expired manual sample")
         if seq and np.any(delta):
             self.driver.send_gello_delta(delta, sampled - self.last_hand_time, workspace=self.workspace)
-        if seq and abs(grip - self.grip / 255) >= 0.03 and now - self.last_grip_time >= self.grip_interval:
-            self.driver.send_gripper(grip, gello=True)
-            self.grip = round(255 * grip)
-            self.last_grip_time = now
+        if seq and now - self.last_grip_time >= self.grip_interval:
+            self._update_gripper(ticks[6], now)
         self.dispatched(observation, sent, None, seq, stamp)
         self.last_hand_time = sampled
         self.hand_seq = seq
+
+    def _update_gripper(self, ticks: int, now: float) -> None:
+        target = trigger_closure(ticks)
+        if self.grip == 255 * target:
+            return
+        if self.grip not in (0, 255):
+            # A model can leave a partial setpoint. Keep it until the operator
+            # moves the matched trigger deliberately towards the new target.
+            travel = trigger_fraction(ticks) - self.takeover_trigger
+            if (travel if target else -travel) < 0.03:
+                return
+        self.driver.send_gripper(target, gello=True)
+        self.grip = int(255 * target)
+        self.last_grip_time = now

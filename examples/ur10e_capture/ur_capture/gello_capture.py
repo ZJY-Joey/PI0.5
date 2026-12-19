@@ -6,11 +6,25 @@ GELLO_DELTA_TOPIC = "Gello_Joint_Delta"
 GELLO_QUEUE_DEPTH = 32
 RADIANS_PER_TICK = 2 * np.pi / 4096
 MAX_DELTA_TICKS = 170  # Largest whole-number step below 15 degrees.
+TRIGGER_RELEASED_TICKS = 2305
+TRIGGER_PRESSED_TICKS = 1652
+TRIGGER_CLOSE_THRESHOLD = 0.10
 
 
-def trigger_closure(ticks):
-    fraction = (2305 - ticks) / (2305 - 1652)
+def trigger_fraction(
+    ticks: int, released_ticks: int = TRIGGER_RELEASED_TICKS, pressed_ticks: int = TRIGGER_PRESSED_TICKS
+) -> float:
+    """Measure trigger travel before applying the binary gripper threshold."""
+    fraction = (ticks - released_ticks) / (pressed_ticks - released_ticks)
     return 0.0 if fraction <= 0.02 else min(1.0, fraction)
+
+
+def trigger_closure(
+    ticks: int, released_ticks: int = TRIGGER_RELEASED_TICKS, pressed_ticks: int = TRIGGER_PRESSED_TICKS
+) -> float:
+    """Use only fully open or fully closed commands for GELLO."""
+    fraction = trigger_fraction(ticks, released_ticks, pressed_ticks)
+    return 1.0 if fraction >= TRIGGER_CLOSE_THRESHOLD else 0.0
 
 
 class GelloDeltas:

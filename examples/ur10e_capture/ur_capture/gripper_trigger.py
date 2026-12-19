@@ -7,6 +7,10 @@ import math
 import sys
 import time
 
+from ur_capture.gello_capture import TRIGGER_PRESSED_TICKS
+from ur_capture.gello_capture import TRIGGER_RELEASED_TICKS
+from ur_capture.gello_capture import trigger_closure
+from ur_capture.gello_capture import trigger_fraction
 from ur_capture.gripper import Robotiq2F85SocketGripper
 from ur_capture.leader_serial import DEFAULT_SERIAL_PORT, leader_port, read_position
 
@@ -16,10 +20,11 @@ def read_trigger(fd: int) -> int:
 
 
 def closure(ticks: int, args: argparse.Namespace) -> float:
-    fraction = (ticks - args.released_ticks) / (args.pressed_ticks - args.released_ticks)
-    if fraction <= 0.02:
-        return 0.0
-    return max(0.0, min(1.0, fraction))
+    return trigger_closure(ticks, args.released_ticks, args.pressed_ticks)
+
+
+def trigger_released(ticks: int, args: argparse.Namespace) -> bool:
+    return trigger_fraction(ticks, args.released_ticks, args.pressed_ticks) < 0.03
 
 
 def run_trigger(
@@ -33,8 +38,7 @@ def run_trigger(
     while not args.seconds or time.monotonic() - started < args.seconds:
         ticks = read_trigger(fd)
         target = closure(ticks, args)
-        # A release always reaches an open command after a close command.
-        if gripper and (abs(target - previous_target) >= 0.03 or (target == 0.0 and previous_target > 0.0)):
+        if gripper and target != previous_target:
             gripper.move(target, speed=args.speed, force=0.1)
             previous_target = target
         if time.monotonic() >= next_report:
@@ -49,8 +53,8 @@ def main() -> int:
     parser.add_argument("--serial-port", default=DEFAULT_SERIAL_PORT)
     parser.add_argument("--robot-ip", default="192.168.56.2")
     parser.add_argument("--gripper-port", type=int, default=63352)
-    parser.add_argument("--released-ticks", type=int, default=2305)
-    parser.add_argument("--pressed-ticks", type=int, default=1652)
+    parser.add_argument("--released-ticks", type=int, default=TRIGGER_RELEASED_TICKS)
+    parser.add_argument("--pressed-ticks", type=int, default=TRIGGER_PRESSED_TICKS)
     parser.add_argument(
         "--speed", type=float, default=0.6, help="Normalized gripper speed (0 to 1, default %(default)s)."
     )
@@ -70,7 +74,7 @@ def main() -> int:
                 print("只读模式。请扣动扳机，观察 target_closure。", flush=True)
                 run_trigger(fd, args)
                 return 0
-            if closure(read_trigger(fd), args) >= 0.03:
+            if not trigger_released(read_trigger(fd), args):
                 raise RuntimeError("启动前请松开扳机")
             gripper = Robotiq2F85SocketGripper(args.robot_ip, port=args.gripper_port, timeout_sec=0.5)
             gripper.connect()
@@ -80,9 +84,9 @@ def main() -> int:
                 status = gripper.status()
                 if status["ACT"] != 1 or status["STA"] != 3 or status["FLT"]:
                     raise RuntimeError(f"夹爪未就绪：{status}")
-                if closure(read_trigger(fd), args) >= 0.03:
+                if not trigger_released(read_trigger(fd), args):
                     raise RuntimeError("扳机在激活期间移动，请松开后重启测试")
-                print("夹爪已就绪。扣下扳机闭合，松开扳机张开。", flush=True)
+                print("夹爪已就绪。扳机达到 10% 全闭，低于 10% 全开。", flush=True)
                 try:
                     run_trigger(fd, args, gripper)
                 finally:
