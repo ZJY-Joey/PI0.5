@@ -178,6 +178,7 @@ run_pane() {
             ;;
         backend)
             load_robot_environment
+            export PI05_SLOT_HOMING=1
             exec ./examples/ur10e_capture/start_ur10e_backend.sh
             ;;
         rollout)
