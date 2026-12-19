@@ -11,9 +11,12 @@ from teleop_ur10e_rtde.preflight import dashboard_state
 from teleoperation.cli.config import config_value, load_env_file
 
 from ur_capture.base_mapping import mapped_step, stationary_joints, workspace_floor
+from ur_capture.gello_capture import TRIGGER_PRESSED_TICKS
+from ur_capture.gello_capture import TRIGGER_RELEASED_TICKS
 from ur_capture.gello_kinematics import GelloKinematics
 from ur_capture.gripper import Robotiq2F85SocketGripper
 from ur_capture.gripper_trigger import closure
+from ur_capture.gripper_trigger import trigger_released
 from ur_capture.leader_serial import DEFAULT_SERIAL_PORT, leader_port, read_position
 
 
@@ -60,8 +63,8 @@ def main():
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--robot-ip", default=config_value("ROBOT_IP", default="192.168.56.2"))
     parser.add_argument("--serial-port", default=DEFAULT_SERIAL_PORT)
-    parser.add_argument("--released-ticks", type=int, default=2305)
-    parser.add_argument("--pressed-ticks", type=int, default=1652)
+    parser.add_argument("--released-ticks", type=int, default=TRIGGER_RELEASED_TICKS)
+    parser.add_argument("--pressed-ticks", type=int, default=TRIGGER_PRESSED_TICKS)
     args = parser.parse_args()
     if args.released_ticks == args.pressed_ticks:
         parser.error("扳机端点必须不同")
@@ -83,7 +86,7 @@ def main():
             return
         if input("松开扳机，确认夹爪和整臂路径清空。输入 go 激活夹爪并开始联动：").strip() != "go":
             return
-        if closure(sample(fd)[6], args) >= 0.03:
+        if not trigger_released(sample(fd)[6], args):
             raise RuntimeError("请先松开扳机")
         state = dashboard_state(args.robot_ip, 29999, 2)
         if (
@@ -111,10 +114,10 @@ def main():
         stack.callback(gripper.stop)
         origin = stationary_joints(receiver)
         zero = sample(fd)
-        if closure(zero[6], args) >= 0.03:
+        if not trigger_released(zero[6], args):
             raise RuntimeError("取起点时请松开扳机")
         last_grip = status["PRE"] / 255
-        print("已取当前姿态为零点。轻动小臂并扣放扳机，Ctrl+C 结束。", flush=True)
+        print("已取当前姿态为零点。轻动小臂。扳机达到 10% 全闭，低于 10% 全开。Ctrl+C 结束。", flush=True)
         while True:
             ticks = sample(fd)
             target = target_joints(origin, zero, ticks, signs)

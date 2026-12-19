@@ -27,6 +27,7 @@ from ur_capture.gello_capture import GELLO_QUEUE_DEPTH
 from ur_capture.gello_capture import MAX_DELTA_TICKS
 from ur_capture.gello_capture import RADIANS_PER_TICK
 from ur_capture.gello_capture import trigger_closure
+from ur_capture.gello_capture import trigger_fraction
 from ur_capture.policy_timing import aligned_offset
 from ur_capture.recording_gate import RecordingGate
 from ur_capture.recap_control import RecapControl
@@ -191,8 +192,7 @@ def main() -> None:
             if sampled <= self.gello_last_sample or not 0 <= time.monotonic() - sampled <= args.stale_after:
                 return
             self.gello_last_sample = sampled
-            gripper = trigger_closure(data[9])
-            self.gello_trigger_open = gripper == 0
+            self.gello_trigger_open = trigger_fraction(data[9]) == 0.0
             if (
                 self.teleop_source != "gello"
                 or self.capture_init_state not in ("ready", "waiting_for_leader")
@@ -210,7 +210,7 @@ def main() -> None:
             error = None
             if sequence != self.gello_sample_seq + 1:
                 error = "GELLO 增量序号不连续，请重新初始化"
-            elif sequence == 0 and (moving or gripper):
+            elif sequence == 0 and (moving or not self.gello_trigger_open):
                 error = "GELLO 初值采样无效，请松开扳机后重新初始化"
             elif np.any((ticks < -MAX_DELTA_TICKS) | (ticks > MAX_DELTA_TICKS)):
                 error = "GELLO 单次增量超过 15°，请重新初始化"
@@ -269,7 +269,7 @@ def main() -> None:
                 self.gello_settling = True
                 self.gello_period = sampled - target.pose_time
                 target.pose_seq += 1
-            target.gripper_position = gripper
+            target.gripper_position = trigger_closure(data[9])
             target.pose_time = sampled
             self.teleop_gate.arm()
             self.capture_init_state = "ready"
