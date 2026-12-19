@@ -2,6 +2,8 @@
 
 本分支把四窗格启动器、推理客户端、ROS 2 后端和标注工具放在一起。真机侧请使用同一份 `devel/recap` 工作树。单独复制 `start_tmux.sh` 会缺少配套接口。本页命令均在该分支根目录执行。
 
+纯真机 RECAP 权重可直接用 `./examples/ur10e_slot/start_tmux.sh --checkpoint "$CKPT" --check` 检查。详见[离线推理和真机启动](../ur10e_recap/REAL.md#推理)。`--recap` 控制录制。
+
 ## 在 MuJoCo 里练习接管和判分
 
 使用仿真环境（Python 3.11、MuJoCo 3.5.0、NumPy、SciPy、Pillow、OpenCV、带 libx264 的 PyAV）。可以用 `PI05_SIM_PYTHON` 指定解释器。只需在分支根目录运行以下命令。

@@ -27,6 +27,7 @@ import openpi.training.droid_rlds_dataset as droid_rlds_dataset
 import openpi.training.misc.polaris_config as polaris_config
 import openpi.training.misc.roboarena_config as roboarena_config
 import openpi.training.optimizer as _optimizer
+from openpi.training.recap import real as real_recap
 import openpi.training.weight_loaders as weight_loaders
 import openpi.transforms as _transforms
 
@@ -689,6 +690,23 @@ _YELLOW_BLOCK_RTC_SAVE_STEPS = (2_000, 3_000, 4_000)
 
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
+    dataclasses.replace(
+        _UR10E_V3_LORA_FROM_BASE,
+        name=real_recap.CONFIG,
+        model=dataclasses.replace(_UR10E_V3.model),
+        data=dataclasses.replace(_YELLOW_BLOCK_DATA, repo_id=real_recap.ASSET, advantage_conditioned=True),
+        pytorch_vlm_lora=PytorchVlmLoraConfig(peak_lr=1e-5),
+        lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=50, peak_lr=1e-5, decay_steps=1_500, decay_lr=1e-6),
+        batch_size=16,
+        num_workers=0,
+        num_train_steps=1_500,
+        max_train_steps=None,
+        pytorch_save_steps=None,
+        save_interval=500,
+        ur10e_rtc_validation_interval=500,
+        log_interval=10,
+        wandb_enabled=False,
+    ),
     TrainConfig(
         name="pi05_ur10e_yellow_block_slot1_action_expert",
         model=pi0_config.Pi0Config(pi05=True, pytorch_image_augmentation=False),
