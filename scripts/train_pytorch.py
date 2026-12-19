@@ -48,6 +48,8 @@ import openpi.shared.normalize as _normalize
 import openpi.training.config as _config
 import openpi.training.data_loader as _data
 from openpi.training.recap import policy as recap
+from openpi.training.recap import real as real_recap
+from openpi.training.recap import sha256
 import openpi.training.ur10e_rtc_validation as _rtc_validation
 import openpi.training.yellow_v3 as yellow
 
@@ -183,7 +185,9 @@ def load_pretrained_weights(model, path):
             tensor.data = tensor.data.to(dtype=dtype)
 
 
-def save_checkpoint(model, optimizer, global_step, config, is_main, data_config, *, validation_metrics=None):
+def save_checkpoint(
+    model, optimizer, global_step, config, is_main, data_config, *, validation_metrics=None, sources=None
+):
     """Save a checkpoint with model state, optimizer state, and metadata."""
     if not is_main:
         return
@@ -227,6 +231,17 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config,
         norm_stats = data_config.norm_stats
         if norm_stats is not None and data_config.asset_id is not None:
             _normalize.save(tmp_ckpt_dir / "assets" / data_config.asset_id, norm_stats)
+
+        if sources is not None:
+            # Preserve the byte-level normalization identity recorded on the collection workstation.
+            stats_file = tmp_ckpt_dir / "assets" / data_config.asset_id / "norm_stats.json"
+            shutil.copyfile(
+                os.path.join(config.pytorch_weight_path, "assets", sources["parent_asset"], "norm_stats.json"),
+                stats_file,
+            )
+            if sha256(stats_file) != sources["norm_sha256"]:
+                raise ValueError("parent normalization changed")
+            (tmp_ckpt_dir / "sources.json").write_text(json.dumps(sources, indent=2) + "\n")
 
         # Atomically move temp directory to final location
         if final_ckpt_dir.exists():
@@ -356,6 +371,9 @@ def train_loop(config: _config.TrainConfig):
     if config.pytorch_train_action_expert_only and not config.pytorch_weight_path:
         raise ValueError("Action-expert fine-tuning requires --pytorch-weight-path pointing to the π0.5 base weights")
 
+    is_real_recap = config.name == real_recap.CONFIG
+    if is_real_recap and config.overwrite:
+        raise ValueError("Use a new real RECAP experiment name or --resume")
     is_v5 = config.name.startswith("pi05_ur10e_yellow_v5_")
     if is_v5:
         if config.overwrite:
@@ -391,7 +409,7 @@ def train_loop(config: _config.TrainConfig):
     if not resuming:
         if is_main:
             exp_checkpoint_dir = config.checkpoint_dir
-            exp_checkpoint_dir.mkdir(parents=True, exist_ok=not is_v5)
+            exp_checkpoint_dir.mkdir(parents=True, exist_ok=not (is_v5 or is_real_recap))
             logging.info(f"Created experiment checkpoint directory: {exp_checkpoint_dir}")
         if use_ddp:
             dist.barrier()
@@ -415,7 +433,23 @@ def train_loop(config: _config.TrainConfig):
     yellow_run = is_v5 or config.name.startswith(("pi05_ur10e_yellow_v3_", "pi05_ur10e_yellow_v4_"))
     is_v4 = config.name.startswith("pi05_ur10e_yellow_v4_")
     val_sim_dataset = val_sim_episodes = None
-    if yellow_run:
+    sources = None
+    eval_interval = config.ur10e_rtc_validation_interval
+    if is_real_recap:
+        from openpi.training.recap.real import policy as real_policy  # noqa: PLC0415
+
+        loader, data_config, sources, val_dataset = real_policy.make_loader(
+            config, rank=dist.get_rank() if use_ddp else 0, world=world_size, step=latest_step if resuming else 0
+        )
+        if resuming:
+            previous = json.loads((config.checkpoint_dir / str(latest_step) / "sources.json").read_text())
+            if previous != sources:
+                raise ValueError("RECAP data, labels, parent or sampler changed since checkpoint")
+        if not len(val_dataset):
+            logging.warning("No autonomous success in val. Skipping policy imitation metric and best selection.")
+            eval_interval = None
+        val_episodes = []  # Seeded RTC loss only. Real rollouts have no simulation stages.
+    elif yellow_run:
         rank = dist.get_rank() if use_ddp else 0
         if is_v5:
             mixed = True
@@ -450,19 +484,18 @@ def train_loop(config: _config.TrainConfig):
                 )
     else:
         loader, data_config = build_datasets(config)
-    eval_interval = config.ur10e_rtc_validation_interval
     if is_main and eval_interval is not None:
         if yellow_run:
             val_dataset, val_episodes = yellow.split_data(data_config, "val", "real" if mixed else "sim")
             if (is_v4 or is_v5) and mixed:
                 val_sim_dataset, val_sim_episodes = yellow.split_data(data_config, "val", "sim")
-        else:
+        elif not is_real_recap:
             val_dataset, val_episodes = _rtc_validation.load_split(config, data_config)
         best_file = config.checkpoint_dir / "best" / "validation.json"
         best_val_rtc = json.loads(best_file.read_text())["val_loss_rtc"] if resuming and best_file.is_file() else np.inf
 
     # Log sample images to wandb on first batch
-    if is_main and config.wandb_enabled and not resuming and not is_v5:
+    if is_main and config.wandb_enabled and not resuming and not (is_v5 or is_real_recap):
         # Create a separate data loader for sample batch to avoid consuming the main loader
         sample_data_loader = _data.create_data_loader(config, framework="pytorch", shuffle=False)
         sample_batch = next(iter(sample_data_loader))
@@ -700,6 +733,8 @@ def train_loop(config: _config.TrainConfig):
                 losses = torch.tensor(losses, device=device, dtype=torch.float32)
 
             loss = losses.mean()
+            if is_real_recap and not torch.isfinite(loss):
+                raise FloatingPointError(f"nonfinite RECAP loss at step {global_step}")
 
             # Backward pass
             loss.backward()
@@ -710,7 +745,9 @@ def train_loop(config: _config.TrainConfig):
 
             # Gradient clipping
             grad_norm = torch.nn.utils.clip_grad_norm_(
-                model.parameters(), max_norm=config.optimizer.clip_gradient_norm, error_if_nonfinite=is_v4 or is_v5
+                model.parameters(),
+                max_norm=config.optimizer.clip_gradient_norm,
+                error_if_nonfinite=is_v4 or is_v5 or is_real_recap,
             )
             if (is_v4 or is_v5) and global_step == 0 and vlm_lora is not None:
                 for label, group in zip(("Action Expert", "VLM LoRA"), optim.param_groups, strict=True):
@@ -793,13 +830,20 @@ def train_loop(config: _config.TrainConfig):
                         wandb.log(metrics, step=global_step)
                     if config.pytorch_save_best_on_validation and metrics["val_loss_rtc"] < best_val_rtc:
                         save_checkpoint(
-                            model, optim, global_step, config, is_main, data_config, validation_metrics=metrics
+                            model,
+                            optim,
+                            global_step,
+                            config,
+                            is_main,
+                            data_config,
+                            validation_metrics=metrics,
+                            sources=sources,
                         )
                         best_val_rtc = metrics["val_loss_rtc"]
                 if use_ddp:
                     dist.barrier()
             # Save checkpoint using the new mechanism
-            save_checkpoint(model, optim, global_step, config, is_main, data_config)
+            save_checkpoint(model, optim, global_step, config, is_main, data_config, sources=sources)
             if use_ddp and (is_v4 or is_v5) and global_step in config.pytorch_save_steps:
                 dist.barrier()
 
