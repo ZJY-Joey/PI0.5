@@ -21,6 +21,7 @@ from drill_scene import FPS
 from drill_scene import HERE
 from drill_scene import Workcell
 import numpy as np
+from ur_capture.gello_capture import is_gripper_closed
 from ur_capture.recap_record import Trial
 from ur_capture.recap_record import write_json
 
@@ -257,8 +258,8 @@ class Exercise:
             self.mode = "held"
             self.phase = "确认接管"
         elif cmd == "arm" and mode == "held":
-            if abs(float(params["grip"]) - self.grip()) > 3:
-                raise ValueError("虚拟扳机与夹爪相差超过 3%，请先匹配")
+            if is_gripper_closed(float(params["grip"]) / 100) != self.grip_closed():
+                raise ValueError("请让虚拟扳机与夹爪的开关状态一致")
             self.hand = self.tick
             self.mode = "manual"
             self.phase = "等待手动输入"
@@ -290,6 +291,9 @@ class Exercise:
     def grip(self):
         return round(100 * float(self.cell.data.ctrl[6]) / 255, 1)
 
+    def grip_closed(self):
+        return is_gripper_closed(self.grip() / 100)
+
     def snapshot(self):
         delta, yaw, _ = self.cell.offsets()
         log = self.log
@@ -303,6 +307,7 @@ class Exercise:
             "seconds": round(self.tick / FPS, 2),
             "speed": self.speed,
             "grip": self.grip(),
+            "grip_closed": self.grip_closed(),
             "hand": self.hand,
             "xy": np.round(delta, 2).tolist(),
             "yaw": round(float(yaw), 1),

@@ -30,7 +30,7 @@ def branch(lab):
     lab.command("flag", {})
     lab.command("take", {})
     assert lab.mode == "held"
-    lab.command("arm", {"grip": lab.grip()})
+    lab.command("arm", {"grip": 100 if lab.snapshot()["grip_closed"] else 0})
 
 
 class ExerciseTest(unittest.TestCase):
@@ -40,6 +40,21 @@ class ExerciseTest(unittest.TestCase):
         self.root = Path(scratch.name)
         self.lab = Exercise(self.root)
         self.addCleanup(self.lab.resources.close)
+
+    def test_binary_handoff(self):
+        lab = self.lab
+        lab.command("start", {})
+        drain(lab)
+        lab.command("take", {})
+        lab.cell.data.ctrl[6] = 245
+        assert lab.snapshot()["grip_closed"]
+        with self.assertRaisesRegex(ValueError, "开关状态"):  # noqa: PT027
+            lab.command("arm", {"grip": 0})
+        assert lab.mode == "held"
+        lab.command("arm", {"grip": 64})
+        assert lab.mode == "manual"
+        assert lab.cell.data.ctrl[6] == 245
+        lab.command("stop", {})
 
     def test_operator(self):
         lab = self.lab
