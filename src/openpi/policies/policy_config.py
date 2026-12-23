@@ -1,16 +1,136 @@
+import dataclasses
 import logging
 import os
 import pathlib
+import pickle
 from typing import Any
 
+from flax import nnx
 import jax.numpy as jnp
+import numpy as np
+import safetensors
+import torch
 
 import openpi.models.model as _model
 import openpi.policies.policy as _policy
+from openpi.shared import normalize
 import openpi.shared.download as download
 from openpi.training import checkpoints as _checkpoints
 from openpi.training import config as _config
 import openpi.transforms as transforms
+
+
+def _saved_config(root: pathlib.Path) -> dict:
+    path = root / "metadata.pt"
+    if not path.exists():
+        return {}
+    try:
+        # TrainConfig.freeze_filter is the only non-primitive in the UR10e training metadata.
+        with torch.serialization.safe_globals([nnx.Nothing]):
+            metadata = torch.load(path, map_location="cpu", weights_only=True)
+        saved = metadata["config"]
+        if not isinstance(saved, dict) or not isinstance(saved.get("name"), str) or not saved["name"]:
+            raise ValueError("Missing training config name")
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, EOFError, pickle.UnpicklingError) as exc:
+        raise ValueError(f"Cannot safely read the training config from {path}") from exc
+    return saved
+
+
+def _check_weight_shapes(path: pathlib.Path, config: _config.TrainConfig) -> None:
+    # Meta tensors carry shapes without allocating the full PyTorch model or reading tensor payloads.
+    config = dataclasses.replace(config, model=dataclasses.replace(config.model, pytorch_compile_mode=None))
+    with torch.device("meta"):
+        expected = config.model.create_pytorch(config).state_dict(keep_vars=True)
+    try:
+        with safetensors.safe_open(path, framework="pt", device="cpu") as weights:
+            keys = set(weights.keys())
+            # save_model stores tied parameters (e.g. embedding and LM head) only once.
+            present = {id(expected[key]) for key in keys if key in expected}
+            missing = sorted(key for key, value in expected.items() if id(value) not in present)
+            extra = sorted(keys - expected.keys())
+            if missing or extra:
+                raise ValueError(
+                    f"Weight keys do not match {config.name}. Check the base model and LoRA adapters. "
+                    f"Missing {len(missing)} {missing[:2]}, unexpected {len(extra)} {extra[:2]}"
+                )
+            if len(present) != len(keys):
+                raise ValueError(f"{config.name}: multiple copies of a tied weight, expected one safetensors key")
+            for key in sorted(keys):
+                tensor = weights.get_slice(key)
+                shape = tuple(tensor.get_shape())
+                if shape != tuple(expected[key].shape):
+                    raise ValueError(f"{config.name}: {key} has shape {shape}, expected {tuple(expected[key].shape)}")
+                if expected[key].is_floating_point() and tensor.get_dtype() not in {"BF16", "F16", "F32"}:
+                    raise ValueError(f"{config.name}: unsupported tensor dtype {tensor.get_dtype()} for {key}")
+    except safetensors.SafetensorError as exc:
+        raise ValueError(f"Cannot read safetensors header at {path}") from exc
+
+
+def resolve_ur10e_checkpoint(root: pathlib.Path, *, name: str = "", task: str | None = None) -> _config.TrainConfig:
+    """Resolve a local UR10e checkpoint without guessing a preset from its directory name."""
+    weights = root / "model.safetensors"
+    if not weights.is_file() or not weights.stat().st_size:
+        raise ValueError(f"Missing or empty checkpoint: {weights}")
+    saved = _saved_config(root)
+    if not saved and not name:
+        raise ValueError("Missing metadata.pt. Supply the original training name via --policy.config or tmux --config.")
+    if saved and name and saved["name"] != name:
+        raise ValueError(f"Requested {name} but metadata.pt specifies {saved['name']}")
+    config = _config.get_config(name or saved["name"])
+    if config.name.startswith("pi05_ur10e_vegetable_"):
+        actual_task = "vegetable"
+    elif config.name.startswith("pi05_ur10e_yellow_"):
+        actual_task = "yellow_block"
+    else:
+        raise ValueError(f"Expected a registered UR10e checkpoint, got {config.name}")
+    if task and task != actual_task:
+        raise ValueError(f"Launcher task {task} cannot use {actual_task} checkpoint {config.name}")
+
+    for section, keys in (
+        (
+            "model",
+            (
+                "pi05",
+                "action_dim",
+                "action_horizon",
+                "discrete_state_input",
+                "rtc_training_max_delay",
+                "max_token_len",
+                "action_loss_dim",
+            ),
+        ),
+        ("data", ("repo_id", "github_preprocessing", "default_prompt")),
+        ("pytorch_vlm_lora", ("rank", "alpha")),
+    ):
+        if section not in saved:
+            continue
+        record = saved[section]
+        preset = getattr(config, section)
+        if record is None and preset is None:
+            continue
+        if not isinstance(record, dict) or preset is None:
+            raise ValueError(f"{config.name}: incompatible {section} metadata")
+        for key in keys:
+            if key in record and record[key] != getattr(preset, key):
+                raise ValueError(f"{config.name}: metadata mismatch for {section}.{key}")
+
+    asset_id = config.data.assets.asset_id or config.data.repo_id
+    saved_assets = saved.get("data", {}).get("assets") or {}
+    if not isinstance(saved_assets, dict) or saved_assets.get("asset_id") not in (None, asset_id):
+        raise ValueError(f"{config.name}: metadata mismatch for data.assets.asset_id")
+    stats_dir = root / "assets" / asset_id
+    stats = normalize.load(stats_dir)
+    for key in ("state", "actions"):
+        if key not in stats:
+            raise ValueError(f"Missing {key} normalization in {stats_dir}")
+        for field in ("mean", "std", "q01", "q99"):
+            values = getattr(stats[key], field)
+            if values is None or values.shape != (7,) or not np.isfinite(values).all():
+                raise ValueError(f"Expected 7 finite values for {key}.{field} in {stats_dir}")
+        if np.any(stats[key].q01 > stats[key].q99) or np.any(stats[key].std < 0):
+            raise ValueError(f"Invalid {key} normalization in {stats_dir}")
+    _check_weight_shapes(weights, config)
+    return config
 
 
 def create_trained_policy(
@@ -83,12 +203,7 @@ def create_trained_policy(
 
     # Determine the device to use for PyTorch models
     if is_pytorch and pytorch_device is None:
-        try:
-            import torch
-
-            pytorch_device = "cuda" if torch.cuda.is_available() else "cpu"
-        except ImportError:
-            pytorch_device = "cpu"
+        pytorch_device = "cuda" if torch.cuda.is_available() else "cpu"
 
     return _policy.Policy(
         model,

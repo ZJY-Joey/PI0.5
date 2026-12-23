@@ -240,12 +240,17 @@ class BaseModelConfig(abc.ABC):
         state.replace_by_pure_dict(params)
         return nnx.merge(graphdef, state)
 
-    def load_pytorch(self, train_config, weight_path: str):
-        logger.info(f"train_config: {train_config}")
+    def create_pytorch(self, train_config):
+        """Build the same inference architecture for weight checks and loading."""
         model = pi0_pytorch.PI0Pytorch(config=train_config.model)
         vlm_lora = train_config.pytorch_vlm_lora
         if vlm_lora is not None:
             model.paligemma_with_expert.add_vlm_lora(vlm_lora.rank, vlm_lora.alpha, vlm_lora.dropout)
+        return model
+
+    def load_pytorch(self, train_config, weight_path: str):
+        logger.info(f"train_config: {train_config}")
+        model = self.create_pytorch(train_config)
         safetensors.torch.load_model(model, weight_path)
         return model
 
