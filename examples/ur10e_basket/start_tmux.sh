@@ -68,34 +68,27 @@ load_robot_environment() {
     set -u
 }
 
-listening() {
-    [[ -n "$(ss -H -ltn "sport = :$1")" ]]
+source "$repo/examples/ur10e_common/tmux.sh"
+window_name=stage1
+session_var=PI05_TMUX_SESSION
+robot_env=()
+busy_message='已有相机或模型服务占用 8023/8765。请继续使用原会话，或停止对应服务后再启动四窗格。'
+
+warn_reuse() {
+    printf '警告：tmux 会话 %s 已存在，将直接复用原会话。若需切换版本或权重，请先关闭旧会话（tmux kill-session -t %s）再重新启动。\n' "$session" "$session" >&2
 }
 
-stop_ur_dashboard() {
-    python3 - "$robot_ip" <<'PY'
-import socket
-import sys
-import time
-
-host = sys.argv[1]
-try:
-    with socket.create_connection((host, 29999), timeout=3.0) as sock:
-        sock.settimeout(3.0)
-        sock.recv(1024)
-        sock.sendall(b"stop\n")
-        reply = sock.recv(1024).decode("utf-8", errors="replace").strip()
-        print(f"[UR Dashboard] {host}:29999 stop -> {reply}", flush=True)
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            sock.sendall(b"running\n")
-            state = sock.recv(1024).decode("utf-8", errors="replace").strip()
-            if "false" in state.lower():
-                break
-            time.sleep(0.2)
-except OSError as exc:
-    print(f"[UR Dashboard] 跳过 stop（无法连接 {host}:29999：{exc}）", flush=True)
-PY
+select_checkpoint() {
+    if [[ $1 != --step ]]; then
+        usage >&2
+        exit 2
+    fi
+    if (( $# < 2 )); then
+        printf '参数 --step 需要一个步数（如 10000 / 15000 / 20000）\n' >&2
+        exit 2
+    fi
+    checkpoint_step="$2"
+    checkpoint="$v2_checkpoint_root/$checkpoint_step"
 }
 
 run_pane() {
@@ -134,15 +127,7 @@ run_pane() {
                 printf '当前 prompt：%s\n' "$prompt"
                 prompt_args=(--prompt "$prompt")
             fi
-            printf '%s\n' "等待相机和 OpenPI 模型服务就绪…"
-            deadline=$((SECONDS + 240))
-            until listening 8023 && curl --noproxy 127.0.0.1 -fsS --max-time 1 http://127.0.0.1:8765/healthz >/dev/null 2>&1; do
-                if (( SECONDS >= deadline )); then
-                    printf '%s\n' "相机或模型服务未就绪，请查看对应窗格。" >&2
-                    exit 1
-                fi
-                sleep 1
-            done
+            wait_for_services
             exec python examples/ur10e_basket/manual_chunk_ur10e.py robot --direct --rtc --init-first --max-steps "$max_steps" "${prompt_args[@]}"
             ;;
         *)
@@ -152,26 +137,7 @@ run_pane() {
     esac
 }
 
-if [[ ${1:-} == --quit ]]; then
-    target_session="$session"
-    if [[ -n ${TMUX_PANE:-} ]]; then
-        target_session="$(tmux display-message -p -t "$TMUX_PANE" '#{session_name}')"
-    fi
-    if tmux has-session -t "=$target_session" 2>/dev/null; then
-        backend_pane="$(tmux list-panes -t "=$target_session" -F '#{pane_id}|#{@stage1_title}' | awk -F'|' '$2 == "UR10e backend" {print $1; exit}')"
-        if [[ -n $backend_pane ]]; then
-            tmux send-keys -t "$backend_pane" C-c || true
-            sleep 0.5
-        fi
-    fi
-    stop_ur_dashboard
-    if tmux has-session -t "=$target_session" 2>/dev/null; then
-        tmux kill-session -t "=$target_session"
-    fi
-    exit 0
-fi
-
-if [[ ${1:-} == --switch-checkpoint ]]; then
+switch_checkpoint() {
     if (( $# < 2 )); then
         printf '参数 --switch-checkpoint 需要一个权重目录路径\n' >&2
         exit 2
@@ -179,188 +145,10 @@ if [[ ${1:-} == --switch-checkpoint ]]; then
     checkpoint="$2"
     resolve_defaults
     validate_checkpoint
-    target_window=""
-    if [[ -n ${TMUX_PANE:-} ]]; then
-        target_window="$(tmux display-message -p -t "$TMUX_PANE" '#{session_name}:#{window_index}')"
-    else
-        target_window="$session:stage1"
-    fi
-    model_pane="$(tmux list-panes -t "$target_window" -F '#{pane_id}|#{@stage1_title}' | awk -F'|' '$2 ~ /^OpenPI / {print $1; exit}')"
-    if [[ -z $model_pane ]]; then
-        printf '未在当前 tmux 窗口（%s）找到模型窗格。\n' "$target_window" >&2
-        exit 1
-    fi
+    local model_pane
+    model_pane="$(find_model_pane)"
     printf '正在切换权重并重载模型窗格（%s）：%s\n' "$model_pane" "$checkpoint"
-    tmux respawn-pane -k -t "$model_pane" env         PI05_RTC_VERSION="$rtc_version"         PI05_CHECKPOINT="$checkpoint"         PI05_POLICY_CONFIG="$policy_config"         bash "$script" --pane model
-    # Wait for the previous server to release port 8765 before rollout polls /healthz.
-    for _ in $(seq 1 40); do
-        listening 8765 || break
-        sleep 0.2
-    done
-    if [[ -n ${TMUX_PANE:-} ]]; then
-        exec tmux respawn-pane -k -t "$TMUX_PANE" env             PI05_RTC_VERSION="$rtc_version"             PI05_CHECKPOINT="$checkpoint"             PI05_POLICY_CONFIG="$policy_config"             PI05_MAX_STEPS="$max_steps"             PI05_TMUX_SESSION="$session"             bash "$script" --pane rollout
-    fi
-    exec env         PI05_RTC_VERSION="$rtc_version"         PI05_CHECKPOINT="$checkpoint"         PI05_POLICY_CONFIG="$policy_config"         PI05_MAX_STEPS="$max_steps"         PI05_TMUX_SESSION="$session"         bash "$script" --pane rollout
-fi
+    reload_model_and_rollout "$model_pane" PI05_TMUX_SESSION="$session"
+}
 
-if [[ ${1:-} == --pane || ${1:-} == --shell ]]; then
-    role=${2:-}
-    case "$role" in
-        camera|model|backend|rollout) ;;
-        *) printf '未知窗格：%s\n' "$role" >&2; exit 2 ;;
-    esac
-    resolve_defaults
-    cd "$repo"
-    if [[ $1 == --pane ]]; then
-        # Ctrl+C reaches the service. Keep the parent alive to open a usable prompt.
-        trap ':' INT
-        set +e
-        (set -e; run_pane "$role")
-        status=$?
-        set -e
-        trap - INT
-        printf '\n当前进程已退出（状态 %s）。输入 restart 重启本窗格，或输入 quit 停止 UR 并关闭全部窗格。\n' "$status"
-    else
-        printf '%s\n' '这个窗格已恢复。输入 restart 启动，或输入 quit 停止 UR 并关闭全部窗格。'
-    fi
-
-    export PI05_PANE_LAUNCHER="$script" PI05_PANE_ROLE="$role" ROBOT_IP="$robot_ip"
-    export PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" PI05_MAX_STEPS="$max_steps" PI05_PROMPT="$prompt" PI05_TMUX_SESSION="$session"
-    restart() {
-        exec bash "$PI05_PANE_LAUNCHER" --pane "$PI05_PANE_ROLE"
-    }
-    quit() {
-        exec bash "$PI05_PANE_LAUNCHER" --quit
-    }
-    export -f restart quit
-    exec bash --noprofile --norc -i
-fi
-
-detach=0
-override_requested=0
-while (( $# > 0 )); do
-    case "$1" in
-        --detach)
-            detach=1
-            shift
-            ;;
-        --rtc-version)
-            if (( $# < 2 )); then
-                printf '参数 --rtc-version 需要 v2 或 v1\n' >&2
-                exit 2
-            fi
-            rtc_version="$2"
-            override_requested=1
-            shift 2
-            ;;
-        --step)
-            if (( $# < 2 )); then
-                printf '参数 --step 需要一个步数（如 10000 / 15000 / 20000）\n' >&2
-                exit 2
-            fi
-            checkpoint_step="$2"
-            checkpoint="$v2_checkpoint_root/$checkpoint_step"
-            override_requested=1
-            shift 2
-            ;;
-        --checkpoint)
-            if (( $# < 2 )); then
-                printf '参数 --checkpoint 需要一个权重目录路径\n' >&2
-                exit 2
-            fi
-            checkpoint="$2"
-            override_requested=1
-            shift 2
-            ;;
-        --config)
-            if (( $# < 2 )); then
-                printf '参数 --config 需要一个训练配置名\n' >&2
-                exit 2
-            fi
-            policy_config="$2"
-            override_requested=1
-            shift 2
-            ;;
-        --prompt)
-            if (( $# < 2 )) || [[ -z "${2// }" ]]; then
-                printf '参数 --prompt 需要一个非空任务指令\n' >&2
-                exit 2
-            fi
-            prompt="$2"
-            override_requested=1
-            shift 2
-            ;;
-        --max-steps)
-            if (( $# < 2 )) || [[ ! "$2" =~ ^[0-9]+$ ]]; then
-                printf '参数 --max-steps 需要一个非负整数（例如 900 表示 30 s，0 表示不限制）\n' >&2
-                exit 2
-            fi
-            max_steps="$2"
-            override_requested=1
-            shift 2
-            ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        *)
-            usage >&2
-            exit 2
-            ;;
-    esac
-done
-
-resolve_defaults
-validate_checkpoint
-model_title="OpenPI RTC ${rtc_version^^}"
-
-if ! tmux has-session -t "=$session" 2>/dev/null; then
-    if listening 8023 || listening 8765; then
-        printf '%s\n' "已有相机或模型服务占用 8023/8765。请继续使用原会话，或停止对应服务后再启动四窗格。" >&2
-        exit 1
-    fi
-
-    camera=$(tmux new-session -d -s "$session" -n stage1 -c "$repo" -P -F '#{pane_id}')
-    tmux set-option -w -t "$camera" remain-on-exit on
-    tmux set-option -w -t "$camera" pane-border-status top
-    tmux set-option -w -t "$camera" pane-border-format '#{@stage1_title}'
-    model=$(tmux split-window -hd -t "$camera" -P -F '#{pane_id}' -c "$repo")
-    backend=$(tmux split-window -vd -t "$camera" -P -F '#{pane_id}' -c "$repo")
-    rollout=$(tmux split-window -vd -t "$model" -P -F '#{pane_id}' -c "$repo")
-
-    tmux set-option -p -t "$camera" @stage1_title '双相机'
-    tmux set-option -p -t "$model" @stage1_title "$model_title"
-    tmux set-option -p -t "$backend" @stage1_title 'UR10e backend'
-    tmux set-option -p -t "$rollout" @stage1_title '回位与推理确认'
-    tmux respawn-pane -k -t "$camera" bash "$script" --pane camera
-    tmux respawn-pane -k -t "$model" env PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" bash "$script" --pane model
-    tmux respawn-pane -k -t "$backend" bash "$script" --pane backend
-    tmux respawn-pane -k -t "$rollout" env PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" PI05_MAX_STEPS="$max_steps" PI05_PROMPT="$prompt" PI05_TMUX_SESSION="$session" bash "$script" --pane rollout
-    tmux select-pane -t "$rollout"
-else
-    if (( override_requested )); then
-        printf '警告：tmux 会话 %s 已存在，将直接复用原会话。若需切换版本或权重，请先关闭旧会话（tmux kill-session -t %s）再重新启动。\n' "$session" "$session" >&2
-    fi
-    # Restore panes from older launchers without starting their services automatically.
-    while IFS='|' read -r pane dead title; do
-        [[ $dead == 1 ]] || continue
-        case "$title" in
-            双相机) role=camera ;;
-            'OpenPI RTC V2'|'OpenPI RTC V1'|'OpenPI All157 RTC'|'OpenPI Stage 1 RTC') role=model ;;
-            'UR10e backend') role=backend ;;
-            回位与推理确认) role=rollout ;;
-            *) continue ;;
-        esac
-        tmux respawn-pane -t "$pane" env PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config" PI05_MAX_STEPS="$max_steps" PI05_PROMPT="$prompt" PI05_TMUX_SESSION="$session" bash "$script" --shell "$role"
-    done < <(tmux list-panes -t "$session:stage1" -F '#{pane_id}|#{pane_dead}|#{@stage1_title}')
-fi
-
-tmux set -g mouse on
-
-if (( detach )); then
-    printf 'tmux attach -t %s\n' "$session"
-elif [[ -n ${TMUX:-} ]]; then
-    exec tmux switch-client -t "$session"
-else
-    exec tmux attach-session -t "$session"
-fi
+launch_tmux "$@"
