@@ -10,6 +10,7 @@ import openpi.policies.policy as _policy
 import openpi.shared.download as download
 from openpi.training import checkpoints as _checkpoints
 from openpi.training import config as _config
+from openpi.training import recap
 import openpi.transforms as transforms
 
 
@@ -54,6 +55,16 @@ def create_trained_policy(
     # Check if this is a PyTorch model by looking for model.safetensors
     weight_path = os.path.join(checkpoint_dir, "model.safetensors")
     is_pytorch = os.path.exists(weight_path)
+    if train_config.name == recap.CONFIG:
+        root = pathlib.Path(checkpoint_dir)
+        sources = recap.read_json(root / "sources.json")
+        recap.require(
+            is_pytorch
+            and sources["config"] == recap.CONFIG
+            and norm_stats is None
+            and sources["norm_sha256"] == recap.sha256(root / "assets" / recap.ASSET / "norm_stats.json"),
+            "expected a real RECAP checkpoint with its original normalization",
+        )
     if rtc_mode is not None:
         if rtc_mode not in ("v1", "v2"):
             raise ValueError(f"Unsupported rtc_mode: {rtc_mode!r} (expected 'v1' or 'v2')")
@@ -84,7 +95,7 @@ def create_trained_policy(
     # Determine the device to use for PyTorch models
     if is_pytorch and pytorch_device is None:
         try:
-            import torch
+            import torch  # noqa: PLC0415 - keep JAX-only serving independent of PyTorch.
 
             pytorch_device = "cuda" if torch.cuda.is_available() else "cpu"
         except ImportError:

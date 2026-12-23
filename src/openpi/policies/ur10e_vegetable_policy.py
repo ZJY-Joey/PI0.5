@@ -45,6 +45,24 @@ class VegetableInputs(transforms.DataTransformFn):
         return inputs
 
 
+@dataclasses.dataclass(frozen=True)
+class AdvantagePrompt(transforms.DataTransformFn):
+    """Real RECAP: positive at deployment. Training always sets the condition explicitly."""
+
+    default_prompt: str
+
+    def __call__(self, data: dict) -> dict:
+        label = np.asarray(data.get("advantage", 1)).item()
+        if label not in (-1, 0, 1):
+            raise ValueError("RECAP requires an advantage indicator in {-1,0,1}")
+        prompt = str(np.asarray(data.get("prompt", self.default_prompt)).item())
+        if "advantage:" in prompt.lower():
+            raise ValueError("Pass a plain task prompt; the policy supplies the advantage condition")
+        if label:
+            prompt += " Advantage: positive" if label > 0 else " Advantage: negative"
+        return {**data, "prompt": prompt}
+
+
 def _letterbox_rgb224(image: np.ndarray) -> np.ndarray:
     if image.shape == (224, 224, 3):
         return image

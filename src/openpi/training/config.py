@@ -23,6 +23,7 @@ import openpi.policies.libero_policy as libero_policy
 import openpi.policies.ur10e_vegetable_policy as ur10e_vegetable_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
+from openpi.training import recap
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
 import openpi.training.misc.polaris_config as polaris_config
 import openpi.training.misc.roboarena_config as roboarena_config
@@ -473,6 +474,7 @@ class LeRobotUr10eVegetableDataConfig(DataConfigFactory):
     github_preprocessing: bool = False
     default_prompt: str = ur10e_vegetable_policy.PROMPT
     weak_photometric_augmentation: bool = False
+    advantage_conditioned: bool = False
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
@@ -480,7 +482,14 @@ class LeRobotUr10eVegetableDataConfig(DataConfigFactory):
             self.create_base_config(assets_dirs, model_config),
             prompt_from_task=True,
             data_transforms=_transforms.Group(
-                inputs=[ur10e_vegetable_policy.VegetableInputs(letterbox=self.github_preprocessing)],
+                inputs=[
+                    *(
+                        [ur10e_vegetable_policy.AdvantagePrompt(self.default_prompt)]
+                        if self.advantage_conditioned
+                        else []
+                    ),
+                    ur10e_vegetable_policy.VegetableInputs(letterbox=self.github_preprocessing),
+                ],
                 outputs=[ur10e_vegetable_policy.VegetableOutputs()],
             ),
             training_transforms=(
@@ -724,6 +733,23 @@ _CONFIGS = [
     _UR10E_V3,
     _UR10E_V3_LORA,
     _UR10E_V3_LORA_FROM_BASE,
+    dataclasses.replace(
+        _UR10E_V3_LORA_FROM_BASE,
+        name=recap.CONFIG,
+        model=dataclasses.replace(_UR10E_V3.model),
+        data=dataclasses.replace(_YELLOW_BLOCK_DATA, repo_id=recap.ASSET, advantage_conditioned=True),
+        pytorch_vlm_lora=PytorchVlmLoraConfig(peak_lr=1e-5),
+        lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=50, peak_lr=1e-5, decay_steps=500, decay_lr=1e-6),
+        batch_size=16,
+        num_workers=0,
+        num_train_steps=500,
+        max_train_steps=None,
+        pytorch_save_steps=None,
+        save_interval=100,
+        ur10e_rtc_validation_interval=100,
+        log_interval=10,
+        wandb_enabled=False,
+    ),
     TrainConfig(
         name="pi05_ur10e_yellow_block_slot1_action_expert",
         model=pi0_config.Pi0Config(pi05=True, pytorch_image_augmentation=False),

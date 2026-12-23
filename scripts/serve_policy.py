@@ -1,6 +1,8 @@
 import dataclasses
 import enum
 import logging
+import os
+from pathlib import Path
 import socket
 
 import tyro
@@ -9,6 +11,7 @@ from openpi.policies import policy as _policy
 from openpi.policies import policy_config as _policy_config
 from openpi.serving import websocket_policy_server
 from openpi.training import config as _config
+from openpi.training import recap
 
 
 class EnvMode(enum.Enum):
@@ -140,6 +143,15 @@ def build_policy_metadata(args: Args, policy: _policy.Policy) -> dict | None:
         "rtc_mode": args.rtc_version,
         "rtc_denoise_steps": _resolve_rtc_denoise_steps(args, config),
     }
+    if recap.real_policy(config.name):
+        checkpoint = Path(args.policy.dir).resolve()
+        metadata.update(training_config=config.name, checkpoint_dir=str(checkpoint))
+        if os.environ.get("PI05_RECAP_DIR"):
+            asset = config.data.assets.asset_id or config.data.repo_id
+            metadata.update(
+                model_sha256=recap.sha256(checkpoint / "model.safetensors"),
+                norm_stats_sha256=recap.sha256(checkpoint / "assets" / asset / "norm_stats.json"),
+            )
     if args.rtc_version == "v1":
         metadata["rtc_prefix_attention_schedule"] = args.rtc_prefix_attention_schedule
     return metadata

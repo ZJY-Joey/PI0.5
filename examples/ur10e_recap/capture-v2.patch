@@ -1,0 +1,62 @@
+--- a/examples/ur10e_slot/checkpoint.py
++++ b/examples/ur10e_slot/checkpoint.py
+@@ -8,7 +8,10 @@
+ import zipfile
+ 
+ PREFIX = "pi05_ur10e_yellow_"
+-NAME = re.compile(PREFIX + r"(?:v3_(?:sim|mix)|v4_(?:sim|mix|ft|ft_mix)|v5_(?:base|sim|recap|joint))")
++NAME = re.compile(
++    PREFIX + r"(?:v3_(?:sim|mix)|v4_(?:sim|mix|ft|ft_mix)|v5_(?:base|sim|recap|joint)|real_recap|"
++    r"block_slot1_(?:rtc_(?:52_12_12|full76)_(?:action_expert|vlm_lora(?:_from_base)?)|vlm_lora(?:_from_base)?))"
++)
+ 
+ 
+ def resolve(path, explicit=""):
+@@ -33,7 +36,19 @@
+         raise ValueError(f"无法确认唯一的黄块配置 {names}，请检查元数据或指定 --config")
+     cfg = names.pop()
+     version, variant = cfg.removeprefix(PREFIX).split("_", 1)
+-    if version == "v5":
++    if version == "block":
++        asset = "ur10e_yellow_block_slot_20261210"
++        if "_rtc_52_12_12_" in cfg:
++            asset += "_rtc_52_12_12"
++        elif "_rtc_full76_" in cfg:
++            asset += "_rtc_full76"
++        elif cfg.endswith("_vlm_lora"):
++            asset += "_all"
++    elif version == "real":
++        if not sources.is_file():
++            raise ValueError("缺少真机 RECAP sources.json")
++        asset = "yellow_real_recap"
++    elif version == "v5":
+         if not sources.is_file():
+             raise ValueError("缺少 V5 sources.json")
+         asset = "yellow_v5"
+--- a/src/openpi/training/config.py
++++ b/src/openpi/training/config.py
+@@ -1278,6 +1278,24 @@
+     for _variant in ("base", "sim", "recap", "joint")
+ )
+ 
++# Serving aliases only. Optimization lives in the real RECAP training checkout.
++_CONFIGS.extend(
++    dataclasses.replace(
++        c,
++        name=c.name.replace("_rtc_52_12_12_", "_rtc_full76_"),
++        data=dataclasses.replace(c.data, repo_id="ur10e_yellow_block_slot_20261210_rtc_full76/train"),
++    )
++    for c in tuple(_CONFIGS)
++    if c.name.startswith("pi05_ur10e_yellow_block_slot1_rtc_52_12_12_")
++)
++_CONFIGS.append(
++    dataclasses.replace(
++        _YELLOW_V2_BASE,
++        name="pi05_ur10e_yellow_real_recap",
++        data=dataclasses.replace(_YELLOW_V2_BASE.data, repo_id="yellow_real_recap/train", advantage_conditioned=True),
++    )
++)
++
+ if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
+     raise ValueError("Config names must be unique.")
+ _CONFIGS_DICT = {config.name: config for config in _CONFIGS}
