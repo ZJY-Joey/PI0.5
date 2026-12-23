@@ -1,4 +1,5 @@
 """Full ten-step examples from the vegetable LeRobot v2.1 export."""
+
 from bisect import bisect_right
 from functools import lru_cache
 from io import BytesIO
@@ -15,6 +16,7 @@ from contract import CAMERAS, HORIZON, TASK, normalize, weak_pair
 
 class VegetableSamples:
     """Map-style dataset. Output images are HWC uint8 and numeric features are normalized."""
+
     def __init__(self, root, split):
         if split not in ("train", "val", "test"):
             raise ValueError(split)
@@ -44,28 +46,33 @@ class VegetableSamples:
         if not 0 <= index < len(self):
             raise IndexError(index)
         idx = bisect_right(self.ends, index)
-        t = index - (self.ends[idx-1] if idx else 0)
+        t = index - (self.ends[idx - 1] if idx else 0)
         _, ends, actions = self._episode(idx)
         group = bisect_right(ends, t)
-        pos = t - (ends[group-1] if group else 0)
+        pos = t - (ends[group - 1] if group else 0)
         row = self._frames(idx, group).slice(pos, 1).to_pylist()[0]
         images = []
         for name in CAMERAS:
             with Image.open(BytesIO(row[name]["bytes"])) as image:
                 images.append(np.array(image.convert("RGB")))
         if self.split == "train":
-            images = weak_pair(images, *np.random.uniform(.95, 1.05, size=2))
-        chunk = actions[t:t+HORIZON]
+            images = weak_pair(images, *np.random.uniform(0.95, 1.05, size=2))
+        chunk = actions[t : t + HORIZON]
         assert chunk.shape == (HORIZON, 7)
-        return {**dict(zip(CAMERAS, images)), "prompt": TASK,
-                "state": normalize(row["state"], self.norm["state"]),
-                "actions": normalize(chunk, self.norm["actions"])}
+        return {
+            **dict(zip(CAMERAS, images)),
+            "prompt": TASK,
+            "state": normalize(row["state"], self.norm["state"]),
+            "actions": normalize(chunk, self.norm["actions"]),
+        }
 
 
 def use_dataset_augmentation(model):
     """PyTorch OpenPI only. Keep model.train() and use the dataset's photometric augmentation."""
     preprocess = model._preprocess_observation
+
     def preprocess_images(observation, *, train=True):
         return preprocess(observation, train=False)
+
     model._preprocess_observation = preprocess_images
     return model

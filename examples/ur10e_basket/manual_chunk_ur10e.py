@@ -149,8 +149,8 @@ def validate_targets(actions, start_pose, workspace, max_step_m, max_step_rad, *
         i = int(over[0])
         source = origin if i == 0 else f"第{first_step + i - 1}步"
         raise TargetLimitError(
-            f"{source} → 第{first_step + i}步平移 {distances[i]*1000:.2f} mm，"
-            f"上限 {max_step_m*1000:.2f} mm，ΔXYZ {np.round(deltas[i]*1000, 2)} mm"
+            f"{source} → 第{first_step + i}步平移 {distances[i] * 1000:.2f} mm，"
+            f"上限 {max_step_m * 1000:.2f} mm，ΔXYZ {np.round(deltas[i] * 1000, 2)} mm"
         )
     rotations = Rotation.from_rotvec(np.vstack((start_pose[3:], actions[:, 3:6])))
     angles = (rotations[1:] * rotations[:-1].inv()).magnitude()
@@ -159,8 +159,7 @@ def validate_targets(actions, start_pose, workspace, max_step_m, max_step_rad, *
         i = int(over[0])
         source = origin if i == 0 else f"第{first_step + i - 1}步"
         raise TargetLimitError(
-            f"{source} → 第{first_step + i}步旋转 {np.rad2deg(angles[i]):.2f}°，"
-            f"上限 {np.rad2deg(max_step_rad):.2f}°"
+            f"{source} → 第{first_step + i}步旋转 {np.rad2deg(angles[i]):.2f}°，上限 {np.rad2deg(max_step_rad):.2f}°"
         )
 
 
@@ -245,7 +244,7 @@ def hold_approved_endpoint(app, window, receiver, driver, target, workspace, arg
         if pos_err <= FINAL_POSITION_TOL_M and rot_err <= FINAL_ROTATION_TOL_RAD:
             return "到达末点"
         # Zero delta holds the driver's last commanded pose. It never accumulates motion.
-        if not driver.send_relative_pose(np.zeros(3), np.array([1., 0., 0., 0.])):
+        if not driver.send_relative_pose(np.zeros(3), np.array([1.0, 0.0, 0.0, 0.0])):
             raise RuntimeError(f"UR rejected endpoint hold: {driver.last_safety_rejection_reason}")
         next_tick = now + PERIOD_S
     return "末点跟踪超时"
@@ -470,7 +469,9 @@ class TwinScene:
 
     def gripper_qpos(self, grip_open):
         closed_frac = float(np.clip((1.0 - grip_open) / 2.0, 0.0, 1.0))
-        return np.array([np.interp(closed_frac, self._grip_grid, self._grip_lut[:, i]) for i in range(self._grip_lut.shape[1])])
+        return np.array(
+            [np.interp(closed_frac, self._grip_grid, self._grip_lut[:, i]) for i in range(self._grip_lut.shape[1])]
+        )
 
     def _tip_midpoint(self, data):
         return 0.5 * (data.geom_xpos[self.left_tip] + data.geom_xpos[self.right_tip])
@@ -681,7 +682,7 @@ def run_twin(args):
             raise OSError(f"Could not write {args.render_out}")
         print(
             f"Rendered twin preview to {args.render_out} "
-            f"(max_ik_pos={solved['max_pos_err_m']*1000:.2f} mm, max_ik_rot={np.rad2deg(solved['max_rot_err_rad']):.2f} deg)",
+            f"(max_ik_pos={solved['max_pos_err_m'] * 1000:.2f} mm, max_ik_rot={np.rad2deg(solved['max_rot_err_rad']):.2f} deg)",
             flush=True,
         )
         return
@@ -739,7 +740,9 @@ def run_twin(args):
                 if now - last_demo >= 2.0:
                     actions = _demo_chunk(twin, demo_step)
                     with window.lock():
-                        twin.apply_state(twin.live_q, twin.live_grip, actions=actions, seed_q=twin.live_q, status="preview")
+                        twin.apply_state(
+                            twin.live_q, twin.live_grip, actions=actions, seed_q=twin.live_q, status="preview"
+                        )
                         twin.populate_user_scene(window.user_scn)
                     demo_step += 1
                     last_demo = now
@@ -798,6 +801,7 @@ def format_preview_text(args, obs_state, actions, reject_reason=None):
 
 def run_continuous(app, window, predict, receiver, driver, gripper, args, workspace, push_live):
     """At most one prediction in flight. Only the GUI/control thread may send robot commands."""
+
     def cancelled():
         app.processEvents()
         return window.cancelled
@@ -839,12 +843,14 @@ def run_continuous(app, window, predict, receiver, driver, gripper, args, worksp
                     capture, prediction = pending.result()
                     age = now - capture
                     if not 0 <= age <= 0.25:
-                        detail = (f"observation age {age * 1000:.0f} ms (allowed 0–250 ms), "
-                                  f"{sent_steps} waypoints sent")
+                        detail = f"observation age {age * 1000:.0f} ms (allowed 0–250 ms), {sent_steps} waypoints sent"
                         if sent_steps == 0 and np.isfinite(age) and age > 0.25 and startup_retries < 2:
                             startup_retries += 1
-                            print(f"Discarding stale startup prediction: {detail}. "
-                                  f"Requesting a fresh observation ({startup_retries}/2).", flush=True)
+                            print(
+                                f"Discarding stale startup prediction: {detail}. "
+                                f"Requesting a fresh observation ({startup_retries}/2).",
+                                flush=True,
+                            )
                             pending = submit(pool)
                             continue
                         raise RuntimeError(f"Stale policy observation: {detail}")
@@ -855,23 +861,32 @@ def run_continuous(app, window, predict, receiver, driver, gripper, args, worksp
                     plan_number += 1
                     end = min(index + args.execute_steps, len(plan))
                     block_start = read_pose(receiver)
-                    validate_targets(plan[index:end], block_start, workspace,
-                                     args.max_step_m, args.max_step_rad)
+                    validate_targets(plan[index:end], block_start, workspace, args.max_step_m, args.max_step_rad)
                     push_live(actions=plan[index:end], seed_q=read_joints(receiver), status="executing")
-                    window.setPlainText(f"π0.5 连续执行中 · 在此窗口按 Esc 停止\n"
-                                        f"观测距今 {age * 1000:.0f} ms · 本次起始预测步 {index + 1}/{len(plan)}\n"
-                                        f"实测 XYZ {block_start[:3].round(4)} m · 预计位移 "
-                                        f"{((plan[end - 1, :3] - block_start[:3]) * 1000).round(1)} mm")
+                    window.setPlainText(
+                        f"π0.5 连续执行中 · 在此窗口按 Esc 停止\n"
+                        f"观测距今 {age * 1000:.0f} ms · 本次起始预测步 {index + 1}/{len(plan)}\n"
+                        f"实测 XYZ {block_start[:3].round(4)} m · 预计位移 "
+                        f"{((plan[end - 1, :3] - block_start[:3]) * 1000).round(1)} mm"
+                    )
                 action = plan[index]
                 stamp = receiver.getTimestamp()
                 if not np.isfinite(stamp) or stamp <= previous_stamp:
                     raise RuntimeError("Stale RTDE feedback during continuous control")
                 previous_stamp = stamp
                 actual = read_pose(receiver)
-                validate_targets(action[None, :], driver.commanded_tcp_pose(), workspace,
-                                 args.max_step_m, args.max_step_rad, origin="上一指令", first_step=index + 1)
-                validate_targets(action[None, :], actual, workspace, 2 * args.max_step_m, 2 * args.max_step_rad,
-                                 first_step=index + 1)
+                validate_targets(
+                    action[None, :],
+                    driver.commanded_tcp_pose(),
+                    workspace,
+                    args.max_step_m,
+                    args.max_step_rad,
+                    origin="上一指令",
+                    first_step=index + 1,
+                )
+                validate_targets(
+                    action[None, :], actual, workspace, 2 * args.max_step_m, 2 * args.max_step_rad, first_step=index + 1
+                )
                 if cancelled():
                     break
                 dispatch = time.monotonic()
@@ -1022,8 +1037,11 @@ class PolicyBackendClient:
             handshake = json.loads(response)
         except ValueError:
             handshake = None
-        if (not isinstance(handshake, dict) or handshake.get("version") != 2
-                or not isinstance(handshake.get("session"), str)):
+        if (
+            not isinstance(handshake, dict)
+            or handshake.get("version") != 2
+            or not isinstance(handshake.get("session"), str)
+        ):
             raise RuntimeError("Async policy support requires restarting the updated start_ur10e_backend.sh")
         self.session = handshake["session"]
         self.supports_final_block = bool(handshake.get("policy_final_block", False))
@@ -1062,8 +1080,18 @@ class PolicyBackendClient:
         return np.asarray(state["state"], dtype=float), float(state["capture"])
 
     def submit(
-        self, actions, capture, anchor, steps, lead, workspace, *, handoff_delay=None, final=False,
-        adaptive_handoff=False, max_steps=None,
+        self,
+        actions,
+        capture,
+        anchor,
+        steps,
+        lead,
+        workspace,
+        *,
+        handoff_delay=None,
+        final=False,
+        adaptive_handoff=False,
+        max_steps=None,
     ):
         if self.sequence == 0:
             self.last_event = time.monotonic()
@@ -1103,8 +1131,8 @@ class PolicyBackendClient:
         self.session = None
         # The backend also stops if the client disappears or stops sending heartbeats.
         from rclpy.duration import Duration
-        self.publisher.wait_for_all_acked(Duration(seconds=0.2))
 
+        self.publisher.wait_for_all_acked(Duration(seconds=0.2))
 
 
 def list_sibling_checkpoints(checkpoint_path):
@@ -1113,11 +1141,7 @@ def list_sibling_checkpoints(checkpoint_path):
     parent = current.parent
     if not parent.is_dir():
         return parent, []
-    names = [
-        entry.name
-        for entry in parent.iterdir()
-        if entry.is_dir() and (entry / "model.safetensors").is_file()
-    ]
+    names = [entry.name for entry in parent.iterdir() if entry.is_dir() and (entry / "model.safetensors").is_file()]
     names.sort(key=lambda name: (0, int(name)) if name.isdigit() else (1, name))
     return parent, names
 
@@ -1221,8 +1245,18 @@ def compute_rtc_lead(latencies, *, min_lead, max_lead, period_s=PERIOD_S):
 
 
 def run_openpi_stage1(
-    request_actions, observe, verify_offset, backend, steps, workspace,
-    *, rtc_prefix=None, rtc_mode="v2", rtc_max_delay=None, max_steps=None, rtc_no_prefix=False,
+    request_actions,
+    observe,
+    verify_offset,
+    backend,
+    steps,
+    workspace,
+    *,
+    rtc_prefix=None,
+    rtc_mode="v2",
+    rtc_max_delay=None,
+    max_steps=None,
+    rtc_no_prefix=False,
     stop_requested=None,
 ):
     """Overlap inference with the current block, leaving the 30 Hz handoff to the UR backend."""
@@ -1301,8 +1335,14 @@ def run_openpi_stage1(
         if adaptive:
             extra.update(adaptive_handoff=True, max_steps=step_limit)
         backend.submit(
-            actions, capture, anchor, block_steps, lead, workspace,
-            handoff_delay=handoff_delay, **extra,
+            actions,
+            capture,
+            anchor,
+            block_steps,
+            lead,
+            workspace,
+            handoff_delay=handoff_delay,
+            **extra,
         )
 
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -1313,10 +1353,12 @@ def run_openpi_stage1(
                 # Warm the V1 inference-time guided path over the full overlap window before motion.
                 initial_actions, _, _, init_latency = predict()
                 overlap = max(v1_lead, STAGE1_HORIZON - steps)
-                _, _, _, guided_latency = predict(rtc={
-                    "previous_actions": rtc_prefix(initial_actions[-overlap:]),
-                    "inference_delay": v1_lead,
-                })
+                _, _, _, guided_latency = predict(
+                    rtc={
+                        "previous_actions": rtc_prefix(initial_actions[-overlap:]),
+                        "inference_delay": v1_lead,
+                    }
+                )
                 print(
                     f"RTC V1 guided warm-up: d=0 {init_latency * 1000:.0f} ms, "
                     f"guided {guided_latency * 1000:.0f} ms; "
@@ -1365,7 +1407,8 @@ def run_openpi_stage1(
                             return "completed"
                     if adaptive and kind in ("started", "discarded"):
                         print(
-                            "RTC handoff " + json.dumps(
+                            "RTC handoff "
+                            + json.dumps(
                                 {key: value for key, value in event.items() if key != "session"}
                                 | {"prefix_enabled": not rtc_no_prefix}
                             ),
@@ -1379,7 +1422,9 @@ def run_openpi_stage1(
                         if adaptive and not rtc_no_prefix:
                             delay = event["inference_delay"]
                             rtc = {
-                                "prefix_actions": np.asarray(rtc_prefix(event["previous_actions"][:delay]), dtype=np.float32),
+                                "prefix_actions": np.asarray(
+                                    rtc_prefix(event["previous_actions"][:delay]), dtype=np.float32
+                                ),
                                 "prefix_delay": delay,
                             }
                         elif rtc_prefix is not None and not adaptive:
@@ -1417,9 +1462,16 @@ def run_robot(args):
 
     app, window = (None, None) if direct else make_window()
     driver = None
-    print("Direct policy execution; Space pauses for reset/switch, Ctrl+C exits" if direct else
-          "Space starts continuous motion; Esc stops" if args.execute and not args.confirm_each_chunk
-          else "Manual chunk approval" if args.execute else "Preview only; no motion commands", flush=True)
+    print(
+        "Direct policy execution; Space pauses for reset/switch, Ctrl+C exits"
+        if direct
+        else "Space starts continuous motion; Esc stops"
+        if args.execute and not args.confirm_each_chunk
+        else "Manual chunk approval"
+        if args.execute
+        else "Preview only; no motion commands",
+        flush=True,
+    )
     with ExitStack() as stack:
         twin = None
         if args.mujoco and not direct:
@@ -1439,9 +1491,7 @@ def run_robot(args):
         metadata = msgpack_numpy.unpackb(ws.recv(timeout=5)) or {}
         rtc_mode = None
         rtc_max_delay = None
-        max_steps_desc = (
-            f"{args.max_steps} ({args.max_steps * PERIOD_S:.1f}s)" if args.max_steps > 0 else "unlimited"
-        )
+        max_steps_desc = f"{args.max_steps} ({args.max_steps * PERIOD_S:.1f}s)" if args.max_steps > 0 else "unlimited"
         if args.rtc:
             if metadata.get("rtc") is not True:
                 raise RuntimeError("Model server does not advertise RTC. Start serve_policy.py with --rtc.")
@@ -1498,7 +1548,9 @@ def run_robot(args):
             stack.callback(gripper.disconnect)
             driver_scope = stack.enter_context(ExitStack())
             if args.execute and receiver.getRobotStatus() & 2:
-                raise RuntimeError("A UR program is running. Stop the other control session before starting this script.")
+                raise RuntimeError(
+                    "A UR program is running. Stop the other control session before starting this script."
+                )
 
         get_active_tcp = stack.enter_context(monitor_active_tcp_offset(args.robot_ip))
         flange_to_tool = get_active_tcp()
@@ -1559,8 +1611,9 @@ def run_robot(args):
             if pair.pair_sequence <= last_sequence or not 0 <= time.monotonic() - capture <= 0.25:
                 raise RuntimeError("Missing or stale camera pair")
             last_sequence = pair.pair_sequence
-            external, wrist = (np.ascontiguousarray(frame.bgr[..., ::-1])
-                               for frame in (pair.opst_frame, pair.wrist_frame))
+            external, wrist = (
+                np.ascontiguousarray(frame.bgr[..., ::-1]) for frame in (pair.opst_frame, pair.wrist_frame)
+            )
             return external, wrist, capture
 
         def request_actions(observation):
@@ -1570,7 +1623,9 @@ def run_robot(args):
                 raise RuntimeError(reply)
             actions = msgpack_numpy.unpackb(reply)["actions"]
             if np.shape(actions) != (STAGE1_HORIZON, 7):
-                raise ValueError(f"Expected {STAGE1_HORIZON} seven-dimensional Stage 1 actions, got {np.shape(actions)}")
+                raise ValueError(
+                    f"Expected {STAGE1_HORIZON} seven-dimensional Stage 1 actions, got {np.shape(actions)}"
+                )
             return offset_pose(first_actions(actions, STAGE1_HORIZON), flange_to_tool)
 
         def observe_stage1(not_before=None, *, snapshot=None):
@@ -1632,9 +1687,9 @@ def run_robot(args):
                 if result.returncode != 0:
                     return False
                 try:
-                    confirmed = input(
-                        "初始化完成。按 Enter 开始本轮推理和下发（推理中按空格停止，按 Ctrl+C 取消）："
-                    ) == ""
+                    confirmed = (
+                        input("初始化完成。按 Enter 开始本轮推理和下发（推理中按空格停止，按 Ctrl+C 取消）：") == ""
+                    )
                 except (EOFError, KeyboardInterrupt):
                     confirmed = False
                 if not confirmed:
@@ -1718,7 +1773,9 @@ def run_robot(args):
                     break
 
             if switch_target is not None:
-                launcher = os.environ.get("PI05_PANE_LAUNCHER") or str(Path(__file__).resolve().parent / "start_tmux.sh")
+                launcher = os.environ.get("PI05_PANE_LAUNCHER") or str(
+                    Path(__file__).resolve().parent / "start_tmux.sh"
+                )
                 stack.close()
                 os.execvp("bash", ["bash", launcher, "--switch-checkpoint", str(switch_target)])
             if quit_session and os.environ.get("PI05_PANE_LAUNCHER"):
@@ -1785,8 +1842,7 @@ def run_robot(args):
                     continue
             if not args.confirm_each_chunk:
                 try:
-                    run_continuous(app, window, predict, receiver, driver,
-                                   gripper, args, workspace, push_live)
+                    run_continuous(app, window, predict, receiver, driver, gripper, args, workspace, push_live)
                 except TargetLimitError as error:
                     # run_continuous already stopped the servo. Disarm before a fresh preview.
                     last_result = f"上次连续执行已暂停：{error}"
@@ -1822,18 +1878,43 @@ def main():
     robot.add_argument("--camera-host", default="127.0.0.1")
     robot.add_argument("--camera-port", type=int, default=8023)
     robot.add_argument("--camera-authkey", default=os.environ.get("CAMERA_SERVICE_AUTHKEY", "teleoperation-camera-v1"))
-    robot.add_argument("--execute", action="store_true", help="Start continuous policy control after one Space; default is preview only")
-    robot.add_argument("--direct", action="store_true", help="Execute through the running capture backend without a GUI. Ctrl+C stops.")
-    robot.add_argument("--rtc", action="store_true", help="Use V2 (trained) or V1 (guided) RTC advertised by serve_policy.py (direct mode)")
-    robot.add_argument("--rtc-no-prefix", action="store_true", help="Use the V2 scheduler with d=0 for the A/B baseline")
-    robot.add_argument("--init-first", action="store_true",
-                       help="Confirm homing through the backend, then wait for Enter before policy execution")
+    robot.add_argument(
+        "--execute",
+        action="store_true",
+        help="Start continuous policy control after one Space; default is preview only",
+    )
+    robot.add_argument(
+        "--direct", action="store_true", help="Execute through the running capture backend without a GUI. Ctrl+C stops."
+    )
+    robot.add_argument(
+        "--rtc",
+        action="store_true",
+        help="Use V2 (trained) or V1 (guided) RTC advertised by serve_policy.py (direct mode)",
+    )
+    robot.add_argument(
+        "--rtc-no-prefix", action="store_true", help="Use the V2 scheduler with d=0 for the A/B baseline"
+    )
+    robot.add_argument(
+        "--init-first",
+        action="store_true",
+        help="Confirm homing through the backend, then wait for Enter before policy execution",
+    )
     robot.add_argument("--openpi-stage1", action="store_true", help=argparse.SUPPRESS)  # Previous commands.
-    robot.add_argument("--confirm-each-chunk", action="store_true", help="Use the previous per-chunk approval mode with --execute")
-    robot.add_argument("--execute-steps", type=int, default=STAGE1_EXECUTE_STEPS,
-                       help="Steps executed from each Stage 1 prediction (default: 20)")
-    robot.add_argument("--max-steps", type=int, default=STAGE1_DEFAULT_MAX_STEPS,
-                       help=f"Maximum total steps per rollout at 30 Hz (default: {STAGE1_DEFAULT_MAX_STEPS} = {STAGE1_DEFAULT_MAX_STEPS * PERIOD_S:.0f} s; 0 disables)")
+    robot.add_argument(
+        "--confirm-each-chunk", action="store_true", help="Use the previous per-chunk approval mode with --execute"
+    )
+    robot.add_argument(
+        "--execute-steps",
+        type=int,
+        default=STAGE1_EXECUTE_STEPS,
+        help="Steps executed from each Stage 1 prediction (default: 20)",
+    )
+    robot.add_argument(
+        "--max-steps",
+        type=int,
+        default=STAGE1_DEFAULT_MAX_STEPS,
+        help=f"Maximum total steps per rollout at 30 Hz (default: {STAGE1_DEFAULT_MAX_STEPS} = {STAGE1_DEFAULT_MAX_STEPS * PERIOD_S:.0f} s; 0 disables)",
+    )
     robot.add_argument(
         "--workspace",
         nargs=6,
@@ -1858,7 +1939,9 @@ def main():
     twin.add_argument("--layout", choices=TWIN_LAYOUTS, default="none")
     twin.add_argument("--ghost-alpha", type=float, default=0.38)
     twin.add_argument("--demo", action="store_true", help="Run an offline animated ghost demo without a real robot")
-    twin.add_argument("--demo-closing", action="store_true", help="Render the closing-gripper demo pose with --render-out")
+    twin.add_argument(
+        "--demo-closing", action="store_true", help="Render the closing-gripper demo pose with --render-out"
+    )
     twin.add_argument("--render-out", type=Path, help="Render one headless preview PNG and exit")
 
     robot.add_argument("--prompt", default=None, help="Override the task prompt sent to OpenPI")

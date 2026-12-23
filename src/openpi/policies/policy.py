@@ -79,9 +79,7 @@ class Policy(BasePolicy):
                 raise ValueError("RTC denoising steps must be a positive integer")
             if rtc_mode == "v1":
                 if rtc_prefix_attention_schedule not in ("exp", "linear"):
-                    raise ValueError(
-                        f"Unknown V1 RTC prefix attention schedule: {rtc_prefix_attention_schedule!r}"
-                    )
+                    raise ValueError(f"Unknown V1 RTC prefix attention schedule: {rtc_prefix_attention_schedule!r}")
             elif getattr(self._model.config, "rtc_training_max_delay", 0) <= 0:
                 raise ValueError("V2 training-time RTC requires a model configured with rtc_training_max_delay > 0")
 
@@ -113,15 +111,11 @@ class Policy(BasePolicy):
             or type(delay) is not int
             or not 1 <= delay <= len(prefix) <= self._model.config.action_horizon
         ):
-            raise ValueError(
-                f"Invalid RTC prefix or inference delay (expected finite {expected_action_dim}D actions)"
-            )
+            raise ValueError(f"Invalid RTC prefix or inference delay (expected finite {expected_action_dim}D actions)")
         if self._rtc_mode == "v2":
             max_delay = getattr(self._model.config, "rtc_training_max_delay", 0)
             if delay > max_delay:
-                raise ValueError(
-                    f"RTC V2 inference_delay ({delay}) exceeds model rtc_training_max_delay ({max_delay})"
-                )
+                raise ValueError(f"RTC V2 inference_delay ({delay}) exceeds model rtc_training_max_delay ({max_delay})")
         return prefix, delay
 
     @override
@@ -131,7 +125,9 @@ class Policy(BasePolicy):
         rtc_request = inputs.pop("rtc", None)
         if "prefix_actions" in inputs or "prefix_delay" in inputs:
             if self._rtc_mode != "v2" or rtc_request is not None:
-                raise ValueError("prefix_actions and prefix_delay require --rtc --rtc-version v2 without a legacy rtc payload")
+                raise ValueError(
+                    "prefix_actions and prefix_delay require --rtc --rtc-version v2 without a legacy rtc payload"
+                )
             prefix = inputs.pop("prefix_actions", None)
             prefix_delay = inputs.pop("prefix_delay", None)
             if type(prefix_delay) is int and prefix_delay == 0 and (prefix is None or np.asarray(prefix).size == 0):

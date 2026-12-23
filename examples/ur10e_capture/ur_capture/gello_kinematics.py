@@ -81,6 +81,4 @@ class GelloKinematics:
         cosine = abs(np.dot(rotvec_to_quat_wxyz(expected[3:]), rotvec_to_quat_wxyz(measured[3:])))
         angle = 2 * np.arccos(np.clip(cosine, 0, 1))
         if not (distance <= 0.002 and angle <= np.deg2rad(0.5)):
-            raise RuntimeError(
-                f"GELLO 正解与 UR TCP 反馈不一致：{distance * 1000:.2f} mm, {np.rad2deg(angle):.2f}°"
-            )
+            raise RuntimeError(f"GELLO 正解与 UR TCP 反馈不一致：{distance * 1000:.2f} mm, {np.rad2deg(angle):.2f}°")

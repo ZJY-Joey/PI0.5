@@ -49,9 +49,7 @@ def _print_menu(*, session: str, episode_count: int, ready: bool, waiting: bool)
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Persistent keyboard console for a multi-episode collection session."
-    )
+    parser = argparse.ArgumentParser(description="Persistent keyboard console for a multi-episode collection session.")
     parser.add_argument("task", help="Task label shared by episodes in this session.")
     parser.add_argument("object_name", help="Object/category label shared by episodes.")
     parser.add_argument("--prompt", help="Natural-language task instruction for training.")
@@ -94,9 +92,7 @@ def main() -> None:
         spin_thread.start()
         if not init_client.wait_for_service(timeout_sec=args.service_wait_sec):
             raise RuntimeError(f"找不到初始化服务 {service!r}；请启动或重启 scripts/start_ur10e_backend.sh")
-        print(
-            f"collect 已连接后端。teleop={args.teleop} task={args.task} object={args.object_name} session={session}"
-        )
+        print(f"collect 已连接后端。teleop={args.teleop} task={args.task} object={args.object_name} session={session}")
         while True:
             latest = monitor.snapshot() or {}
             _print_menu(
@@ -223,8 +219,7 @@ def main() -> None:
                     print("episode 已保存。下一条请先按 q 复位，再按 r 录制。")
                 else:
                     print(
-                        f"episode 录制失败（exit={returncode}）；相机和 UR 后端保持运行，"
-                        "遥操作输入由独立终端管理。",
+                        f"episode 录制失败（exit={returncode}）；相机和 UR 后端保持运行，遥操作输入由独立终端管理。",
                         flush=True,
                     )
                 continue

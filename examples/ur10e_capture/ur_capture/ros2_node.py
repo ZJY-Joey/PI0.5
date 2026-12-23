@@ -165,15 +165,9 @@ def main() -> None:
             )
 
             if args.capture_init_service:
-                self.create_service(
-                    Trigger, args.capture_init_service + "_Gello", self._on_gello_init_request
-                )
-                self.create_service(
-                    Trigger, args.capture_init_service + "_Gello_Record", self._on_record_init_request
-                )
-                self.create_subscription(
-                    Int64MultiArray, GELLO_DELTA_TOPIC, self._on_gello_sample, GELLO_QUEUE_DEPTH
-                )
+                self.create_service(Trigger, args.capture_init_service + "_Gello", self._on_gello_init_request)
+                self.create_service(Trigger, args.capture_init_service + "_Gello_Record", self._on_record_init_request)
+                self.create_subscription(Int64MultiArray, GELLO_DELTA_TOPIC, self._on_gello_sample, GELLO_QUEUE_DEPTH)
 
         def _on_gello_init_request(self, request, response):
             return self._on_capture_init_request(request, response, source="gello")
@@ -197,9 +191,7 @@ def main() -> None:
                 or sampled < self.gello_since
             ):
                 return
-            if target.pose_time and (
-                sampled <= target.pose_time or sampled - target.pose_time > args.stale_after
-            ):
+            if target.pose_time and (sampled <= target.pose_time or sampled - target.pose_time > args.stale_after):
                 return
             sequence = data[2]
             ticks = np.asarray(data[3:9], dtype=np.int64)
@@ -308,8 +300,11 @@ def main() -> None:
             return stamp, pose
 
         def _start_policy(self, request, response):
-            if (self.policy_session is not None or self.capture_init_requested
-                    or self.capture_init_state != "waiting_for_leader"):
+            if (
+                self.policy_session is not None
+                or self.capture_init_requested
+                or self.capture_init_state != "waiting_for_leader"
+            ):
                 response.message = "Run init.sh with GELLO input stopped before starting policy execution"
                 return response
             try:
@@ -336,14 +331,16 @@ def main() -> None:
             self.policy_original_servo = driver.servo
             driver.servo = replace(driver.servo, dt=policy_period)
             response.success = True
-            response.message = json.dumps({
-                "version": 2,
-                "session": self.policy_session,
-                "rtc_prefix": True,
-                "rtc_scheduled_handoff": True,
-                "rtc_adaptive_handoff": True,
-                "policy_final_block": True,
-            })
+            response.message = json.dumps(
+                {
+                    "version": 2,
+                    "session": self.policy_session,
+                    "rtc_prefix": True,
+                    "rtc_scheduled_handoff": True,
+                    "rtc_adaptive_handoff": True,
+                    "policy_final_block": True,
+                }
+            )
             return response
 
         def _read_policy_state(self, request, response):
@@ -384,7 +381,7 @@ def main() -> None:
                 if not 0 <= now - capture <= args.stale_after or elapsed < 0:
                     raise RuntimeError("Policy observation expired at the handoff")
                 offset = math.floor(elapsed / policy_period) if handoff else 0
-            block = horizon[offset:] if adaptive else horizon[offset:offset + steps]
+            block = horizon[offset:] if adaptive else horizon[offset : offset + steps]
             if adaptive and self.policy_max_steps is not None:
                 remaining = self.policy_max_steps - self.policy_executed
                 block = block[:remaining]
@@ -431,8 +428,11 @@ def main() -> None:
                 command = json.loads(msg.data)
             except ValueError:
                 return
-            if (not isinstance(command, dict) or self.policy_session is None
-                    or command.get("session") != self.policy_session):
+            if (
+                not isinstance(command, dict)
+                or self.policy_session is None
+                or command.get("session") != self.policy_session
+            ):
                 return
             now = time.monotonic()
             kind = command.get("kind")
@@ -461,16 +461,26 @@ def main() -> None:
                     bounds = command.get("workspace")
                     workspace = None if bounds is None else np.asarray(bounds, dtype=float)
                     min_lead = 0 if final else 1
-                    if (actions.shape != (50, 7) or not np.isfinite(actions).all()
-                            or type(steps) is not int or type(lead) is not int
-                            or not 1 <= steps <= 50 or not min_lead <= lead <= steps):
+                    if (
+                        actions.shape != (50, 7)
+                        or not np.isfinite(actions).all()
+                        or type(steps) is not int
+                        or type(lead) is not int
+                        or not 1 <= steps <= 50
+                        or not min_lead <= lead <= steps
+                    ):
                         raise ValueError("Invalid policy action horizon or execution length")
-                    if workspace is not None and (workspace.shape != (3, 2) or not np.isfinite(workspace).all()
-                                                  or np.any(workspace[:, 0] >= workspace[:, 1])):
+                    if workspace is not None and (
+                        workspace.shape != (3, 2)
+                        or not np.isfinite(workspace).all()
+                        or np.any(workspace[:, 0] >= workspace[:, 1])
+                    ):
                         raise ValueError("Invalid policy workspace")
                     if handoff_delay is not None and (
-                        type(handoff_delay) is not int or not 1 <= handoff_delay <= len(actions) - (0 if adaptive else steps)
-                        or self.policy_prefetch is None or self.policy_prefetch[:2] != (anchor, handoff_delay)
+                        type(handoff_delay) is not int
+                        or not 1 <= handoff_delay <= len(actions) - (0 if adaptive else steps)
+                        or self.policy_prefetch is None
+                        or self.policy_prefetch[:2] != (anchor, handoff_delay)
                     ):
                         raise ValueError("RTC prediction does not match the scheduled handoff")
                     if adaptive:
@@ -527,7 +537,9 @@ def main() -> None:
                     return
                 if now - self.policy_due > policy_period:
                     raise RuntimeError("Policy backend missed a servo deadline")
-                if self.policy_index == len(self.policy_block) or (self.policy_adaptive and self.policy_next is not None):
+                if self.policy_index == len(self.policy_block) or (
+                    self.policy_adaptive and self.policy_next is not None
+                ):
                     self._reply_policy(self.policy_sequence, kind="complete", steps=self.policy_index)
                     if self.policy_final:
                         self.get_logger().info(
@@ -546,9 +558,8 @@ def main() -> None:
                     raise RuntimeError("Stale UR feedback")
                 self.policy_previous_stamp = stamp
                 if self.policy_adaptive:
-                    prefetch_due = (
-                        self.policy_prefetch is None
-                        and self.policy_index >= max(0, self.policy_target_steps - self.policy_lead)
+                    prefetch_due = self.policy_prefetch is None and self.policy_index >= max(
+                        0, self.policy_target_steps - self.policy_lead
                     )
                 else:
                     prefetch_due = len(self.policy_block) - self.policy_index == self.policy_lead
@@ -559,23 +570,38 @@ def main() -> None:
                     delay = min(self.policy_lead, len(self.policy_block) - self.policy_index)
                     self.policy_prefetch = (capture, delay, self.policy_index)
                     start = self.policy_offset + self.policy_index
-                    overlap = delay if self.policy_adaptive else max(delay, len(self.policy_horizon) - len(self.policy_block))
-                    previous = self.policy_horizon[start:start + overlap]
+                    overlap = (
+                        delay if self.policy_adaptive else max(delay, len(self.policy_horizon) - len(self.policy_block))
+                    )
+                    previous = self.policy_horizon[start : start + overlap]
                     self._reply_policy(
-                        self.policy_sequence, kind="prefetch", state=[*actual, grip], capture=capture,
-                        previous_actions=previous.tolist(), inference_delay=delay,
+                        self.policy_sequence,
+                        kind="prefetch",
+                        state=[*actual, grip],
+                        capture=capture,
+                        previous_actions=previous.tolist(),
+                        inference_delay=delay,
                     )
                 action = self.policy_block[self.policy_index]
                 workspace = self.policy_workspace
-                if workspace is not None and (np.any(actual[:3] < workspace[:, 0])
-                                              or np.any(actual[:3] > workspace[:, 1])):
+                if workspace is not None and (
+                    np.any(actual[:3] < workspace[:, 0]) or np.any(actual[:3] > workspace[:, 1])
+                ):
                     raise RuntimeError("Actual TCP is outside the requested workspace")
                 command = driver.commanded_tcp_pose()
                 delta = action[:3] - command[:3]
                 rotation = Rotation.from_rotvec(action[3:6]) * Rotation.from_rotvec(command[3:6]).inv()
                 # Use the backend's motion envelope, rejecting rather than clipping absolute targets.
-                xyz_limit = min(args.max_target_step, args.max_position_delta) if args.max_target_step > 0 else args.max_position_delta
-                rot_limit = min(args.max_angular_step, args.max_angular_delta) if args.max_angular_step > 0 else args.max_angular_delta
+                xyz_limit = (
+                    min(args.max_target_step, args.max_position_delta)
+                    if args.max_target_step > 0
+                    else args.max_position_delta
+                )
+                rot_limit = (
+                    min(args.max_angular_step, args.max_angular_delta)
+                    if args.max_angular_step > 0
+                    else args.max_angular_delta
+                )
                 if args.max_target_speed > 0:
                     xyz_limit = min(xyz_limit, args.max_target_speed * policy_period)
                 if args.max_angular_speed > 0:
@@ -611,8 +637,12 @@ def main() -> None:
                     self.policy_grip = device
                 if self.policy_start_event is not None:
                     self._reply_policy(
-                        self.policy_sequence, kind="started", offset=self.policy_offset, steps=self.policy_target_steps,
-                        capture_to_dispatch_ms=(dispatch - self.policy_capture) * 1000, **self.policy_start_event,
+                        self.policy_sequence,
+                        kind="started",
+                        offset=self.policy_offset,
+                        steps=self.policy_target_steps,
+                        capture_to_dispatch_ms=(dispatch - self.policy_capture) * 1000,
+                        **self.policy_start_event,
                     )
                     self.policy_start_event = None
                 self.policy_index += 1
@@ -733,12 +763,8 @@ def main() -> None:
         servo,
         gripper=gripper,
         gello_joint_speed_deg_s=[float(os.environ.get(f"GELLO_J{i}_MAX_DEG_S", "2")) for i in range(1, 7)],
-        gello_joint_max_interval_s=[
-            float(os.environ.get(f"GELLO_J{i}_MAX_INTERVAL_S", "0.10")) for i in range(1, 7)
-        ],
-        gello_joint_max_lead_deg=[
-            float(os.environ.get(f"GELLO_J{i}_MAX_LEAD_DEG", "1")) for i in range(1, 7)
-        ],
+        gello_joint_max_interval_s=[float(os.environ.get(f"GELLO_J{i}_MAX_INTERVAL_S", "0.10")) for i in range(1, 7)],
+        gello_joint_max_lead_deg=[float(os.environ.get(f"GELLO_J{i}_MAX_LEAD_DEG", "1")) for i in range(1, 7)],
         gello_joint_carry_deg=gello_carry_deg,
         gello_speed_limit_enabled=os.environ.get("GELLO_DISABLE_SOFTWARE_SPEED_LIMIT") != "1",
         check_safety_limits=not args.skip_robot_safety_check,
@@ -773,9 +799,7 @@ def main() -> None:
     next_telemetry_monotonic = time.monotonic()
     last_telemetry_warning_time = 0.0
 
-    def limit_increment(
-        position: np.ndarray, orientation: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    def limit_increment(position: np.ndarray, orientation: np.ndarray) -> tuple[np.ndarray, np.ndarray, list[str]]:
         limited_position = position.copy()
         limited_orientation = orientation.copy()
         reasons: list[str] = []
@@ -811,9 +835,7 @@ def main() -> None:
         if args.enable_gripper:
             initial_applied = driver.read_applied_action()
             last_controller_observation_monotonic_ns = time.monotonic_ns()
-            last_applied_target_pose = np.asarray(
-                initial_applied["target_tcp_pose_rotvec"], dtype=float
-            ).copy()
+            last_applied_target_pose = np.asarray(initial_applied["target_tcp_pose_rotvec"], dtype=float).copy()
             last_applied_gripper_open_positive = float(initial_applied["gripper_action_open_positive"])
             last_gripper_status = initial_applied["gripper_status"]
         else:
@@ -860,9 +882,7 @@ def main() -> None:
                 try:
                     applied = driver.read_applied_action(
                         fallback_gripper_open_positive=(
-                            float(action_feedback.pending.action[-1])
-                            if action_feedback.pending is not None
-                            else None
+                            float(action_feedback.pending.action[-1]) if action_feedback.pending is not None else None
                         )
                     )
                     observed_monotonic_ns = time.monotonic_ns()
@@ -872,9 +892,7 @@ def main() -> None:
                         observed_monotonic_ns=observed_monotonic_ns,
                     )
                     last_controller_observation_monotonic_ns = observed_monotonic_ns
-                    last_applied_target_pose = np.asarray(
-                        applied["target_tcp_pose_rotvec"], dtype=float
-                    ).copy()
+                    last_applied_target_pose = np.asarray(applied["target_tcp_pose_rotvec"], dtype=float).copy()
                     last_applied_gripper_open_positive = float(applied["gripper_action_open_positive"])
                     last_gripper_status = applied["gripper_status"]
                     if last_action_application_event["command_confirmed"]:
@@ -917,9 +935,7 @@ def main() -> None:
                     )
                     applied = driver.read_applied_action()
                     last_controller_observation_monotonic_ns = time.monotonic_ns()
-                    last_applied_target_pose = np.asarray(
-                        applied["target_tcp_pose_rotvec"], dtype=float
-                    ).copy()
+                    last_applied_target_pose = np.asarray(applied["target_tcp_pose_rotvec"], dtype=float).copy()
                     last_applied_gripper_open_positive = float(applied["gripper_action_open_positive"])
                     last_gripper_status = applied["gripper_status"]
                     last_gripper_position = 0.0
@@ -956,16 +972,10 @@ def main() -> None:
                 except Exception as exc:
                     last_command_status = f"capture_initialization_failed:{type(exc).__name__}"
                     node.fail_capture_initialization(str(exc))
-                    node.get_logger().error(
-                        f"Capture initialization failed; teleoperation remains disarmed: {exc}"
-                    )
+                    node.get_logger().error(f"Capture initialization failed; teleoperation remains disarmed: {exc}")
                 continue
             gello = node.teleop_source == "gello"
-            if (
-                gello
-                and node.capture_init_state == "ready"
-                and time.monotonic() - target.pose_time > args.stale_after
-            ):
+            if gello and node.capture_init_state == "ready" and time.monotonic() - target.pose_time > args.stale_after:
                 driver.stop_gello()
                 servo_stopped = True
                 last_command_accepted = False
@@ -1010,14 +1020,10 @@ def main() -> None:
                     gripper_send_due = abs(gripper_position - last_gripper_position) >= (
                         0.03 if gello else args.gripper_deadband
                     ) or (gello and gripper_position == 0.0 and last_gripper_position > 0.0)
-                gripper_send_due = (
-                    gripper_send_due and now - last_gripper_send_time >= args.gripper_min_interval
-                )
+                gripper_send_due = gripper_send_due and now - last_gripper_send_time >= args.gripper_min_interval
             pose_send_due = bool(
                 has_new_pose
-                and (
-                    (gello and node.gello_pending_delta) or (position is not None and orientation is not None)
-                )
+                and ((gello and node.gello_pending_delta) or (position is not None and orientation is not None))
                 and now - pose_time <= args.stale_after
             )
             can_send = action_feedback.ready_for_command
@@ -1046,9 +1052,7 @@ def main() -> None:
                         last_requested_delta_orientation = None
                     else:
                         assert position is not None and orientation is not None
-                        limited_position, limited_orientation, reasons = limit_increment(
-                            position, orientation
-                        )
+                        limited_position, limited_orientation, reasons = limit_increment(position, orientation)
                         last_requested_delta_position = position.copy()
                         last_requested_delta_orientation = orientation.copy()
                         command_accepted = driver.send_relative_pose(limited_position, limited_orientation)
@@ -1111,13 +1115,10 @@ def main() -> None:
                     servo_stopped = True
                     if node is not None and now - last_protective_warning_time >= 0.5:
                         node.get_logger().warn(
-                            "Protective stop: "
-                            f"{rejection_reason or 'robot safety check or servo rejected target'}"
+                            f"Protective stop: {rejection_reason or 'robot safety check or servo rejected target'}"
                         )
                         last_protective_warning_time = now
-            elif (
-                can_send and position is not None and now - pose_time > args.stale_after and not servo_stopped
-            ):
+            elif can_send and position is not None and now - pose_time > args.stale_after and not servo_stopped:
                 last_command_accepted = False
                 last_command_status = "stale_source_servo_stopped"
                 driver.stop_servo()
@@ -1129,9 +1130,7 @@ def main() -> None:
                 while next_telemetry_monotonic <= now:
                     next_telemetry_monotonic += telemetry_period_sec
                 try:
-                    actual_state = driver.read_actual_state(
-                        include_extended=not args.training_telemetry_basic
-                    )
+                    actual_state = driver.read_actual_state(include_extended=not args.training_telemetry_basic)
                     actual_read_monotonic_ns = time.monotonic_ns()
                     gripper_state_read_monotonic_ns = 0
                     gripper_actual_for_sample = None
@@ -1147,10 +1146,7 @@ def main() -> None:
                         else last_applied_target_pose.copy()
                     )
                     controller_observed_action = None
-                    if (
-                        last_applied_target_pose is not None
-                        and last_applied_gripper_open_positive is not None
-                    ):
+                    if last_applied_target_pose is not None and last_applied_gripper_open_positive is not None:
                         controller_observed_action = {
                             "action_id": (
                                 -1
@@ -1187,9 +1183,7 @@ def main() -> None:
                         "gello_recording_gate": node.recording_gate.name if node.recording_gate else None,
                         "gello_input_ready": node.gello_trigger_open
                         and now - node.gello_last_sample <= args.stale_after,
-                        "requested_gello_delta_rad": None
-                        if node.gello_delta is None
-                        else node.gello_delta.tolist(),
+                        "requested_gello_delta_rad": None if node.gello_delta is None else node.gello_delta.tolist(),
                         "requested_gello_joints_rad": driver.gello_commanded_joints if gello else None,
                         "gello_settling": node.gello_settling if gello else False,
                         "gello_carry_disabled": gello_carry_disabled if gello else None,

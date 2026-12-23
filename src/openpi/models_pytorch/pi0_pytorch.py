@@ -341,7 +341,9 @@ class PI0Pytorch(nn.Module):
 
         return embs, pad_masks, att_masks, adarms_cond
 
-    def forward(self, observation, actions, noise=None, time=None, delay=None, *, return_per_token_loss=False) -> Tensor:
+    def forward(
+        self, observation, actions, noise=None, time=None, delay=None, *, return_per_token_loss=False
+    ) -> Tensor:
         """Do a full training forward pass and compute the loss."""
         images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(
             observation, train=self.training and self.config.pytorch_image_augmentation
@@ -503,9 +505,7 @@ class PI0Pytorch(nn.Module):
             x_t = torch.where(prefix_mask[:, :, None], prefix_chunk, x_t)
         elif rtc_guidance is not None:
             v1_prefix, v1_delay = rtc_guidance
-            v1_weights = self._rtc_guidance_weights(
-                v1_prefix.shape[1], v1_delay, rtc_prefix_attention_schedule, device
-            )
+            v1_weights = self._rtc_guidance_weights(v1_prefix.shape[1], v1_delay, rtc_prefix_attention_schedule, device)
 
         time = torch.tensor(1.0, dtype=torch.float32, device=device)
         while time >= -dt / 2:

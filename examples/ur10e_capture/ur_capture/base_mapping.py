@@ -74,12 +74,7 @@ def single_step(receiver, host, reference, delta, axis=1):
             waypoint = current.copy()
             waypoint[idx] += (target[idx] - current[idx]) * step / 10
             pose = model.pose(waypoint)
-            if (
-                len(pose) != 6
-                or not all(math.isfinite(v) for v in pose)
-                or pose[0] > -0.5
-                or pose[2] < floor_z
-            ):
+            if len(pose) != 6 or not all(math.isfinite(v) for v in pose) or pose[0] > -0.5 or pose[2] < floor_z:
                 raise RuntimeError(f"J{axis} 测试路径超出 TCP 工作区")
         if not control.isJointsWithinSafetyLimits(target):
             raise RuntimeError("UR 控制器拒绝该关节目标")
@@ -87,9 +82,7 @@ def single_step(receiver, host, reference, delta, axis=1):
             raise RuntimeError(f"UR 未完成 J{axis} 测试")
         measured = stationary_joints(receiver)
         errors = [math.degrees(a - b) for a, b in zip(measured, target)]
-        print(
-            f"J{axis} 实测位移 {math.degrees(measured[idx] - reference[idx]):+.2f}°，目标位移 {delta:+.2f}°"
-        )
+        print(f"J{axis} 实测位移 {math.degrees(measured[idx] - reference[idx]):+.2f}°，目标位移 {delta:+.2f}°")
         if max(abs(v) for v in errors) > 0.2:
             raise RuntimeError(f"关节反馈偏差超过 0.2°：{errors}")
     finally:

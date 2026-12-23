@@ -132,9 +132,7 @@ class GelloDriver(BaseDriver):
         rate_limited_delta = speed_scale * delta
         # Referencing actual Q for every new increment would discard the part
         # of the previous accepted command the robot has yet to reach.
-        reference = (
-            current if self.gello_commanded_joints is None else np.asarray(self.gello_commanded_joints)
-        )
+        reference = current if self.gello_commanded_joints is None else np.asarray(self.gello_commanded_joints)
         following_error = reference - current
         if np.any(np.abs(following_error) > self.gello_joint_max_lead_rad + 1e-9):
             joint = int(np.argmax(np.abs(following_error) / self.gello_joint_max_lead_rad))
@@ -163,9 +161,7 @@ class GelloDriver(BaseDriver):
             raise RuntimeError("UR rejected GELLO joint target")
         prior = self.commanded_tcp_pose()
         if (
-            self._rtde_control.servoJ(
-                joints, 0.0, 0.0, self.servo.dt, self.servo.lookahead_time, self.servo.gain
-            )
+            self._rtde_control.servoJ(joints, 0.0, 0.0, self.servo.dt, self.servo.lookahead_time, self.servo.gain)
             is False
         ):
             raise RuntimeError("UR servoJ rejected GELLO joint target")

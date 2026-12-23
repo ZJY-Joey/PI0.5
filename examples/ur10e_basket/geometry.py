@@ -390,7 +390,9 @@ def make_twin_model(layout="none", *, ghost_alpha=0.38):
         ghost.delete(tendon)
 
     tip_alpha = float(np.clip(ghost_alpha + 0.16, 0.0, 0.9))
-    arm_mat = ghost.add_material(name="arm_mat", rgba=[0.10, 0.85, 0.98, float(ghost_alpha)], specular=0.25, shininess=0.4)
+    arm_mat = ghost.add_material(
+        name="arm_mat", rgba=[0.10, 0.85, 0.98, float(ghost_alpha)], specular=0.25, shininess=0.4
+    )
     tip_mat = ghost.add_material(name="tip_mat", rgba=[0.12, 1.00, 0.55, tip_alpha], specular=0.35, shininess=0.5)
     for geom in list(ghost.geoms):
         if geom.group == 3:

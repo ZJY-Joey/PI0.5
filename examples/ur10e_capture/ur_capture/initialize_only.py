@@ -22,9 +22,7 @@ def initialize(node, ros, message_type, trigger_type, args):
     client = node.create_client(trigger_type, args.service)
     try:
         if not client.wait_for_service(timeout_sec=args.service_wait_sec):
-            raise RuntimeError(
-                f"找不到初始化服务 {args.service!r}。请在采集目录启动 ./start_ur10e_backend.sh。"
-            )
+            raise RuntimeError(f"找不到初始化服务 {args.service!r}。请在采集目录启动 ./start_ur10e_backend.sh。")
         print("此操作会打开夹爪并回到采集起点。请确认夹爪为空、回位路径无障碍。", flush=True)
         try:
             confirmed = input("按 Enter 开始回位，按 Ctrl+C 取消：") == ""
@@ -80,9 +78,7 @@ def main():
         default=os.environ.get("ROBOT_CAPTURE_INIT_SERVICE", "Initialize_Capture") + "_Gello_Record",
         help="ROS 2 service used for GELLO capture homing.",
     )
-    parser.add_argument(
-        "--telemetry-topic", default=os.environ.get("TRAINING_TELEMETRY_TOPIC", "Training_Telemetry")
-    )
+    parser.add_argument("--telemetry-topic", default=os.environ.get("TRAINING_TELEMETRY_TOPIC", "Training_Telemetry"))
     parser.add_argument("--service-wait-sec", type=float, default=5.0)
     parser.add_argument("--init-timeout-sec", type=float, default=90.0)
     args = parser.parse_args()

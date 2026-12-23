@@ -30,9 +30,7 @@ from ur_capture.recording_gate import start_following
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Record a synchronized UR10e + dual-D435 raw training episode."
-    )
+    parser = argparse.ArgumentParser(description="Record a synchronized UR10e + dual-D435 raw training episode.")
     parser.add_argument("--opst-serial", required=True, help="Fixed third-person D435 serial.")
     parser.add_argument("--wrist-serial", required=True, help="Wrist-mounted D435 serial.")
     parser.add_argument("--capture-width", type=int, default=640)
@@ -302,9 +300,7 @@ def main() -> None:
         metadata = {
             "dataset_role": args.dataset_role,
             "data_origin": (
-                "live_cameras_live_read_only_robot_state_synthetic_action"
-                if is_mock
-                else "live_human_teleoperation"
+                "live_cameras_live_read_only_robot_state_synthetic_action" if is_mock else "live_human_teleoperation"
             ),
             "eligible_for_training_export": not is_mock,
             "task": args.task,
@@ -320,9 +316,7 @@ def main() -> None:
                 "gripper_open_positive_min": args.start_gripper_open_min,
             },
             "capture_matches_training_contract": abs(args.capture_fps - args.training_contract_fps) < 1e-9,
-            "teleop_source": capture_start_telemetry.payload.get(
-                "teleop_source", "mock" if is_mock else "avp"
-            ),
+            "teleop_source": capture_start_telemetry.payload.get("teleop_source", "mock" if is_mock else "avp"),
             "robot": {
                 "type": "ur10e",
                 "state_frame": "ur_base",
@@ -356,9 +350,7 @@ def main() -> None:
                 "primary_clock": "opst_cam_device_timestamp_mapped_to_host_monotonic",
                 "camera_pairing": "persistent_service_nearest_capture_monotonic_ns_unique_frame",
                 "robot_pairing": "latest_complete_robot_sample_at_or_before_camera_capture",
-                "action_application_feedback": (
-                    "record_controller_observation_independent_of_operator_input"
-                ),
+                "action_application_feedback": ("record_controller_observation_independent_of_operator_input"),
                 "slow_observation": "adjacent_capture_frame_ids",
                 "fast_flow_pair": "opst_cam_exact_t_minus_2_and_t",
                 "fast_flow_reference_interval_s": 0.08,
@@ -454,9 +446,7 @@ def main() -> None:
             wrist_frame = pair.wrist_frame
             camera_skew_ms = pair.camera_skew_ms
             if camera_skew_ms > args.max_camera_skew_ms:
-                raise RuntimeError(
-                    f"camera pair skew {camera_skew_ms:.3f} ms exceeds {args.max_camera_skew_ms:.3f} ms"
-                )
+                raise RuntimeError(f"camera pair skew {camera_skew_ms:.3f} ms exceeds {args.max_camera_skew_ms:.3f} ms")
             telemetry = telemetry_buffer.latest_at_or_before(
                 opst_frame.capture_monotonic_ns,
                 timeout_sec=max(args.max_telemetry_age_ms / 1000.0, 0.04),
@@ -464,8 +454,7 @@ def main() -> None:
             if not is_mock and (
                 telemetry.payload.get("capture_init_state") != "ready"
                 or not telemetry.payload.get("teleop_armed")
-                or telemetry.payload.get("capture_init_seq")
-                != capture_start_telemetry.payload.get("capture_init_seq")
+                or telemetry.payload.get("capture_init_seq") != capture_start_telemetry.payload.get("capture_init_seq")
                 or telemetry.payload.get("teleop_source", "avp") != metadata["teleop_source"]
             ):
                 raise RuntimeError("录制期间遥操作输入中断或机械臂被重新初始化")
@@ -514,9 +503,7 @@ def main() -> None:
     if writer is None:
         raise RuntimeError("episode writer was not created")
     outcome, failure_reason = (
-        (args.outcome, args.failure_reason)
-        if args.outcome
-        else _prompt_outcome(single_key=args.single_key_control)
+        (args.outcome, args.failure_reason) if args.outcome else _prompt_outcome(single_key=args.single_key_control)
     )
     final_path, report = writer.finalize(
         outcome=outcome,

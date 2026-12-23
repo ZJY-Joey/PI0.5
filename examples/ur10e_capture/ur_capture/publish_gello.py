@@ -57,9 +57,7 @@ class GelloPublisher:
             self.epoch = -1
         status = (mode, phase, seq)
         if status != self.last_status:
-            print(
-                f"UR 输入={mode} 初始化={phase} 序号={seq} {state.get('capture_init_error', '')}", flush=True
-            )
+            print(f"UR 输入={mode} 初始化={phase} 序号={seq} {state.get('capture_init_error', '')}", flush=True)
             self.last_status = status
             self.joint_start = None
             self.joint_peak_deg_s = 0.0

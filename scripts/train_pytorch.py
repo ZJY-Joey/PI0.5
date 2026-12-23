@@ -659,10 +659,14 @@ def train_loop(config: _config.TrainConfig):
                 infos = []  # Reset stats collection
 
             global_step += 1
-            if eval_interval is not None and (global_step % eval_interval == 0 or global_step == config.num_train_steps):
+            if eval_interval is not None and (
+                global_step % eval_interval == 0 or global_step == config.num_train_steps
+            ):
                 if is_main:
                     eval_model = model.module if use_ddp else model
-                    metrics = _rtc_validation.evaluate(eval_model, val_dataset, val_episodes, data_config.norm_stats, device)
+                    metrics = _rtc_validation.evaluate(
+                        eval_model, val_dataset, val_episodes, data_config.norm_stats, device
+                    )
                     metrics["step"] = global_step
                     with (config.checkpoint_dir / "validation.jsonl").open("a") as log:
                         log.write(json.dumps(metrics) + "\n")

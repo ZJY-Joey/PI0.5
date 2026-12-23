@@ -1,4 +1,5 @@
 """Run the unmodified pi05_base policy in a four-identical-peg MuJoCo scene."""
+
 import argparse
 import copy
 import json
@@ -27,8 +28,7 @@ def four_peg_scene(size):
             world.remove(body)
     keys.clear()
     # The first peg is pregrasped over SW. The other three stand on the table.
-    for i, pos in enumerate([".52825 -.018 .104666667", ".394 -.12 .032",
-                              ".460 -.12 .032", ".526 -.12 .032"]):
+    for i, pos in enumerate([".52825 -.018 .104666667", ".394 -.12 .032", ".460 -.12 .032", ".526 -.12 .032"]):
         body = copy.deepcopy(template)
         for elem in body.iter():
             if "name" in elem.attrib:
@@ -90,7 +90,9 @@ def trial(model, size, pocket, policy, noise_shape, args):
     pad_ids = {model.geom(side + "_pad").id for side in ("left", "right")}
     grip_geom = model.geom("workpiece0_grip").id
     desc = "directly underneath it" if pocket == "sw" else "diagonally opposite the one underneath it"
-    prompt = f"Place the rectangular block you are holding upright into the compartment {desc} in the four-compartment tray."
+    prompt = (
+        f"Place the rectangular block you are holding upright into the compartment {desc} in the four-compartment tray."
+    )
     tag = f"{size}mm_{pocket}"
     rng = np.random.default_rng(args.seed)
     video_path = args.out / (tag + ".mp4")
@@ -106,14 +108,15 @@ def trial(model, size, pocket, policy, noise_shape, args):
         bottom = data.site("workpiece0_bottom").xpos.copy()
         rot = data.body("workpiece0").xmat.reshape(3, 3)
         half_extent = abs(rot[:2, :2]) @ np.array([length, width]) / 2
-        inside = np.all(abs(bottom[:2] - goal[:2]) + half_extent <= np.array([.0395, .032]) / 2 + .0003)
+        inside = np.all(abs(bottom[:2] - goal[:2]) + half_extent <= np.array([0.0395, 0.032]) / 2 + 0.0003)
         contacts = [set(c.geom.tolist()) for c in data.contact]
         floor = {peg_geom, floor_geom} in contacts
         free = not any({p, grip_geom} in contacts or {p, peg_geom} in contacts for p in pad_ids)
-        seated = bool(inside and floor and abs(bottom[2] - goal[2]) < .002 and rot[2, 2] > .996)
+        seated = bool(inside and floor and abs(bottom[2] - goal[2]) < 0.002 and rot[2, 2] > 0.996)
         return bottom, seated, free
 
     with mujoco.Renderer(model, height=224, width=224) as renderer:
+
         def views():
             imgs = []
             for name in ("external", "wrist"):
@@ -128,11 +131,16 @@ def trial(model, size, pocket, policy, noise_shape, args):
                 if step % 4 == 0:
                     q0 = data.qpos[qids].copy()
                     closure = np.clip((high - data.qpos[slides].mean()) / (high - low), 0, 1)
-                    obs = {"observation/image": external, "observation/wrist_image": wrist,
-                           "observation/state": np.asarray([*(q0 + branch), closure], np.float32),
-                           "prompt": prompt}
+                    obs = {
+                        "observation/image": external,
+                        "observation/wrist_image": wrist,
+                        "observation/state": np.asarray([*(q0 + branch), closure], np.float32),
+                        "prompt": prompt,
+                    }
                     t = time.monotonic()
-                    actions = np.asarray(policy.infer(obs, noise=rng.standard_normal(noise_shape).astype(np.float32))["actions"])
+                    actions = np.asarray(
+                        policy.infer(obs, noise=rng.standard_normal(noise_shape).astype(np.float32))["actions"]
+                    )
                     timings.append(time.monotonic() - t)
                     if actions.shape != (noise_shape[0], 7) or not np.isfinite(actions).all():
                         raise ValueError(f"Invalid policy output: {actions.shape}")
@@ -141,10 +149,10 @@ def trial(model, size, pocket, policy, noise_shape, args):
                 # Each row is relative to the observation at the start of this chunk.
                 target = np.clip(q0 + action[:6], joint_ranges[:, 0], joint_ranges[:, 1])
                 # Limit commanded slew to 1 rad/s per joint at 20 Hz.
-                data.ctrl[arm] += np.clip(target - data.ctrl[arm], -.05, .05)
+                data.ctrl[arm] += np.clip(target - data.ctrl[arm], -0.05, 0.05)
                 data.ctrl[jaws] = high - np.clip(action[6], 0, 1) * (high - low)
                 commands.append(data.ctrl.copy())
-                mujoco.mj_step(model, data, nstep=round(.05 / model.opt.timestep))
+                mujoco.mj_step(model, data, nstep=round(0.05 / model.opt.timestep))
                 mujoco.mj_forward(model, data)
                 bottom, seated, free = geometry()
                 traces.append([data.time, *bottom, *data.qpos[qids], seated, free])
@@ -152,16 +160,30 @@ def trial(model, size, pocket, policy, noise_shape, args):
             frames.write(cv2.cvtColor(np.hstack(views()), cv2.COLOR_RGB2BGR))
         finally:
             frames.release()
-    np.savez_compressed(args.out / (tag + ".npz"), actions=chunks, applied_ctrl=commands,
-                        trace=traces, inference_seconds=timings, goal=goal, start=start)
+    np.savez_compressed(
+        args.out / (tag + ".npz"),
+        actions=chunks,
+        applied_ctrl=commands,
+        trace=traces,
+        inference_seconds=timings,
+        goal=goal,
+        start=start,
+    )
     tail = np.asarray(final_window[-5:])
-    result = dict(size_mm=size, pocket=pocket, seed=args.seed, pegs=4, prompt=prompt,
-                  simulation_seconds=float(data.time), chunks=len(chunks),
-                  seated_final_250ms=bool(tail[:, 0].all()),
-                  released_and_seated_final_250ms=bool(tail.all()),
-                  ever_seated=bool(np.any(np.asarray(final_window)[:, 0])),
-                  final_bottom_minus_goal_mm=((bottom - goal) * 1000).round(2).tolist(),
-                  peg_displacement_mm=((bottom - start) * 1000).round(2).tolist())
+    result = dict(
+        size_mm=size,
+        pocket=pocket,
+        seed=args.seed,
+        pegs=4,
+        prompt=prompt,
+        simulation_seconds=float(data.time),
+        chunks=len(chunks),
+        seated_final_250ms=bool(tail[:, 0].all()),
+        released_and_seated_final_250ms=bool(tail.all()),
+        ever_seated=bool(np.any(np.asarray(final_window)[:, 0])),
+        final_bottom_minus_goal_mm=((bottom - goal) * 1000).round(2).tolist(),
+        peg_displacement_mm=((bottom - start) * 1000).round(2).tolist(),
+    )
     (args.out / (tag + ".json")).write_text(json.dumps(result, indent=2))
     print(json.dumps(result), flush=True)
 
