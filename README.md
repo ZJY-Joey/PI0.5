@@ -1,5 +1,47 @@
 # openpi
 
+## UR10e 黄块入槽 · 失败实验归档
+
+`devel/sim_HGDAgger_recap` 仅用于记录失败实验。任务是从桌面抓起黄块，放入托盘第一格并松爪。以下为 2026 年 12 月的实验记录。
+
+**仿真中的入槽表现未在真机上复现。** 从 V4 Mix 4k 续训的 DAgger 6k 和 8k 在同一批仿真留出场景中分别成功 36 和 37 次，真机合计 18 次已判分试验中均未成功。两轮 RECAP 在留出集上也未超过父模型。
+
+### 实验配置
+
+| 实验 | 训练数据与配置 |
+| --- | --- |
+| V3 / V4 基线 | Sim 仅用仿真示范，Mix 加入真机示范。V4 Mix 使用 1,000 条仿真和 52 条真机示范，槽盒位置与角度随机化范围扩大到 ±70 mm、±10°。 |
+| V5 DAgger | 分别从 V4 Mix 3k、4k 续训 VLM LoRA 和动作专家。每批 32 个窗口，仿真示范、专家纠偏、真机示范各 23、6、3 个，损失权重依次为 70%、20%、10%。 |
+| V5 RECAP | 两轮都从 Mix 4k 路线的 DAgger 6k 起训，分别新增 500、300 条自主回合，第二轮累计重标。每轮训练 1,000 步，均选中第 500 步。仿真示范、真机示范、优势标注回放的损失权重为 50%、10%、40%。 |
+
+### V5 配对评估
+
+V 组 16 场用于选权。H 组为 100 个 MuJoCo 留出场景，四个模型逐场共用初态和策略噪声种子。从 Home 自主执行，每 20 帧重新规划，RTC 延迟 5 帧。黄块入槽、触底、松爪后稳定至少 0.25 秒才计成功。控制中止计入分母。
+
+| 权重（模型 SHA-256 前 12 位） | V 入槽 | H 提起 | H 入槽 | 真机提起 | 真机入槽 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mix 4k → DAgger 6k · `fcf5fc4976a0` | 6/16 | 79/100 | 36/100 | 5/10 | 0/10 |
+| Mix 4k → DAgger 8k · `e05d22217e8c` | 6/16 | 79/100 | 37/100 | 3/8 | 0/8 |
+| RECAP 第一轮 500 步 · `5ee48a31990a` | 7/16 | 62/100 | 34/100 | — | — |
+| RECAP 第二轮 500 步 · `5c87e19f216f` | 7/16 | 52/100 | 21/100 | — | — |
+
+另一条从 Mix 3k 续训的 DAgger 在 V 组的入槽成绩从 5.5k 的 6/16 降至 6k 的 2/16。未加纠偏的 V4 Mix 6k 同样为 2/16。
+
+### 早期真机对照
+
+| 权重 | 真机入槽成功数 / 已判分次数 |
+| --- | --- |
+| V3 Sim | 5k 为 3/10，8k 为 2/16 |
+| V3 Mix | 1.5k 为 0/10，5k 为 0/5 |
+| V4 Sim | 6k 为 0/6 |
+| V4 Mix | 4k 为 0/4，6k 为 1/9 |
+
+V3 取自现场手记。V4 和 V5 取自 12 月 17 日逐场复核记录，仅统计有效且无人工接管的回合。各批真机摆位未配对，样本量小，不据此判定模型优劣。表中「—」表示缺少对应真机结果。
+
+[V4 数据配置](examples/ur10e_yellow_v4/README.md) · [V5 训练流程](experiments/yellow_v5/README.md) · [采样和损失权重](src/openpi/training/recap/policy.py) · [配对评估统计](experiments/yellow_v5/paired100/analyze.py)
+
+---
+
 openpi holds open-source models and packages for robotics, published by the [Physical Intelligence team](https://www.physicalintelligence.company/).
 
 Currently, this repo contains three types of models:

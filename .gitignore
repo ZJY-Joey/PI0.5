@@ -4,8 +4,24 @@ checkpoints/
 data/
 wandb/
 
+# Local experiment artifacts and reference material.
+/outputs/
+/papers/SimPT/
+/untitled.excalidraw
+
+# Local setup, diagnostics and working copies. The archived V5 code lives in experiments/yellow_v5/.
+/experiments/myk_environment/
+/experiments/yellow_v4_diagnosis/
+/experiments/yellow_v5_animation/
+/experiments/yellow_v5_curves/
+/experiments/yellow_v5_feasibility/
+/experiments/yellow_v5_loop/
+/experiments/yellow_v5_paired100/
+/experiments/yellow_v5_pilot/
+/experiments/yellow_v5_recap/
+/experiments/yellow_v5_value/
+
 # V5 simulation runs and generated artifacts.
-/outputs/yellow-v5-*/
 /experiments/yellow_v5/**/logs/
 /experiments/yellow_v5/**/rounds/
 /experiments/yellow_v5/**/starts/
