@@ -1,6 +1,6 @@
 """Export all 157 accepted UR10e vegetable demonstrations as one LeRobot training split."""
 
-import prepare_training
+import export
 
 from openpi.models.pi0_config import Pi0Config
 
@@ -18,4 +18,4 @@ def training_manifest(manifest: dict) -> dict:
 
 
 if __name__ == "__main__":
-    prepare_training.run(training_manifest, __doc__)
+    export.export_training_split(training_manifest, __doc__)

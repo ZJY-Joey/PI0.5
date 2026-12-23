@@ -20,6 +20,15 @@ AdamW weight decay `0.01`。训练保留 all157 的 Action Expert 冻结范围�
 ```bash
 # HF_LEROBOT_HOME 下包含 vegetable_v21_h10/{train,val,test}。
 cfg=pi05_ur10e_vegetable_v3_finetune_from_cbr
+python -m experiments.ur10e_vegetable stats "$cfg"
+python -m experiments.ur10e_vegetable train "$cfg" --exp-name vegetable-v3-01 \
+  --pytorch-weight-path "$PI05_BASE" --no-wandb-enabled
+```
+
+也可按原有四卡方式启动。两种启动方式任选一种。
+
+```bash
+cfg=pi05_ur10e_vegetable_v3_finetune_from_cbr
 python scripts/compute_norm_stats.py --config-name "$cfg"
 torchrun --standalone --nproc_per_node=4 scripts/train_pytorch.py "$cfg" \
   --exp-name ur10e-v3 --pytorch-weight-path "$PI05_BASE" --no-wandb-enabled

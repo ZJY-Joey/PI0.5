@@ -1,7 +1,10 @@
 """Export vegetable demonstrations using the original LeRobot command line."""
 
 import argparse
+from collections.abc import Callable
+import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from contract import TASK
 
@@ -32,6 +35,20 @@ def main(raw, out, manifest, *, splits=("train", "val", "test"), write_norm_stat
         splits=splits,
         write_norm_stats=write_norm_stats,
     )
+
+
+def export_training_split(select: Callable[[dict], dict], description: str) -> None:
+    """Run the Stage 1 or All157 selector before exporting a train-only split."""
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--raw", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--manifest", type=Path, default=Path(__file__).with_name("episode_manifest.json"))
+    args = parser.parse_args()
+    selected = select(json.loads(args.manifest.read_text()))
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "episode_manifest.json"
+        put_json(path, selected)
+        main(args.raw, args.output, path, splits=("train",), write_norm_stats=False)
 
 
 if __name__ == "__main__":
