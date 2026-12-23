@@ -36,18 +36,7 @@ INDICATOR_DROPOUT = 0.30
 
 def parent_info(parent, name):
     """Identify the normalization by the actual recording config, never by a directory nickname."""
-    require(recap.real_policy(name), f"unsupported real parent {name}")
-    dataset = "ur10e_yellow_block_slot_20261210"
-    if name == recap.CONFIG:
-        asset = recap.ASSET
-    elif "_rtc_full76_" in name:
-        asset = dataset + "_rtc_full76/train"
-    elif "_rtc_52_12_12_" in name:
-        asset = dataset + "_rtc_52_12_12/train"
-    elif name == "pi05_ur10e_yellow_block_slot1_vlm_lora":
-        asset = dataset + "_all/train"
-    else:
-        asset = dataset + "/train"
+    asset = recap.parent_asset(name)
     path = parent / "assets" / asset / "norm_stats.json"
     stats = normalize.load(path.parent)
     for key in ("state", "actions"):

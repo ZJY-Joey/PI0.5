@@ -1206,6 +1206,19 @@ _CONFIGS = [
     *polaris_config.get_polaris_configs(),
 ]
 
+# Full76 collection policies use the V2 RTC architecture with their own normalization.
+for _cfg in tuple(_CONFIGS):
+    if _cfg.name.startswith("pi05_ur10e_yellow_block_slot1_rtc_52_12_12_"):
+        _name = _cfg.name.replace("_rtc_52_12_12_", "_rtc_full76_")
+        _CONFIGS.append(
+            dataclasses.replace(
+                _cfg,
+                name=_name,
+                model=dataclasses.replace(_cfg.model),
+                data=dataclasses.replace(_cfg.data, repo_id=real_recap.parent_asset(_name)),
+            )
+        )
+
 _YELLOW_V2_BASE = next(c for c in _CONFIGS if c.name == "pi05_ur10e_yellow_block_slot1_rtc_52_12_12_vlm_lora_from_base")
 _YELLOW_V3_STEPS = 11_000
 for _variant in ("sim", "mix"):

@@ -9,7 +9,10 @@ import sys
 import zipfile
 
 PREFIX = "pi05_ur10e_yellow_"
-NAME = re.compile(PREFIX + r"(?:real_recap|v3_(?:sim|mix)|v4_(?:sim|mix|ft|ft_mix)|v5_(?:base|sim|recap|joint))")
+NAME = re.compile(
+    PREFIX + r"(?:real_recap|v3_(?:sim|mix)|v4_(?:sim|mix|ft|ft_mix)|v5_(?:base|sim|recap|joint)|"
+    r"block_slot1_(?:rtc_(?:52_12_12|full76)_(?:action_expert|vlm_lora(?:_from_base)?)|vlm_lora(?:_from_base)?))"
+)
 
 
 def resolve(path, explicit=""):
@@ -33,21 +36,25 @@ def resolve(path, explicit=""):
     if len(names) != 1 or not NAME.fullmatch(next(iter(names))):
         raise ValueError(f"无法确认唯一的黄块配置 {names}。请检查元数据或指定 --config")
     cfg = names.pop()
-    if cfg == PREFIX + "real_recap":
+    version, variant = cfg.removeprefix(PREFIX).split("_", 1)
+    if version in ("real", "block"):
         # This preflight also runs under system Python before activating the model environment.
         sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-        from openpi.training.recap.real import checkpoint  # noqa: PLC0415
+        from openpi.training.recap import real  # noqa: PLC0415
 
-        checkpoint.check(path)
-        return cfg
-    version, variant = cfg.removeprefix(PREFIX).split("_", 1)
-    if version == "v5":
+        if cfg == real.CONFIG:
+            from openpi.training.recap.real import checkpoint  # noqa: PLC0415
+
+            checkpoint.check(path)
+            return cfg
+        asset = real.parent_asset(cfg)
+    elif version == "v5":
         if not sources.is_file():
             raise ValueError("缺少 V5 sources.json")
-        asset = "yellow_v5"
+        asset = "yellow_v5/train"
     else:
-        asset = f"yellow_{version}_" + ("mix" if variant in ("mix", "ft_mix") else "sim")
-    norm = path / "assets" / asset / "train/norm_stats.json"
+        asset = f"yellow_{version}_" + ("mix" if variant in ("mix", "ft_mix") else "sim") + "/train"
+    norm = path / "assets" / asset / "norm_stats.json"
     stats = json.loads(norm.read_text())["norm_stats"]
     for field in ("state", "actions"):
         if any(len(stats[field][key]) != 7 for key in ("q01", "q99")):

@@ -27,7 +27,7 @@ class AdvantagePrompt(transforms.DataTransformFn):
     default_prompt: str
 
     def __call__(self, data: dict) -> dict:
-        label = int(data.get("advantage", 1))
+        label = np.asarray(data.get("advantage", 1)).item()
         if label not in (-1, 0, 1):
             raise ValueError("Invalid advantage condition")
         prompt = str(np.asarray(data.get("prompt", self.default_prompt)).item())

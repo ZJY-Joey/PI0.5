@@ -23,7 +23,7 @@ export RUN="/实验目录/real-recap-new"
 "$entry" list
 ```
 
-`PARENT` 直接包含 `model.safetensors` 和 `assets/`。加载前按采集记录校验模型和归一化文件的 SHA-256。也支持以本流程导出的策略作为下一轮采集和训练起点。
+`PARENT` 直接包含 `model.safetensors` 和 `assets/`。V2 的 `rtc_52_12_12` 和 `rtc_full76` 均支持 Action Expert、接力 LoRA 和从 Base 联合训练的 LoRA。采集前可用 `./examples/ur10e_slot/start_tmux.sh --checkpoint "$PARENT" --recap --check` 离线核对配置和对应的归一化目录。训练加载前按采集记录校验模型和归一化文件的 SHA-256。也支持以本流程导出的策略作为下一轮采集和训练起点。
 
 **第一步，导入。** 选取 list 输出的唯一场次 ID。训练和验证分两次启动录制时要同时给出两个 ID。省略所有 `--session-id` 会选同一模型哈希下的全部已复核场次。
 

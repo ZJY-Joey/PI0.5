@@ -4,9 +4,11 @@
 import json
 import os
 from pathlib import Path
+import pickle
 import subprocess
 import tempfile
 import unittest
+import zipfile
 
 import numpy as np
 
@@ -109,6 +111,26 @@ class TestInference(unittest.TestCase):
         (self.ckpt / "norm_stats.json").rename(target / "norm_stats.json")
         self.source.write_text(json.dumps({"config": "pi05_ur10e_yellow_v5_recap"}))
         self.assertIn("config=pi05_ur10e_yellow_v5_recap", self.check(ok=True))
+
+    def test_v2_collection_metadata_matches_normalization(self):
+        self.source.unlink()
+        for variant, suffix in (
+            ("rtc_52_12_12_action_expert", "_rtc_52_12_12"),
+            ("rtc_full76_vlm_lora_from_base", "_rtc_full76"),
+            ("vlm_lora", "_all"),
+            ("vlm_lora_from_base", ""),
+        ):
+            with self.subTest(variant=variant):
+                config = "pi05_ur10e_yellow_block_slot1_" + variant
+                with zipfile.ZipFile(self.ckpt / "metadata.pt", "w") as archive:
+                    archive.writestr("archive/data.pkl", pickle.dumps({"name": config}))
+                self.check()  # A different policy's normalization cannot be reused.
+                asset = "ur10e_yellow_block_slot_20261210" + suffix
+                target = self.ckpt / "assets" / asset / "train/norm_stats.json"
+                target.parent.mkdir(parents=True)
+                target.write_bytes(self.norm.read_bytes())
+                self.assertIn(f"config={config}", self.check(ok=True))
+                self.check("--config", real.CONFIG)
 
     def test_prefix_and_frame_contract(self):
         path = self.ckpt / "frame.npz"

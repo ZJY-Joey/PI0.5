@@ -496,8 +496,19 @@ class TestContract(unittest.TestCase):
         self.assertEqual(tf({"advantage": 0})["prompt"], PROMPT)
         self.assertEqual(tf({"advantage": -1})["prompt"], PROMPT + " Advantage: negative")
         with self.assertRaises(ValueError):
+            tf({"advantage": 0.5})
+        with self.assertRaises(ValueError):
             tf({"prompt": PROMPT + " Advantage: negative"})
         self.assertFalse(get_config(PARENT).data.advantage_conditioned)
+
+    def test_full76_parent_configs(self):
+        for variant in ("action_expert", "vlm_lora", "vlm_lora_from_base"):
+            name = f"pi05_ur10e_yellow_block_slot1_rtc_full76_{variant}"
+            cfg = get_config(name)
+            self.assertEqual(cfg.data.repo_id, "ur10e_yellow_block_slot_20261210_rtc_full76/train")
+            self.assertEqual(cfg.model.rtc_training_max_delay, 15)
+            self.assertEqual(cfg.pytorch_vlm_lora is not None, variant != "action_expert")
+            self.assertFalse(cfg.data.advantage_conditioned)
 
 
 class TestSmallPolicy(unittest.TestCase):
