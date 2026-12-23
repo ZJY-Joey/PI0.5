@@ -1,5 +1,7 @@
 # UR10e 青菜放篮仿真
 
+打包时保留相邻的 `ur10e_slot/` 目录。两个场景共用 [UR10e 模型](../ur10e_slot/ur10e.xml)、[机械臂网格](../ur10e_slot/assets/)、[夹爪模型与来源](../ur10e_slot/robotiq_2f85/)、[夹爪许可](../ur10e_slot/robotiq_2f85/LICENSE)和[指尖网格](../ur10e_slot/gripper_tips/)。
+
 场景参考用户照片和 `pi_recording/training_raw` 的固定相机、腕部相机画面。机械臂沿用同仓库插槽场景的 UR10e 模型，夹爪采用原 GELLO 工作台的 Robotiq 2F-85 和两套指尖 CAD 网格。桌面为灰色网格布，目标为一棵青菜，白篮两端有提手孔，桌面无定位 Tag。
 
 | 布置 | 道具 |

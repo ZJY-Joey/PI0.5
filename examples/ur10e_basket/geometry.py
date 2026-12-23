@@ -9,6 +9,8 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 HERE = Path(__file__).resolve().parent
+# scene.xml already includes the UR10e arm from this directory.
+ROBOT_ASSETS = HERE.parent / "ur10e_slot"
 START_Q = np.array([3.320013285, -1.489132912, -1.909712076, -1.324488283, 1.578111172, 0.19658865])
 TABLE_Z = 0.014
 # Approximate UR RTDE tool transform from recorded measured joints and TCP.
@@ -46,15 +48,14 @@ def add_gripper(spec):
     )
     # Same 2F-85 and printed tip models as the recorded GELLO workcell.
     mount = adapter.add_site(name="robotiq_mount", pos=[0, 0, 0.041], size=[0.001, 0, 0], rgba=[0, 0, 0, 0])
-    gripper = mujoco.MjSpec.from_file(str(HERE / "robotiq_2f85" / "2f85.xml"))
+    gripper = mujoco.MjSpec.from_file(str(ROBOT_ASSETS / "robotiq_2f85" / "2f85.xml"))
     spec.attach(gripper, prefix="rf85_", site=mount)
     spec.actuator("rf85_fingers_actuator").forcerange = [-12, 12]
     spec.option.cone = gripper.option.cone
     spec.option.impratio = gripper.option.impratio
-    spec.add_mesh(name="tip_shell", file=str(HERE / "gripper_tips" / "adaptor-7.15.stl"), scale=[0.001] * 3)
-    spec.add_mesh(
-        name="tip_insert", file=str(HERE / "gripper_tips" / "adaptor-7.15-lower-insert-flush-M2.stl"), scale=[0.001] * 3
-    )
+    tips = ROBOT_ASSETS / "gripper_tips"
+    spec.add_mesh(name="tip_shell", file=str(tips / "adaptor-7.15.stl"), scale=[0.001] * 3)
+    spec.add_mesh(name="tip_insert", file=str(tips / "adaptor-7.15-lower-insert-flush-M2.stl"), scale=[0.001] * 3)
     half = np.sqrt(0.5)
     for side in ("left", "right"):
         pad = spec.body(f"rf85_{side}_pad")
@@ -310,15 +311,7 @@ def randomize_placement(spec, stage, seed):
     raise RuntimeError(f"Could not sample a clear placement for stage {stage} and scene seed {seed}")
 
 
-def make_model(layout, *, stage=None, scene_seed=None):
-    if not hasattr(mujoco, "MjSpec"):
-        raise RuntimeError("Use the MuJoCo 3.5.0 interpreter from examples/ur10e_slot/.venv.")
-    spec = mujoco.MjSpec.from_file(str(HERE / "scene.xml"))
-    for mesh in spec.meshes:
-        source = Path(mesh.file)
-        mesh.file = str(source.parent / "assets" / source.name)
-    spec.body("base").pos = [0, 0, 0]
-    add_gripper(spec)
+def _add_layout(spec, layout):
     add_basket(spec)
     add_produce(spec)
     if layout == "training":
@@ -328,6 +321,11 @@ def make_model(layout, *, stage=None, scene_seed=None):
         spec.body("bok_choy").quat = Rotation.from_euler("z", 1.97).as_quat(scalar_first=True)
         spec.body("basket").pos = [-0.688, -0.078, TABLE_Z]
         spec.body("basket").quat = Rotation.from_euler("z", 0.31).as_quat(scalar_first=True)
+
+
+def make_model(layout, *, stage=None, scene_seed=None):
+    spec = _load_scene_spec()
+    _add_layout(spec, layout)
     if stage is not None:
         randomize_placement(spec, stage, scene_seed)
     return spec.compile()
@@ -354,15 +352,7 @@ def make_twin_model(layout="none", *, ghost_alpha=0.38):
         for name in ("basket", "bok_choy", "apple"):
             spec.delete(spec.body(name))
     else:
-        add_basket(spec)
-        add_produce(spec)
-        if layout == "training":
-            spec.delete(spec.body("apple"))
-        elif layout == "photo":
-            spec.body("bok_choy").pos = [-0.709, 0.194, 0.038]
-            spec.body("bok_choy").quat = Rotation.from_euler("z", 1.97).as_quat(scalar_first=True)
-            spec.body("basket").pos = [-0.688, -0.078, TABLE_Z]
-            spec.body("basket").quat = Rotation.from_euler("z", 0.31).as_quat(scalar_first=True)
+        _add_layout(spec, layout)
         for name in ("bok_choy", "apple"):
             body = spec.body(name)
             if body is None:
