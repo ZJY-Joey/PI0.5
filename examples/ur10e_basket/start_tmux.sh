@@ -10,7 +10,7 @@ robot_ip="${ROBOT_IP:-192.168.56.2}"
 v2_checkpoint_root='/media/changan/RTL9210C/pi0.5微调权重/pi05-all157-rtc-action-expert-20261209T155326Z'
 v1_default_checkpoint='/media/changan/RTL9210C/pi0.5微调权重/pi05-stage1-action-expert-20261208T153205Z/5000'
 
-rtc_version="${PI05_RTC_VERSION:-v2}"
+rtc_version="${PI05_RTC_VERSION:-}"
 checkpoint_step="${PI05_CHECKPOINT_STEP:-20000}"
 checkpoint="${PI05_CHECKPOINT:-}"
 policy_config="${PI05_POLICY_CONFIG:-}"
@@ -18,14 +18,12 @@ max_steps="${PI05_MAX_STEPS:-900}"
 prompt="${PI05_PROMPT:-}"
 
 resolve_defaults() {
-    case "$rtc_version" in
+    case "${rtc_version:-v2}" in
         v2)
             checkpoint="${checkpoint:-$v2_checkpoint_root/$checkpoint_step}"
-            policy_config="${policy_config:-pi05_ur10e_vegetable_all157_action_expert_rtc}"
             ;;
         v1)
             checkpoint="${checkpoint:-$v1_default_checkpoint}"
-            policy_config="${policy_config:-pi05_ur10e_vegetable_stage1_action_expert}"
             ;;
         *)
             printf '不支持的 RTC 版本：%s（仅支持 v2 或 v1）\n' "$rtc_version" >&2
@@ -44,6 +42,7 @@ usage() {
   checkpoint:  $v2_checkpoint_root/20000（可用 --step 10000|15000|20000 切换）
   max_steps:   $max_steps（30 Hz 下约 30 s；设为 0 表示不限制）
 
+指定 --checkpoint 时从 metadata.pt 确认配置和 RTC，缺少元数据时请指定 --config。
 兼容 V1 RTC（推理时梯度引导，Stage 1 权重）：
   $script --rtc-version v1
 EOF
@@ -52,7 +51,7 @@ EOF
 validate_checkpoint() {
     if [[ ! -f "$checkpoint/model.safetensors" ]]; then
         printf '未找到权重文件：%s/model.safetensors\n' "$checkpoint" >&2
-        if [[ $rtc_version == v2 && -d "$v2_checkpoint_root" ]]; then
+        if [[ ${rtc_version:-v2} == v2 && -d "$v2_checkpoint_root" ]]; then
             printf '可用 V2 权重目录（%s）：\n' "$v2_checkpoint_root" >&2
             ls -1 "$v2_checkpoint_root" >&2 || true
         fi
@@ -69,6 +68,7 @@ load_robot_environment() {
 }
 
 source "$repo/examples/ur10e_common/tmux.sh"
+ur10e_task=vegetable
 window_name=stage1
 session_var=PI05_TMUX_SESSION
 robot_env=()
@@ -98,17 +98,7 @@ run_pane() {
             exec ./examples/ur10e_capture/start_camera_service.sh
             ;;
         model)
-            resolve_defaults
-            validate_checkpoint
-            export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-/home/changan/code/PI0.5/examples/ur10e_slot/.venv}"
-            export TORCH_COMPILE_DISABLE=1 OMP_NUM_THREADS=4
-            rtc_args=()
-            if [[ $rtc_version == v2 ]]; then
-                rtc_args=(--rtc-denoise-steps "${PI05_RTC_DENOISE_STEPS:-10}")
-            fi
-            printf '启动 RTC %s 推理服务:\n  config:     %s\n  checkpoint: %s\n' "${rtc_version^^}" "$policy_config" "$checkpoint"
-            exec ./run-python scripts/serve_policy.py --port 8765 --rtc --rtc-version "$rtc_version" "${rtc_args[@]}" policy:checkpoint \
-                --policy.config="$policy_config" --policy.dir="$checkpoint"
+            run_model_pane
             ;;
         backend)
             load_robot_environment
@@ -135,20 +125,6 @@ run_pane() {
             exit 2
             ;;
     esac
-}
-
-switch_checkpoint() {
-    if (( $# < 2 )); then
-        printf '参数 --switch-checkpoint 需要一个权重目录路径\n' >&2
-        exit 2
-    fi
-    checkpoint="$2"
-    resolve_defaults
-    validate_checkpoint
-    local model_pane
-    model_pane="$(find_model_pane)"
-    printf '正在切换权重并重载模型窗格（%s）：%s\n' "$model_pane" "$checkpoint"
-    reload_model_and_rollout "$model_pane" PI05_TMUX_SESSION="$session"
 }
 
 launch_tmux "$@"

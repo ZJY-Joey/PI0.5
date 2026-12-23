@@ -41,6 +41,25 @@ esac
     checkpoint.mkdir()
     (checkpoint / "model.safetensors").touch()
     trace = tmp_path / "trace"
+    # Copy only launch scripts. The sandbox has no access to the real run-python or robot programs.
+    repo = tmp_path / "repo"
+    for path in ("ur10e_basket/start_tmux.sh", "ur10e_slot/start_tmux.sh", "ur10e_common/tmux.sh"):
+        dest = repo / "examples" / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / "examples" / path, dest)
+    _make_stub(
+        repo / "run-python",
+        r"""
+printf 'check %s\n' "$*" >> "$TRACE"
+[[ $1 == scripts/serve_policy.py && $* == *"--check-only"* ]] || exit 2
+[[ ${BAD_CHECKPOINT:-} != 1 ]] || exit 1
+case "$*" in
+    *"--ur10e-task yellow_block"*) echo "pi05_ur10e_yellow_v3_sim v2" ;;
+    *"--ur10e-task vegetable"*) echo "${VEGETABLE_RESULT:-pi05_ur10e_vegetable_all157_action_expert_rtc v2}" ;;
+    *) exit 2 ;;
+esac
+""",
+    )
 
     def run(task, *args, **extra):
         trace.write_text("")
@@ -53,7 +72,7 @@ esac
             "BUSY": "0",
             **extra,
         }
-        script = ROOT / "examples" / f"ur10e_{task}" / "start_tmux.sh"
+        script = repo / "examples" / f"ur10e_{task}" / "start_tmux.sh"
         result = subprocess.run(
             ["/bin/bash", script, *args], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=10, check=False
         )
@@ -111,15 +130,36 @@ def test_switch_checkpoint(launcher, tmp_path, task):
         TMUX_PANE="%9",
         PI05_RTC_VERSION="v1",
         PI05_POLICY_CONFIG="original",
+        VEGETABLE_RESULT="pi05_ur10e_vegetable_stage1_action_expert v1",
     )
     assert code == 0
     assert trace.index("--pane model") < trace.index("--pane rollout")
     assert "respawn-pane -k -t %9" in trace
+    assert "original" not in trace
+    assert trace.index("--check-only") < trace.index("respawn-pane")
     if task == "slot":
-        # With no metadata the slot launcher falls back to the V3 sim preset.
         assert "PI05_POLICY_CONFIG=pi05_ur10e_yellow_v3_sim" in trace
         assert "PI05_RTC_VERSION=v2" in trace
         assert "ROBOT_IP=offline" in trace
     else:
-        assert "PI05_POLICY_CONFIG=original" in trace
+        assert "PI05_POLICY_CONFIG=pi05_ur10e_vegetable_stage1_action_expert" in trace
         assert "PI05_RTC_VERSION=v1" in trace
+
+
+@pytest.mark.parametrize("task", ["basket", "slot"])
+def test_failed_check_keeps_running_panes(launcher, tmp_path, task):
+    for args in (["--detach"], ["--switch-checkpoint", str(tmp_path / "test checkpoint")]):
+        code, trace, _, _ = launcher(task, *args, BAD_CHECKPOINT="1")
+        assert code == 1
+        assert "--check-only" in trace
+        assert "tmux " not in trace
+
+
+def test_v2_denoising_override_checked_before_reload(launcher, tmp_path):
+    args = ("slot", "--switch-checkpoint", str(tmp_path / "test checkpoint"))
+    code, trace, _, _ = launcher(*args, PI05_RTC_DENOISE_STEPS="0")
+    assert code == 1
+    assert "tmux " not in trace
+    code, trace, _, _ = launcher(*args, PI05_RTC_DENOISE_STEPS="8")
+    assert code == 0
+    assert "PI05_RTC_DENOISE_STEPS=8" in trace

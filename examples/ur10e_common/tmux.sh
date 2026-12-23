@@ -2,6 +2,88 @@
 # Sourced by the basket and slot launchers. Task scripts own their defaults,
 # checkpoint selection, environment and the four pane commands.
 
+# The same local Python environment must inspect and load the checkpoint.
+model_command() {
+    local candidate
+    if [[ -z ${UV_PROJECT_ENVIRONMENT:-} ]]; then
+        for candidate in "$repo/examples/ur10e_slot/.venv" "${HOME:-}/code/PI0.5/examples/ur10e_slot/.venv" "$repo/.venv"; do
+            if [[ -x "$candidate/bin/python" ]]; then
+                export UV_PROJECT_ENVIRONMENT="$candidate"
+                break
+            fi
+        done
+    fi
+    export TORCH_COMPILE_DISABLE=1 OMP_NUM_THREADS=4
+    local -a options=(--port 8765 --rtc --ur10e-task "$ur10e_task")
+    if [[ -n $rtc_version ]]; then
+        options+=(--rtc-version "$rtc_version")
+    fi
+    if [[ $rtc_version == v2 ]]; then
+        options+=(--rtc-denoise-steps "${PI05_RTC_DENOISE_STEPS:-10}")
+    fi
+    if [[ $1 == check ]]; then
+        options+=(--check-only)
+    fi
+    options+=(policy:checkpoint --policy.dir="$checkpoint")
+    if [[ -n $policy_config ]]; then
+        options+=(--policy.config="$policy_config")
+    fi
+    exec "$repo/run-python" scripts/serve_policy.py "${options[@]}"
+}
+
+prepare_checkpoint() {
+    resolve_defaults
+    validate_checkpoint
+    # run-python and tmux both change directory to the repository root.
+    if [[ $checkpoint != /* ]]; then
+        checkpoint="$PWD/$checkpoint"
+    fi
+    local result
+    result="$(model_command check)" || return 1
+    read -r policy_config rtc_version _ <<< "$result"
+    if [[ $policy_config != pi05_ur10e_* || ! $rtc_version =~ ^v[12]$ ]]; then
+        printf '无法确认权重的训练配置和 RTC 版本，请检查模型环境。\n' >&2
+        return 1
+    fi
+    if [[ $rtc_version == v2 && ! ${PI05_RTC_DENOISE_STEPS:-10} =~ ^[1-9][0-9]*$ ]]; then
+        printf 'PI05_RTC_DENOISE_STEPS 需要正整数。\n' >&2
+        return 1
+    fi
+    model_env=(
+        PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config"
+        PI05_RTC_DENOISE_STEPS="${PI05_RTC_DENOISE_STEPS:-10}"
+    )
+}
+
+run_model_pane() {
+    if [[ -z $policy_config || -z $rtc_version ]]; then
+        prepare_checkpoint
+    fi
+    printf '启动 OpenPI RTC %s 推理服务\n  config: %s\n  checkpoint: %s\n' "${rtc_version^^}" "$policy_config" "$checkpoint"
+    model_command serve
+}
+
+switch_checkpoint() {
+    if (( $# < 2 )); then
+        printf '参数 --switch-checkpoint 需要一个权重目录路径\n' >&2
+        exit 2
+    fi
+    checkpoint="$2"
+    # Do not reuse the outgoing model's config or RTC version.
+    policy_config=""
+    rtc_version=""
+    shift 2
+    parse_options "$@"
+    prepare_checkpoint
+
+    local model_pane
+    model_pane="$(find_model_pane)"
+    printf '正在切换权重（%s）\n  checkpoint: %s\n  config: %s\n  rtc: %s\n' \
+        "$model_pane" "$checkpoint" "$policy_config" "$rtc_version"
+    tmux set-option -p -t "$model_pane" "@${window_name}_title" "OpenPI RTC ${rtc_version^^}"
+    reload_model_and_rollout "$model_pane" PI05_PROMPT="$prompt" "${session_var}=$session" "${robot_env[@]}"
+}
+
 listening() {
     [[ -n "$(ss -H -ltn "sport = :$1")" ]]
 }
@@ -83,11 +165,6 @@ find_model_pane() {
 reload_model_and_rollout() {
     local model_pane=$1
     shift
-    local -a model_env=(
-        PI05_RTC_VERSION="$rtc_version"
-        PI05_CHECKPOINT="$checkpoint"
-        PI05_POLICY_CONFIG="$policy_config"
-    )
     tmux respawn-pane -k -t "$model_pane" env "${model_env[@]}" bash "$script" --pane model
     # Wait for the previous server to release port 8765 before rollout polls /healthz.
     for _ in $(seq 1 40); do
@@ -268,9 +345,7 @@ launch_tmux() {
     esac
 
     parse_options "$@"
-    resolve_defaults
-    validate_checkpoint
-    local -a model_env=(PI05_RTC_VERSION="$rtc_version" PI05_CHECKPOINT="$checkpoint" PI05_POLICY_CONFIG="$policy_config")
+    prepare_checkpoint
     local -a rollout_env=(
         "${model_env[@]}" PI05_MAX_STEPS="$max_steps" PI05_PROMPT="$prompt"
         "${session_var}=$session" "${robot_env[@]}"
