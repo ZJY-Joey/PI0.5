@@ -7,9 +7,21 @@
 | 任务 | 训练预设 | 数据与实验 | 仿真与回放 |
 | --- | --- | --- | --- |
 | 青菜入篮 | [vegetable](src/openpi/training/configs/ur10e/vegetable/) | [训练流程和分阶段实验](experiments/ur10e_vegetable/README.md) · [数据导出](examples/ur10e_vegetable/) | [篮筐场景](examples/ur10e_basket/README.md) |
-| 黄块入槽 | [yellow_block](src/openpi/training/configs/ur10e/yellow_block/) | 使用已准备好的 LeRobot 单槽或 V3 数据，分支差异见下文 | [插槽场景与工位回放](examples/ur10e_slot/README.md) |
+| 黄块入槽 | [yellow_block](src/openpi/training/configs/ur10e/yellow_block/) | [训练流程和历史实验](experiments/ur10e_yellow_block/README.md) · [52/12/12 数据导出](examples/ur10e_yellow_block/prepare_rtc.py) | [插槽场景与工位回放](examples/ur10e_slot/README.md) |
 
 两类预设共用 [RTC 与 LoRA 构造函数](src/openpi/training/configs/ur10e/common.py)和[双相机输入变换](src/openpi/policies/ur10e_vegetable_policy.py)。[配置注册表](src/openpi/training/config.py)保留 `TrainConfig`、`get_config(name)` 和 `cli()`，供[归一化](scripts/compute_norm_stats.py)、[训练](scripts/train_pytorch.py)和[策略服务](scripts/serve_policy.py)按同一名称查询。[采集与遥操作](examples/ur10e_capture/README.md)还依赖外部驱动，离线训练无需连接机械臂。
+
+## 仓库结构
+
+| 位置 | 从这里开始 |
+| --- | --- |
+| [experiments](experiments/README.md) | 选择青菜或黄块，列出该任务的预设、计算统计量、启动训练。保留早期青菜实验的独立入口 |
+| [examples](examples/README.md) | 按采集、导出、仿真、回放和部署查找示例。上游 ALOHA、DROID、LIBERO 示例也在这里 |
+| [scripts](scripts/) | 共用命令行入口，包含 [JAX 训练](scripts/train.py)、[PyTorch 训练](scripts/train_pytorch.py)、归一化、服务和 [Docker](scripts/docker/) |
+| [src/openpi](src/openpi/) | [模型](src/openpi/models/)、[PyTorch 实现](src/openpi/models_pytorch/)、[数据与训练](src/openpi/training/)、[策略](src/openpi/policies/)、[服务端](src/openpi/serving/)和[公共工具](src/openpi/shared/) |
+| [packages/openpi-client](packages/openpi-client/) | 独立客户端与运行时，配合[远程推理说明](docs/remote_inference.md)使用 |
+| [docs](docs/) | [归一化](docs/norm_stats.md)、[容器](docs/docker.md)和[移动存储环境](docs/portable-zh.md)的补充说明 |
+| [third_party](.gitmodules) | ALOHA 和 LIBERO 的 Git 子模块。模型与场景资源的许可随原目录保留 |
 
 ## 安装与检查
 
@@ -21,7 +33,9 @@ GIT_LFS_SKIP_SMUDGE=1 UV_LINK_MODE=copy uv sync --python 3.11 --locked
 source .venv/bin/activate
 python -c 'import transformers; assert transformers.__version__ == "4.53.2"'
 cp -R src/openpi/models_pytorch/transformers_replace/. .venv/lib/python3.11/site-packages/transformers/
-python -m pytest -q src/openpi/training/ur10e_config_test.py
+python -m experiments.ur10e_vegetable list
+python -m experiments.ur10e_yellow_block list
+python -m pytest -q src/openpi/training/ur10e_config_test.py scripts/ur10e_*_test.py
 python scripts/train_pytorch.py pi05_ur10e_vegetable_v3_finetune_from_cbr --help
 python scripts/train_pytorch.py pi05_ur10e_yellow_block_slot1_rtc_52_12_12_vlm_lora_from_base --help
 ```

@@ -1,4 +1,18 @@
-# UR10e 蔬菜入篮 · 旧三阶段 LoRA / Full
+# UR10e 青菜入篮数据
+
+## 主线训练数据
+
+从仓库根目录运行，`RAW` 指向原始示范目录，`HF_LEROBOT_HOME` 指向 LeRobot 数据集的父目录。两条命令按各自规则选取清单中的示范，只导出训练集。使用新的输出目录。
+
+```bash
+python examples/ur10e_vegetable/prepare_stage1.py --raw "$RAW" --output "$HF_LEROBOT_HOME/vegetable_stage1_50"
+python examples/ur10e_vegetable/prepare_all157.py --raw "$RAW" --output "$HF_LEROBOT_HOME/vegetable_all157_h50"
+```
+
+- Stage 1 使用第一阶段固定布局的 50 条轨迹。All157 合并三个阶段的 157 条成功轨迹。两者共用[导出命令处理](prepare_training.py)，分别保留各自的样本筛选和数量校验。
+- [青菜 V3](../../experiments/ur10e_vegetable/README.md#v3-finetune-from-cbr) 使用 `vegetable_v21_h10` 的训练、验证和测试划分。下方旧流程也使用这个目录，但主线从原始训练帧计算统计量并构造 50 步动作块。切勿将旧的 10 步窗口统计直接当成主线统计。
+
+## 旧三阶段 LoRA / Full
 
 本页记录此前三阶段真机测试中未能抓住目标物体的 LoRA / Full 权重所用的旧数据准备和训练流程。`prepare_on_myk.sh` 生成旧的 `vegetable_v21_h10`，供旧训练入口使用。
 

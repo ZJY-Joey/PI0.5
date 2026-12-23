@@ -1,5 +1,14 @@
 # π0.5 · UR10e 蔬菜入篮
 
+在仓库根目录完成[环境安装](../../README.md#安装与检查)后，可以按任务列出 5 个预设。下面的帮助命令不会启动训练。
+
+```bash
+python -m experiments.ur10e_vegetable list
+python -m experiments.ur10e_vegetable train pi05_ur10e_vegetable_v3_finetune_from_cbr --help
+```
+
+[青菜预设](../../src/openpi/training/configs/ur10e/vegetable/)使用主线的 50 步动作块。本目录的 `train.py` 和 `configs.py` 仍供[旧三阶段实验](#旧三阶段-lora--full)使用。数据选择见[青菜导出说明](../../examples/ur10e_vegetable/README.md)，部署示例见[篮筐场景](../../examples/ur10e_basket/README.md)。
+
 ## V3 finetune from CBR
 
 `pi05_ur10e_vegetable_v3_finetune_from_cbr` 从 π0.5 Base 初始化。使用
@@ -21,8 +30,7 @@ torchrun --standalone --nproc_per_node=4 scripts/train_pytorch.py "$cfg" \
 
 ### V3 Action Expert + VLM LoRA
 
-- PPU 04 从正在运行的 all157 基线第 4,000 步接力。基线写完 checkpoint 后释放 PPU 04，
-  `launch_lora_after_4000.sh` 继承其权重和归一化统计，联合训练 2,000 步。
+- PPU 04 的[第 4,000 步接力脚本](launch_lora_after_4000.sh)用 `baseline_cfg=pi05_ur10e_vegetable_v3_finetune_from_cbr` 定位父权重，继承对应的归一化统计，联合训练 2,000 步。该脚本会等待并停止匹配的基线训练进程，仅用于复现原调度流程。
 - PPU 05 用 `launch_lora_from_base.sh` 从 π0.5 Base 直接联合训练 4,000 步，保留 2k 和 4k。
   使用 `vegetable_v21_h10` 的 109/24/24 划分，仅用训练集计算归一化。验证集用于选 `best`。
 - 两边全局 batch 都为 32，VLM LoRA 的 rank/alpha/dropout 为 16/32/0.05。
