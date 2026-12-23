@@ -14,6 +14,13 @@ class NormStats:
     q99: numpydantic.NDArray | None = None  # 99th quantile
 
 
+def exact_statistics(values: np.ndarray) -> NormStats:
+    """Compute exact column statistics for a complete set of vectors selected by the caller."""
+    values = np.asarray(values, dtype=np.float64)
+    q01, q99 = np.quantile(values, [0.01, 0.99], axis=0)
+    return NormStats(mean=values.mean(axis=0), std=values.std(axis=0), q01=q01, q99=q99)
+
+
 class RunningStats:
     """Compute running statistics of a batch of vectors."""
 

@@ -104,11 +104,7 @@ def main(config_name: str, max_frames: int | None = None):
             table = pq.read_table(path, columns=list(columns))
             for key in columns:
                 frames[key].append(np.asarray(table[key].to_pylist(), dtype=np.float32))
-        norm_stats = {}
-        for key, values in frames.items():
-            raw = np.concatenate(values).astype(np.float64)
-            low, high = np.quantile(raw, [0.01, 0.99], axis=0)
-            norm_stats[key] = normalize.NormStats(mean=raw.mean(axis=0), std=raw.std(axis=0), q01=low, q99=high)
+        norm_stats = {key: normalize.exact_statistics(np.concatenate(values)) for key, values in frames.items()}
         output_path = config.assets_dirs / data_config.asset_id
         print(f"Writing raw-frame stats to: {output_path}")
         normalize.save(output_path, norm_stats)

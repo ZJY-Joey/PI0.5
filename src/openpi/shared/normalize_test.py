@@ -3,6 +3,16 @@ import numpy as np
 import openpi.shared.normalize as normalize
 
 
+def test_exact_statistics():
+    # Non-uniform values make the interpolated quantiles sensitive to the input distribution.
+    data = np.array([[0, -10], [1, 0], [100, 10]], dtype=np.float32)
+    stats = normalize.exact_statistics(data)
+    np.testing.assert_allclose(stats.mean, [101 / 3, 0])
+    np.testing.assert_allclose(stats.std, data.astype(np.float64).std(axis=0))
+    np.testing.assert_allclose(stats.q01, [0.02, -9.8])
+    np.testing.assert_allclose(stats.q99, [98.02, 9.8])
+
+
 def test_normalize_update():
     arr = np.arange(12).reshape(4, 3)  # 4 vectors of length 3
 

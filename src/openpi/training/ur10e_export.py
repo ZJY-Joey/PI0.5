@@ -15,6 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from scipy.spatial.transform import Rotation
 
+from openpi.shared import normalize
 from openpi.shared.ur10e_cameras import CAMERAS
 from openpi.shared.ur10e_cameras import FPS
 from openpi.shared.ur10e_cameras import rgb224
@@ -43,13 +44,9 @@ def stats(a):
 
 
 def normstats(a):
-    a = a.astype(np.float64)
-    return {
-        k: v.tolist()
-        for k, v in zip(
-            ("mean", "std", "q01", "q99"), (a.mean(0), a.std(0), *np.quantile(a, [0.01, 0.99], axis=0)), strict=True
-        )
-    }
+    # The legacy exporter writes plain JSON for the complete 10-step training windows.
+    result = normalize.exact_statistics(a)
+    return {key: getattr(result, key).tolist() for key in ("mean", "std", "q01", "q99")}
 
 
 def check_rotations(raw, unwrapped):
