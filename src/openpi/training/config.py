@@ -23,6 +23,8 @@ import openpi.policies.libero_policy as libero_policy
 import openpi.policies.ur10e_vegetable_policy as ur10e_vegetable_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
+from openpi.training.configs.ur10e import vegetable
+from openpi.training.configs.ur10e import yellow_block
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
 import openpi.training.misc.polaris_config as polaris_config
 import openpi.training.misc.roboarena_config as roboarena_config
@@ -610,180 +612,10 @@ class TrainConfig:
             raise ValueError("VLM LoRA requires the action-expert training configuration")
 
 
-_UR10E_V3 = TrainConfig(
-    name="pi05_ur10e_vegetable_v3_finetune_from_cbr",
-    model=pi0_config.Pi0Config(
-        pi05=True,
-        pytorch_compile_mode=None,
-        pytorch_image_augmentation=False,
-        rtc_training_max_delay=15,
-        rtc_training_zero_delay_prob=0.2,
-        action_loss_dim=7,
-    ),
-    data=LeRobotUr10eVegetableDataConfig(
-        repo_id="vegetable_v21_h10/train",
-        github_preprocessing=True,
-    ),
-    pytorch_train_action_expert_only=True,
-    lr_schedule=_optimizer.CosineDecaySchedule(
-        warmup_steps=1_000,
-        peak_lr=5e-5,
-        decay_steps=6_000,
-        decay_lr=2.5e-6,
-    ),
-    optimizer=_optimizer.AdamW(weight_decay=0.01),
-    batch_size=32,
-    num_train_steps=6_000,
-    max_train_steps=6_000,
-    pytorch_save_steps=(3_000, 4_000, 5_000, 6_000),
-    ur10e_rtc_validation_interval=500,
-    policy_metadata={
-        "action_horizon": 50,
-        "execution_horizon": 20,
-        "rtc_denoise_steps": 10,
-        "rtc_training_max_delay": 15,
-    },
-)
-
-
-_UR10E_V3_LORA = dataclasses.replace(
-    _UR10E_V3,
-    name="pi05_ur10e_vegetable_v3_vlm_lora",
-    model=dataclasses.replace(_UR10E_V3.model),
-    pytorch_vlm_lora=PytorchVlmLoraConfig(),
-    lr_schedule=_optimizer.CosineDecaySchedule(
-        warmup_steps=200,
-        peak_lr=2.5e-5,
-        decay_steps=2_000,
-        decay_lr=2.5e-6,
-    ),
-    num_train_steps=2_000,
-    max_train_steps=2_000,
-    pytorch_save_steps=(1_000, 2_000),
-)
-_UR10E_V3_LORA_FROM_BASE = dataclasses.replace(
-    _UR10E_V3,
-    name="pi05_ur10e_vegetable_v3_vlm_lora_from_base",
-    model=dataclasses.replace(_UR10E_V3.model),
-    pytorch_vlm_lora=PytorchVlmLoraConfig(),
-    lr_schedule=dataclasses.replace(_UR10E_V3.lr_schedule, warmup_steps=300, decay_steps=4_000),
-    num_train_steps=4_000,
-    max_train_steps=4_000,
-    pytorch_save_steps=(2_000, 4_000),
-)
-_YELLOW_BLOCK_DATA = LeRobotUr10eVegetableDataConfig(
-    repo_id="ur10e_yellow_block_slot_20261210/train",
-    github_preprocessing=True,
-    default_prompt="Insert the yellow block into the first slot of the tray.",
-)
-_YELLOW_BLOCK_RTC_DATA = dataclasses.replace(
-    _YELLOW_BLOCK_DATA, repo_id="ur10e_yellow_block_slot_20261210_rtc_52_12_12/train"
-)
-_YELLOW_BLOCK_RTC_SAVE_STEPS = (2_000, 3_000, 4_000)
-
-
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
-    TrainConfig(
-        name="pi05_ur10e_vegetable_stage1_action_expert",
-        model=pi0_config.Pi0Config(pi05=True),
-        data=LeRobotUr10eVegetableDataConfig(repo_id="vegetable_stage1_50/train"),
-        pytorch_train_action_expert_only=True,
-        num_train_steps=2_000,
-        max_train_steps=4_000,
-    ),
-    TrainConfig(
-        name="pi05_ur10e_vegetable_all157_action_expert_rtc",
-        model=pi0_config.Pi0Config(
-            pi05=True,
-            rtc_training_max_delay=15,
-            rtc_training_zero_delay_prob=0.2,
-            action_loss_dim=7,
-        ),
-        data=LeRobotUr10eVegetableDataConfig(repo_id="vegetable_all157_h50/train"),
-        pytorch_train_action_expert_only=True,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=1_000,
-            peak_lr=2.5e-5,
-            decay_steps=20_000,
-            decay_lr=2.5e-6,
-        ),
-        num_train_steps=20_000,
-        max_train_steps=20_000,
-        save_interval=5_000,
-        keep_period=5_000,
-        policy_metadata={
-            "action_horizon": 50,
-            "execution_horizon": 20,
-            "rtc_lead_steps": 10,
-            "rtc_denoise_steps": 6,
-            "rtc_training_max_delay": 15,
-            "rtc_training_zero_delay_prob": 0.2,
-        },
-    ),
-    _UR10E_V3,
-    _UR10E_V3_LORA,
-    _UR10E_V3_LORA_FROM_BASE,
-    TrainConfig(
-        name="pi05_ur10e_yellow_block_slot1_action_expert",
-        model=pi0_config.Pi0Config(pi05=True, pytorch_image_augmentation=False),
-        data=_YELLOW_BLOCK_DATA,
-        pytorch_train_action_expert_only=True,
-        num_train_steps=6_000,
-        max_train_steps=6_000,
-        pytorch_save_steps=(3_000, 4_000, 5_000, 6_000),
-    ),
-    dataclasses.replace(
-        _UR10E_V3_LORA,
-        name="pi05_ur10e_yellow_block_slot1_vlm_lora",
-        model=dataclasses.replace(_UR10E_V3_LORA.model),
-        data=dataclasses.replace(_YELLOW_BLOCK_DATA, repo_id="ur10e_yellow_block_slot_20261210_all/train"),
-        ur10e_rtc_validation_interval=None,
-    ),
-    dataclasses.replace(
-        _UR10E_V3_LORA_FROM_BASE,
-        name="pi05_ur10e_yellow_block_slot1_vlm_lora_from_base",
-        model=dataclasses.replace(_UR10E_V3_LORA_FROM_BASE.model),
-        data=_YELLOW_BLOCK_DATA,
-        pytorch_save_best_on_validation=False,
-    ),
-    TrainConfig(
-        name="pi05_ur10e_yellow_block_slot1_rtc_52_12_12_action_expert",
-        model=dataclasses.replace(_UR10E_V3.model),
-        data=_YELLOW_BLOCK_RTC_DATA,
-        pytorch_train_action_expert_only=True,
-        num_train_steps=4_000,
-        max_train_steps=4_000,
-        pytorch_save_steps=_YELLOW_BLOCK_RTC_SAVE_STEPS,
-        ur10e_rtc_validation_interval=500,
-        policy_metadata=_UR10E_V3.policy_metadata,
-    ),
-    dataclasses.replace(
-        _UR10E_V3_LORA,
-        name="pi05_ur10e_yellow_block_slot1_rtc_52_12_12_vlm_lora",
-        model=dataclasses.replace(_UR10E_V3_LORA.model),
-        data=_YELLOW_BLOCK_RTC_DATA,
-    ),
-    dataclasses.replace(
-        _UR10E_V3_LORA_FROM_BASE,
-        name="pi05_ur10e_yellow_block_slot1_rtc_52_12_12_vlm_lora_from_base",
-        model=dataclasses.replace(_UR10E_V3_LORA_FROM_BASE.model),
-        data=_YELLOW_BLOCK_RTC_DATA,
-        pytorch_save_steps=_YELLOW_BLOCK_RTC_SAVE_STEPS,
-    ),
-    *[
-        dataclasses.replace(
-            _UR10E_V3_LORA_FROM_BASE,
-            name=f"pi05_ur10e_yellow_v3_{variant}",
-            model=dataclasses.replace(_UR10E_V3_LORA_FROM_BASE.model),
-            data=dataclasses.replace(_YELLOW_BLOCK_DATA, repo_id=f"yellow_v3_{variant}/train"),
-            lr_schedule=dataclasses.replace(_UR10E_V3_LORA_FROM_BASE.lr_schedule, decay_steps=11_000),
-            num_train_steps=11_000,
-            max_train_steps=11_000,
-            pytorch_save_steps=(5_000, 7_000, 9_000, 11_000),
-        )
-        for variant in ("sim", "mix")
-    ],
+    *vegetable.get_configs(),
+    *yellow_block.get_configs(),
     #
     # Inference Aloha configs.
     #
