@@ -78,6 +78,8 @@ MUJOCO_GL=egl XLA_PYTHON_CLIENT_PREALLOCATE=false OMP_NUM_THREADS=4 \
 
 ## UR10e 真机 RTC 推理（V2 默认 / 兼容 V1）
 
+只启动模型时使用[统一推理入口](../../README.md#统一推理与权重检查)。下方四窗格启动器限定青菜任务。使用 `--checkpoint` 指定新目录时重新识别权重，缺少 `metadata.pt` 时请同时指定 `--config`。两个启动器复用[会话管理](../ur10e_common/tmux.sh)和[执行客户端](manual_chunk_ur10e.py)。`--quit` 会请求机器人停止。
+
 从零启动时可用一个命令打开四窗格并启动相机、模型和 backend（默认启用 **V2 RTC** 并加载 `pi05_ur10e_vegetable_all157_action_expert_rtc` 的 `20000` 步权重，默认单轮最大执行 `900` 步 ≈ 30 s，可用 `--prompt` 覆盖推理提示词）：
 
 ```bash

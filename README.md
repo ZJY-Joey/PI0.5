@@ -46,6 +46,32 @@ python scripts/train_pytorch.py pi05_ur10e_yellow_block_slot1_rtc_52_12_12_vlm_l
 
 `list` 每行显示完整预设名、训练数据集和默认步数，无需模型或硬件。新增预设时修改 [configs/ur10e](src/openpi/training/configs/ur10e/) 中对应的构造函数，并更新[回归用例](src/openpi/training/ur10e_config_test.py)。
 
+## 统一推理与权重检查
+
+青菜和黄块都使用 [scripts/serve_policy.py](scripts/serve_policy.py)。将 `CKPT` 指向某一步或 `best` 的完整目录。只换同格式权重时，改这一处路径即可。先离线检查，不启动服务或连接机器人。
+
+```bash
+CKPT=/path/to/checkpoints/config/experiment/best
+python scripts/serve_policy.py --rtc --check-only policy:checkpoint --policy.dir "$CKPT"
+```
+
+输出依次列出训练名、RTC 模式、LoRA rank（0 表示稠密权重）、动作块长度和数据集。确认任务、训练版本及归一化来源后，再启动 WebSocket 模型服务。该命令本身不启动机械臂或相机。
+
+```bash
+python scripts/serve_policy.py --rtc --port 8765 policy:checkpoint --policy.dir "$CKPT"
+```
+
+| 输入 | 如何匹配 |
+| --- | --- |
+| `metadata.pt` | 读取保存的训练配置。缺少该文件时，在 `--policy.dir "$CKPT"` 后追加 `--policy.config 原训练名`。配置冲突或元数据无法安全读取时停止 |
+| `model.safetensors` | 按注册配置构建无权重的模型结构，核对参数名、形状、浮点类型与 LoRA。仅含适配器的文件无法直接替代完整检查点 |
+| `assets/<数据集>/train/norm_stats.json` | 校验权重自带的 7 维状态和动作统计。数值与结构校验无法证明文件确实来自该次训练 |
+| `--rtc` | 未做前缀训练的青菜 Stage 1 和黄块单槽动作专家使用 V1，其余主线 UR10e 预设使用 V2。可在 `policy:checkpoint` 前加 `--rtc-version v1` 显式选引导模式。省略 `--rtc` 则关闭 RTC |
+
+可在 `policy:checkpoint` 前加 `--ur10e-task vegetable` 或 `--ur10e-task yellow_block` 限定任务。两个 tmux 启动器复用此检查，切换时重新读取新目录，检查失败保留原模型窗格。它们会调用外部设备服务，仅查看参数时用 `--help`。旧式 `policy:checkpoint --policy.config NAME --policy.dir DIR` 命令继续可用。
+
+上述自动匹配限于主线登记的 13 个本地 UR10e PyTorch 预设。旧三阶段的 10 步导出走[原评估入口](examples/ur10e_basket/README.md#测试微调权重)，V4、V5、RECAP 和 full76 等使用[对应历史版本](#按版本复现实验)。文件头检查不读取完整张量内容，也不验证实际推理效果。
+
 ## 从 π₀.₅ 基座启动训练
 
 下面两个示例都需要可用的训练设备、已转换的[稠密 PyTorch 权重](#converting-jax-models-to-pytorch)和任务数据。将示例路径换成实际目录。`PI05_BASE` 下应有 `model.safetensors`。首次构造数据变换还需要可访问或已缓存的 PaliGemma 分词器。
