@@ -1,11 +1,11 @@
-"""Map the UR10e vegetable demonstration and deployment fields to OpenPI."""
+"""Two-camera adapter for both UR10e tasks. Keep historical vegetable class names for checkpoints."""
 
 import dataclasses
 
 import numpy as np
-from PIL import Image
 
 from openpi import transforms
+from openpi.shared.ur10e_cameras import rgb224
 
 PROMPT = "Place the vegetable in the basket."
 ACTION_DIM = 7
@@ -48,12 +48,7 @@ class VegetableInputs(transforms.DataTransformFn):
 def _letterbox_rgb224(image: np.ndarray) -> np.ndarray:
     if image.shape == (224, 224, 3):
         return image
-    rgb = Image.fromarray(image).convert("RGB")
-    scale = max(rgb.width / 224, rgb.height / 224)
-    width, height = int(rgb.width / scale), int(rgb.height / scale)
-    canvas = Image.new("RGB", (224, 224))
-    canvas.paste(rgb.resize((width, height), Image.Resampling.BILINEAR), ((224 - width) // 2, (224 - height) // 2))
-    return np.asarray(canvas)
+    return rgb224(image)
 
 
 class WeakPairedPhotometric(transforms.DataTransformFn):
