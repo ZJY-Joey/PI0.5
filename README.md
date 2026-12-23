@@ -1,3 +1,92 @@
+# PI0.5 · UR10e 青菜入篮与黄块入槽
+
+本仓库基于 OpenPI `215abfb2`，在 `devel/pi05-finetune` 主线上为 UR10e 增加双相机数据适配、π₀.₅ 动作专家微调、PyTorch VLM LoRA 和实时动作分块（RTC）。[上游 OpenPI 原文](#openpi)保留在下方，其中的 PyTorch 功能限制描述的是上游版本。
+
+## 从任务选入口
+
+| 任务 | 训练预设 | 数据与实验 | 仿真与回放 |
+| --- | --- | --- | --- |
+| 青菜入篮 | [vegetable](src/openpi/training/configs/ur10e/vegetable/) | [训练流程和分阶段实验](experiments/ur10e_vegetable/README.md) · [数据导出](examples/ur10e_vegetable/) | [篮筐场景](examples/ur10e_basket/README.md) |
+| 黄块入槽 | [yellow_block](src/openpi/training/configs/ur10e/yellow_block/) | 使用已准备好的 LeRobot 单槽或 V3 数据，分支差异见下文 | [插槽场景与工位回放](examples/ur10e_slot/README.md) |
+
+两类预设共用 [RTC 与 LoRA 构造函数](src/openpi/training/configs/ur10e/common.py)和[双相机输入变换](src/openpi/policies/ur10e_vegetable_policy.py)。[配置注册表](src/openpi/training/config.py)保留 `TrainConfig`、`get_config(name)` 和 `cli()`，供[归一化](scripts/compute_norm_stats.py)、[训练](scripts/train_pytorch.py)和[策略服务](scripts/serve_policy.py)按同一名称查询。[采集与遥操作](examples/ur10e_capture/README.md)还依赖外部驱动，离线训练无需连接机械臂。
+
+## 安装与检查
+
+在当前检出的仓库根目录使用 Python 3.11 和 uv。为本仓库新建独立的 `.venv`，使用复制模式，避免 Transformers 补丁影响共享缓存。锁文件固定了带 `lerobot.common` 的 LeRobot 提交 `0cf86487`。
+
+```bash
+export UV_PROJECT_ENVIRONMENT="$PWD/.venv"
+GIT_LFS_SKIP_SMUDGE=1 UV_LINK_MODE=copy uv sync --python 3.11 --locked
+source .venv/bin/activate
+python -c 'import transformers; assert transformers.__version__ == "4.53.2"'
+cp -R src/openpi/models_pytorch/transformers_replace/. .venv/lib/python3.11/site-packages/transformers/
+python -m pytest -q src/openpi/training/ur10e_config_test.py
+python scripts/train_pytorch.py pi05_ur10e_vegetable_v3_finetune_from_cbr --help
+python scripts/train_pytorch.py pi05_ur10e_yellow_block_slot1_rtc_52_12_12_vlm_lora_from_base --help
+```
+
+## 从 π₀.₅ 基座启动训练
+
+下面两个示例都需要可用的训练设备、已转换的[稠密 PyTorch 权重](#converting-jax-models-to-pytorch)和任务数据。将示例路径换成实际目录。`PI05_BASE` 下应有 `model.safetensors`。首次构造数据变换还需要可访问或已缓存的 PaliGemma 分词器。
+
+- 青菜 V3 使用 `vegetable_v21_h10/{train,val,test}`，[历史划分](experiments/ur10e_vegetable/README.md#v3-finetune-from-cbr)为 109 / 24 / 24 条轨迹。当前训练从逐帧数据取 50 步动作，旧三阶段 `lora_qv`、`full` 的 10 步采样流程见[历史实验](experiments/ur10e_vegetable/README.md#旧三阶段-lora--full)。
+- 黄块 RTC 使用 `ur10e_yellow_block_slot_20261210_rtc_52_12_12/{train,val,test}`，[归档划分](https://github.com/ZJY-Joey/PI0.5/blob/b6f4c984c833a2bfceaed46f36d6fc259e005404/examples/ur10e_capture/README.md#黄块第一槽-π05-微调-v2)为 52 / 12 / 12 条轨迹。
+
+每个划分都是独立的 LeRobot 数据集。训练从 `meta/tasks.jsonl` 按 `task_index` 读取指令，请核对导出后的任务文本。两个示例都需要 `val/meta/episodes.jsonl` 和 `val/meta/full_windows.json` 供[离线验证](src/openpi/training/ur10e_rtc_validation.py)读取。
+
+```bash
+export HF_LEROBOT_HOME=/path/to/lerobot
+export PI05_BASE=/path/to/pi05_base_torch
+cfg=pi05_ur10e_vegetable_v3_finetune_from_cbr
+# 训练黄块时改用下一行
+# cfg=pi05_ur10e_yellow_block_slot1_rtc_52_12_12_vlm_lora_from_base
+
+python scripts/compute_norm_stats.py --config-name "$cfg"
+python scripts/train_pytorch.py "$cfg" --exp-name run-01 \
+  --pytorch-weight-path "$PI05_BASE" --no-wandb-enabled
+```
+
+两个示例都用全部训练帧计算 q01/q99，统计量写入 `assets/<配置名>/<数据集>/train/norm_stats.json`。每 500 步和训练结束时验证，按最低 `val_loss_rtc` 选出 `best/`。用新的实验名区分运行，续训时保留原始权重路径和实验名，加 `--resume` 从 `checkpoints/<配置名>/<实验名>/` 的数字步数目录恢复。
+
+## 主线预设速查
+
+下表省略统一前缀 `pi05_ur10e_` 和数据集后缀 `/train`。全局 batch 默认 32，动作块长 50。启用训练时 RTC 的预设最大延迟为 15 步，零延迟概率为 0.2，损失使用 7 个动作维度。VLM LoRA 和动作专家联合训练，默认 rank 16、α 32、dropout 0.05。权重目录由 `--pytorch-weight-path` 显式指定。
+
+| 配置名后半段 | 数据集 | 默认步数 | 训练时 RTC | 验证间隔 |
+| --- | --- | ---: | --- | ---: |
+| `vegetable_stage1_action_expert` | `vegetable_stage1_50` | 2,000（上限 4,000） | 关 | — |
+| `vegetable_all157_action_expert_rtc` | `vegetable_all157_h50` | 20,000 | 开 | — |
+| `vegetable_v3_finetune_from_cbr` | `vegetable_v21_h10` | 6,000 | 开 | 500 |
+| `vegetable_v3_vlm_lora` | `vegetable_v21_h10` | 2,000 | 开 | 500 |
+| `vegetable_v3_vlm_lora_from_base` | `vegetable_v21_h10` | 4,000 | 开 | 500 |
+| `yellow_block_slot1_action_expert` | `ur10e_yellow_block_slot_20261210` | 6,000 | 关 | — |
+| `yellow_block_slot1_vlm_lora` | `ur10e_yellow_block_slot_20261210_all` | 2,000 | 开 | — |
+| `yellow_block_slot1_vlm_lora_from_base` | `ur10e_yellow_block_slot_20261210` | 4,000 | 开 | 500 |
+| `yellow_block_slot1_rtc_52_12_12_action_expert` | `ur10e_yellow_block_slot_20261210_rtc_52_12_12` | 4,000 | 开 | 500 |
+| `yellow_block_slot1_rtc_52_12_12_vlm_lora` | `ur10e_yellow_block_slot_20261210_rtc_52_12_12` | 2,000 | 开 | 500 |
+| `yellow_block_slot1_rtc_52_12_12_vlm_lora_from_base` | `ur10e_yellow_block_slot_20261210_rtc_52_12_12` | 4,000 | 开 | 500 |
+| `yellow_v3_sim` | `yellow_v3_sim` | 11,000 | 开 | 500 |
+| `yellow_v3_mix` | `yellow_v3_mix` | 11,000 | 开 | 500 |
+
+复现两阶段训练时，`*_vlm_lora` 接续动作专家的稠密权重，`*_vlm_lora_from_base` 直接从基座训练。单槽 `yellow_block_slot1_vlm_lora_from_base` 保留历史字段 `pytorch_save_best_on_validation=False`。当前主线训练脚本只根据验证间隔和指标改善决定是否更新 `best/`，没有读取这个字段。
+
+## 按版本复现实验
+
+下面的计数对应固定提交。三个分支按名称去重共有 22 个 UR10e 预设。
+
+| 分支 | 快照 | UR10e 预设 | 适用范围 |
+| --- | --- | ---: | --- |
+| `devel/pi05-finetune` | `5c97bff` | 13 | 主线青菜 5 个、黄块 8 个 |
+| `devel/recap` | `b6f4c98` | 22 | [真机 RECAP](https://github.com/ZJY-Joey/PI0.5/blob/b6f4c984c833a2bfceaed46f36d6fc259e005404/examples/ur10e_recap/REAL.md)与[黄块混训](https://github.com/ZJY-Joey/PI0.5/blob/b6f4c984c833a2bfceaed46f36d6fc259e005404/src/openpi/training/yellow_v3.py)归档 |
+| `devel/sim_HGDAgger_recap` | `90483e8` | 21 | [仿真 DAgger 与 RECAP 失败实验归档](https://github.com/ZJY-Joey/PI0.5/blob/90483e8ddc63c2bc9a6603beb5cac4938cf5a1c3/experiments/yellow_v5/README.md) |
+
+- **V3 Mix 同名，采样和损失不同。** 主线 `pi05_ur10e_yellow_v3_mix` 走[通用加载器](src/openpi/training/data_loader.py)，打乱样本后对损失取均值。两个实验分支走 `yellow_v3.make_loader` 和 `weighted_rtc`，全局 batch 32 中有 8 个真机窗口，真机域损失权重为 25%。主线没有这项配额。
+- **V2 的名称无法区分数据版本。** 本地 RECAP 快照 `f2a71b1` 比表中的真机分支多 3 个 `rtc_full76` 兼容预设。另存的 V2 训练记录中，`full76` 和 `full200` 都使用 `pi05_ur10e_yellow_block_slot1_rtc_full76_vlm_lora_from_base`。前者为 76 条轨迹、5,000 步，后者新增 124 条，共 200 条、6,000 步。复现时按各自的 `config.json`、`inputs.json`、训练脚本和补丁核对。
+- 保存提交号、未提交补丁、父权重、完整启动参数、数据划分、归一化文件哈希、采样规则和训练步数。复查 V5 时还要核对训练入口要求的父权重类型，即使注册字段相同，启动检查也可能不同。
+
+---
+
 # openpi
 
 openpi holds open-source models and packages for robotics, published by the [Physical Intelligence team](https://www.physicalintelligence.company/).
