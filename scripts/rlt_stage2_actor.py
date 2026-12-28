@@ -4,6 +4,7 @@
 import argparse
 from contextlib import ExitStack
 from importlib import import_module
+import logging
 from pathlib import Path
 import sys
 
@@ -44,9 +45,9 @@ def rollout():
 
 
 def serve():
-    from train_rlt_stage2_learner import add_training_args
-    from train_rlt_stage2_learner import settings
-    from train_rlt_stage2_learner import start
+    from rlt_stage2_learner import add_training_args
+    from rlt_stage2_learner import settings
+    from rlt_stage2_learner import start
 
     from openpi.rlt.stage2.buffer import TransitionJournal
     from openpi.rlt.stage2.policy_wrapper import RLTStage2Policy
@@ -61,6 +62,9 @@ def serve():
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--mode", choices=("episode_barrier", "serve", "vla_only"), default="episode_barrier")
     p.add_argument("--async-learner", action="store_true")
+    p.add_argument("--viz-port", type=int)
+    p.add_argument("--viz-host", default="127.0.0.1")
+    p.add_argument("--viz-log", type=Path)
     args = p.parse_args()
     train = args.mode == "episode_barrier" and not args.actor_weights
     if (args.rtc and train) or (args.resume and (not train or args.async_learner)):
@@ -69,7 +73,25 @@ def serve():
     runtime = FrozenVLAStage2Runtime(args.rlt_dir, args.vla_dir, c, args.device)
     if runtime.identity != identity:
         raise ValueError("Stage 1 contract changed")
-    learner = start(args, c, identity) if train and not args.async_learner else None
+    monitor = None
+    if args.viz_port is not None or args.viz_log:
+        try:
+            from openpi.rlt.stage2.viz_server import Monitor
+            from openpi.rlt.stage2.viz_server import VizServer
+            from openpi.rlt.stage2.viz_server import rollback_args
+
+            server = VizServer(
+                args.viz_host,
+                args.viz_port if args.viz_port is not None else 8090,
+                args.viz_log or args.run_dir / "viz_telemetry.jsonl",
+            )
+            monitor = Monitor(server, runtime, c, args.run_dir, rollback_args(args), weights=args.actor_weights)
+            server.start()
+            print(f"Dashboard http://{server.host}:{server.port}/  {server.log}", flush=True)
+        except Exception:
+            monitor = None
+            logging.exception("Dashboard unavailable, continuing without telemetry")
+    learner = start(args, c, identity, monitor=monitor) if train and not args.async_learner else None
     journal = TransitionJournal(args.run_dir, identity) if train else None
     path = args.actor_weights or args.run_dir / "actor_latest.pt"
     policy = RLTStage2Policy(
@@ -80,6 +102,7 @@ def serve():
         journal=journal,
         auto=True,
         exploration=train and c.exploration_std > 0,
+        monitor=monitor,
     )
     if args.actor_weights:
         if not policy.reload(trusted_checkpoint=True):
@@ -91,6 +114,8 @@ def serve():
     try:
         WebsocketPolicyServer(policy, host=args.host, port=args.port, metadata=policy.metadata).serve_forever()
     finally:
+        if monitor:
+            monitor.server.close()
         if learner is not None:
             learner.checkpoint()
 

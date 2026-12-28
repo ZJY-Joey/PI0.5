@@ -123,7 +123,7 @@
    - **本仓推荐架构（双模式统一接口）**：
      - **核心解耦**：将 `RLTStage2Policy`（推理/Actor 侧，可嵌入现有 `WebsocketPolicyServer`）与 `TD3BCLearner`（训练/Learner 侧）通过**原子文件快照（`actor_latest.pt.tmp → os.replace → actor_latest.pt`）+ 增量 Transition Journal（`transitions.jsonl` + `.npz` 分片）**解耦。
      - **模式 1（明日真机首选 — 单机 Episode-Barrier / 后台线程异步）**：Actor 推理与真机控制在主循环执行，回合结束（或机械臂复位等待人工按 Enter 的 3–5 秒空档）由后台 Learner 线程完成本轮 `N_new * UTD` 更新并热替换 Actor 权重；显存上 VLA (7.5 GiB) + Encoder (0.4 GiB) + Actor/Critic (< 0.05 GiB) 总计仅 **~9.5 GiB**，单张 RTX 3090 (24 GB) 绰绰有余！
-     - **模式 2（独立双进程异步）**：支持分别起 `scripts/train_rlt_stage2_learner.py` 和 `scripts/run_rlt_stage2_actor.py`，通过共享磁盘目录（journal + 原子快照）零阻塞通信，方便后期把 Learner 挪到另一张卡或另一台机。
+     - **模式 2（独立双进程异步）**：支持分别起 `scripts/rlt_stage2_learner.py` 和 `scripts/rlt_stage2_actor.py`，通过共享磁盘目录（journal + 原子快照）零阻塞通信，方便后期把 Learner 挪到另一张卡或另一台机。
 
 ---
 
@@ -257,9 +257,9 @@
 | `src/openpi/rlt/stage2/env_interface.py` | 抽象 `ChunkEnv`、`RewardProvider`（`KeyboardRewardProvider`、`CallbackRewardProvider`、可选 `ValueModelRewardHook` 扩展点）、`InterventionSource`（GELLO/键盘接管接口，支持 `a_tilde ← a_human`）、`MockUR10eChunkEnv`（纯 CPU 闭环测试环境） | 对齐 `yknxh/rollout` + `Control-derek` |
 | `src/openpi/rlt/stage2/policy_wrapper.py` | `RLTStage2Policy(BasePolicy)`：兼容本仓 `WebsocketPolicyServer`，接收现有客户端原样 `obs` 字典，返回 `(50, 7)` 动作块（前 $C$ 步经 Actor 细化，后 $50-C$ 步平滑衔接 VLA 参考块以便无缝兼容现有客户端 `np.shape(actions) == (50, 7)` 断言！），支持热重载 `actor_latest.pt` 与 `vla_only` / `rlt_actor` 实时切换 | 无缝对接 `serve_policy.py` & `manual_chunk_ur10e.py` |
 | `src/openpi/rlt/stage2/demo_prefill.py` | 将 220 条纯真机示范数据（`teleop1222` + `teleop1223`）经 `RLTokenEncoder` 编码为 `ChunkTransition` 并写入 `demo_buffer.npz`（离线或缓存加载，100% 正样本终局 `+1.0`，开局即可启用 50/50 RLPD 采样） | 复用 Stage 1 预计算特征或 LeRobot Parquet |
-| `scripts/train_rlt_stage2_learner.py` | 独立 Learner CLI：加载 `demo_buffer`、监听 journal 新数据、按 UTD=5 执行 TD3+BC 更新、导出 `actor_latest.pt` 与周期/SIGINT 原子 checkpoint | 独立进程 / 单机后台复用 |
-| `scripts/run_rlt_stage2_actor.py` | 真机 Actor + WebSocket Policy Server / Rollout Runner CLI：校验 Stage 1 契约、启动服务或闭环采样、绑定键盘打标/关键阶段切换/人工接管/急停安全落盘、可选内嵌 Episode-Barrier Learner | 明日真机主入口 |
-| `scripts/verify_rlt_stage2_mock.py` | 阶段二全离线 Mock UR10e 闭环验收脚本（零真机、零 GPU 硬依赖、CPU 1 分钟内完成全部 8 项验收门禁并输出结构化 JSON 报告） | 阶段二编码验收门禁 |
+| `scripts/rlt_stage2_learner.py` | 独立 Learner CLI：加载 `demo_buffer`、监听 journal 新数据、按 UTD=5 执行 TD3+BC 更新、导出 `actor_latest.pt` 与周期/SIGINT 原子 checkpoint | 独立进程 / 单机后台复用 |
+| `scripts/rlt_stage2_actor.py` | 真机 Actor + WebSocket Policy Server / Rollout Runner CLI：校验 Stage 1 契约、启动服务或闭环采样、绑定键盘打标/关键阶段切换/人工接管/急停安全落盘、可选内嵌 Episode-Barrier Learner | 明日真机主入口 |
+| `scripts/rlt_stage2_verify_mock.py` | 阶段二全离线 Mock UR10e 闭环验收脚本（零真机、零 GPU 硬依赖、CPU 1 分钟内完成全部 8 项验收门禁并输出结构化 JSON 报告） | 阶段二编码验收门禁 |
 
 > **极关键的客户端兼容性设计**：
 > 本仓现有真机客户端 `manual_chunk_ur10e.py:1625` 严格断言服务端返回 `np.shape(actions) == (50, 7)`！
@@ -297,7 +297,7 @@
    - 运行 `python -m openpi.rlt.stage2.demo_prefill --rlt-dir "$RLT_DIR" --vla-dir "$VLA_DIR" --dataset-root "$DATA_220" --out "$RUN_DIR/demo_buffer.npz"`。
    - 自动校验 `contract.json` 全部 SHA-256 与坍缩门禁，将 220 条纯真机示范按 `stride=2` 编码为 `ChunkTransition`（终端 `+1.0`），生成约 ~35,000–50,000 条示范 transition（FP16 存 `z_rl` 仅占 ~180–250 MiB，远不碰 `/` 盘红线，统一写入 `/media/zjy/RTL9210C/rlt_stage2_runs/<run_name>/`）。
 2. **Step 1｜启动 Stage 2 策略与训练闭环（单卡 RTX 3090，显存 ~9.5 GiB）**：
-   - 启动 `scripts/run_rlt_stage2_actor.py --rlt-dir "$RLT_DIR" --vla-dir "$VLA_DIR" --demo-buffer "$RUN_DIR/demo_buffer.npz" --run-dir "$RUN_DIR" --port 8765 --mode episode_barrier`（或加 `--async-learner` 配合独立 `scripts/train_rlt_stage2_learner.py`）。
+   - 启动 `scripts/rlt_stage2_actor.py --rlt-dir "$RLT_DIR" --vla-dir "$VLA_DIR" --demo-buffer "$RUN_DIR/demo_buffer.npz" --run-dir "$RUN_DIR" --port 8765 --mode episode_barrier`（或加 `--async-learner` 配合独立 `scripts/rlt_stage2_learner.py`）。
    - 启动时自动完成 3 项冷启动断言：① VLA + Encoder 零梯度校验；② Actor 第 0 步残差严格为 0 校验；③ 真机安全护栏参数打印确认。
 3. **Step 2｜纯 VLA Warmup 校准（5–10 回合，约 5 分钟）**：
    - 系统默认先进入 `WARMUP` 模式（强制 `vla_only`，收集在线成功/失败分布以校准 Critic 对真实失败状态的 Q 估计，弥补 Demo Pool 全是正样本的偏差）。
@@ -318,7 +318,7 @@
 
 ## 五、阶段二离线验收门禁（无需真机、纯 CPU/Mock 闭环）
 
-阶段二代码合入本地工作树后、推送远端前，必须运行 `scripts/verify_rlt_stage2_mock.py` 并全部通过以下 **8 项硬门禁**（退出码 `0`）：
+阶段二代码合入本地工作树后、推送远端前，必须运行 `scripts/rlt_stage2_verify_mock.py` 并全部通过以下 **8 项硬门禁**（退出码 `0`）：
 
 | 编号 | 验收项 | 精确通过标准 |
 |---:|---|---|

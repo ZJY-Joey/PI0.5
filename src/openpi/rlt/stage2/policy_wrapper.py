@@ -2,6 +2,7 @@
 
 import copy
 from dataclasses import asdict
+import logging
 import os
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from openpi.rlt.stage2.buffer import EpisodeTransitionBuilder
 from openpi.rlt.stage2.buffer import Observation
 from openpi.rlt.stage2.config import Stage2Config
 from openpi.rlt.stage2.networks import Stage2Actor
+from openpi.rlt.stage2.safety import SafetyAbortError
 from openpi.rlt.stage2.safety import UR10eSafetyGuard
 
 DEFAULT = Stage2Config()
@@ -30,8 +32,10 @@ class RLTStage2Policy(BasePolicy):
         learner=None,
         auto=False,
         exploration=False,
+        monitor=None,
     ):
         self.runtime, self.c = runtime, c
+        self.monitor = monitor
         self.device = runtime.device
         # Loading an inference copy must not advance the learner's restored CPU RNG.
         with torch.random.fork_rng(devices=[]):
@@ -119,6 +123,12 @@ class RLTStage2Policy(BasePolicy):
         obs.append(self.runtime.extract_token_and_ref_actions(packet["final"]))
         rows = EpisodeTransitionBuilder(self.c).build(obs, actions, sources, packet["success"])
         self.journal.append(rows)
+        if self.monitor:
+            try:
+                mixed = any(b.get("update_step", self.step) != self.step for b in packet["blocks"])
+                self.monitor.episode(self.step, packet["success"], "human" in sources, mixed=mixed)
+            except Exception:
+                logging.exception("Skipping episode telemetry")
         if rows and self.learner is not None:
             self.learner.sync()
         return {"transitions": len(rows)}
@@ -150,13 +160,21 @@ class RLTStage2Policy(BasePolicy):
             # Fade the boundary correction into the unused VLA tail.
             proposal[stop:] += np.linspace(1, 0, len(ref) - stop)[:, None] * (proposal[stop - 1] - ref[stop - 1])
         phys = self.runtime.unnormalize_actions
-        actions, reason = self.guard.enforce(
-            phys(proposal),
-            obs["state"],
-            phys(ref),
-            residual=proposal - ref if self.c.actor_mode == "zero_init_residual" else None,
-            limit=self.c.residual_limit,
-        )
+        raw, baseline = phys(proposal), phys(ref)
+        try:
+            actions, reason = self.guard.enforce(
+                raw,
+                obs["state"],
+                baseline,
+                residual=proposal - ref if self.c.actor_mode == "zero_init_residual" else None,
+                limit=self.c.residual_limit,
+            )
+        except SafetyAbortError as exc:
+            if self.monitor:
+                self._observe(obs, info, start, baseline, raw, None, str(exc))
+            raise
+        if self.monitor:
+            self._observe(obs, info, start, baseline, raw, actions, reason)
         result = {
             "actions": actions,
             "fallback": reason,
@@ -168,6 +186,12 @@ class RLTStage2Policy(BasePolicy):
                 raise ValueError("training requires stop-and-go and a journal")
             result["decision"] = asdict(info)
         return result
+
+    def _observe(self, *args):
+        try:
+            self.monitor.observe(self.step, *args)
+        except Exception:
+            logging.exception("Skipping prediction telemetry")
 
     def infer(self, obs):
         if "checkpoint" in obs and self.journal is not None:

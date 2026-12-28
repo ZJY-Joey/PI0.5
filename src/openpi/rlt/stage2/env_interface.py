@@ -183,7 +183,13 @@ def collect_episode(
             step += count
             if critical:
                 blocks.append(
-                    {"decision": result["decision"], "source": source, "executed": executed, "intermediate": frames}
+                    {
+                        "decision": result["decision"],
+                        "source": source,
+                        "executed": executed,
+                        "intermediate": frames,
+                        "update_step": result.get("step"),
+                    }
                 )
     except KeyboardInterrupt:
         env.stop_servo()

@@ -54,10 +54,14 @@ def settings(args):
     return c, identity
 
 
-def start(args, c, identity):
+def start(args, c, identity, *, monitor=None):
     if not args.resume and (args.run_dir / "checkpoints/latest.pt").exists():
         raise FileExistsError("use --resume or a fresh run directory")
     learner = TD3BCLearner(c, device=args.device, run_dir=args.run_dir, identity=identity, demo_buffer=args.demo_buffer)
+    learner.monitor = monitor
+    learner.viz_export = monitor is not None or getattr(args, "viz_export", False)
+    if learner.viz_export and not args.resume:
+        learner.archive_version()
     if args.resume:
         learner.resume(args.resume)
     try:
@@ -71,6 +75,9 @@ def start(args, c, identity):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     add_training_args(p)
+    p.add_argument(
+        "--viz-export", action="store_true", help="Archive version metrics for the asynchronous actor dashboard"
+    )
     args = p.parse_args()
     learner = start(args, *settings(args))
     try:

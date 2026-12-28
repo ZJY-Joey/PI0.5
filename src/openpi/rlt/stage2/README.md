@@ -8,8 +8,33 @@
 
 ```bash
 export PYTHONPATH="$PWD:$PWD/src:$PWD/packages/openpi-client/src:${PYTHONPATH:-}"
-CUDA_VISIBLE_DEVICES="" python scripts/verify_rlt_stage2_mock.py
+CUDA_VISIBLE_DEVICES="" python scripts/rlt_stage2_verify_mock.py
 ```
+
+用 `CUDA_VISIBLE_DEVICES="" pytest -q tests/test_rlt_stage2*.py` 运行上述八项门禁和看板集成测试。脚本现统一为 `scripts/rlt_stage2_actor.py`、`scripts/rlt_stage2_learner.py` 和 `scripts/rlt_stage2_verify_mock.py`。旧命令中的 `run_rlt_stage2_actor.py`、`train_rlt_stage2_learner.py`、`verify_rlt_stage2_mock.py` 需对应替换。
+
+## 看板与回放
+
+仓库根目录运行下列命令即可离线演示。只需 Python 3.11、NumPy、PyYAML、websockets ≥ 14。移除 `--open` 可手动访问 `http://127.0.0.1:8090/`。模拟数据覆盖 20 个回合和 5 个版本，复制命令按钮在模拟模式禁用。可加 `--save demo.jsonl` 写入新文件。
+
+```bash
+python scripts/rlt_stage2_viz_replay.py --demo --open
+```
+
+完成下文的上机准备与预填后，用以下命令替代第二步。第三步仍由采集端独立执行。看板默认关闭，端口冲突时记录错误并继续训练。双进程时 Actor 加 `--async-learner --viz-port 8090`，独立 Learner 加 `--viz-export`，训练指标随共享盘权重在 Actor 切换版本时到达。
+
+```bash
+python scripts/rlt_stage2_actor.py --rlt-dir "$RLT_DIR" --vla-dir "$VLA_DIR" --run-dir "$RUN_DIR" --demo-buffer "$RUN_DIR/demo_buffer.npz" --viz-port 8090
+# 在另一个端口读取启动回放时已有的日志，运行中的训练也可复盘
+python scripts/rlt_stage2_viz_replay.py "$RUN_DIR/viz_telemetry.jsonl" --port 8091 --open
+```
+
+- 服务只读，无鉴权。默认 `--viz-host 127.0.0.1`，建议走可信端口转发。可用 `--viz-log` 指定同一运行专用的 JSONL。只回放可信日志，复制命令后核实路径，停止旧服务再加载所选策略。页面不会发出机器人控制请求。
+- 左键旋转、右键平移、滚轮缩放，右下局部窗显示同视角轨迹细节。倍率只放大箭头。当前连杆优先用观测 `joints` 或 `joint_positions`（6 轴弧度）和 [UR 官方 DH 表](https://www.universal-robots.com/articles/ur/application-installation/dh-parameters-for-calculations-of-kinematics-and-dynamics/)。默认采集端提供法兰 XYZ、旋转向量和夹爪，故显示近似 EEF Visual IK。未配置工作区时显示示意边界。预测姿态和视觉逆解仅供观察。
+- 每个 `step` 对应一次策略推理，尾迹连接实测块边界，未来 C 步为物理空间的 VLA、原始提议、护栏后指令。接管、取消和中止时预测不代表实际执行。红色提示显示全 H 检查的峰值步长和转角，回退显示 VLA，中止显示保持。Guard Clip % 按版本统计触发回退或中止的推理占比。原始控制与安全检查保持独立。
+- 版本按更新步标识，`update` 对应生成该版的梯度更新。双 Q 误差为各头均方差，BC 为未加权锚点误差，仅在更新 Actor 时记入。位移和姿态为护栏后相对 VLA 的逐点范数均值。每个 `episode` 取人工提交的回合标签，接管和混合版本回合仅展示，不计自主成功率。按自主成功率、平均 Q 从高到低，再按护栏率、Critic 均方差的标准差从低到高推荐可加载版本。样本少时请先核实回合数并独立评估。
+- 首个可记录、非接管的块固定为探针，`--critical-only` 可用 c 选取难例起点。仅保存 token、归一化状态、参考动作和实测状态到 `viz_weights/probe.npz`。各版 `viz_weights/actor_*.pt` 保存 Actor、Critic 和本段指标，随版本增长，需预留磁盘。回合边界保存快照，后台 CPU 无噪声前向，`probe_diff` 比较原始残差和原始 Actor 动作的平均 Q，基线与自身比较。点击表格行查看当前版和上一版，紫虚线为上版。
+- 控制端只入队。后台聚合并落盘，队列满时丢弃最老事件。实时重连补最近 4096 条普通事件及各版探针和全程汇总，慢客户端也可能缺帧。回放整份 JSONL 加载到内存，末尾未写完的行跳过，`leaderboard` 从原始事件重建。页面资源均内嵌，无 CDN。
 
 ## 上机准备
 
@@ -30,13 +55,13 @@ python -m openpi.rlt.stage2.demo_prefill --rlt-dir "$RLT_DIR" --vla-dir "$VLA_DI
 2. 模型端启动服务，默认每个回合结束后更新，首轮只跑冻结 VLA。
 
 ```bash
-python scripts/run_rlt_stage2_actor.py --rlt-dir "$RLT_DIR" --vla-dir "$VLA_DIR" --run-dir "$RUN_DIR" --demo-buffer "$RUN_DIR/demo_buffer.npz" --mode episode_barrier --port 8765
+python scripts/rlt_stage2_actor.py --rlt-dir "$RLT_DIR" --vla-dir "$VLA_DIR" --run-dir "$RUN_DIR" --demo-buffer "$RUN_DIR/demo_buffer.npz" --mode episode_barrier --port 8765
 ```
 
 3. 采集端确认目标 IP 和工作区后运行。将 `ROBOT_IP` 设为已核实的控制器地址，六个边界变量以米为单位，限定基座坐标系下的工具 TCP。
 
 ```bash
-python scripts/run_rlt_stage2_actor.py rollout --port 8765 --robot-ip "$ROBOT_IP" --workspace "$XMIN" "$XMAX" "$YMIN" "$YMAX" "$ZMIN" "$ZMAX" --execute
+python scripts/rlt_stage2_actor.py rollout --port 8765 --robot-ip "$ROBOT_IP" --workspace "$XMIN" "$XMAX" "$YMIN" "$YMAX" "$ZMIN" "$ZMAX" --execute
 ```
 
 | 按键 | 作用 |
@@ -59,11 +84,11 @@ python scripts/run_rlt_stage2_actor.py rollout --port 8765 --robot-ip "$ROBOT_IP
 
 ```bash
 # 续训，保留原配置参数
-python scripts/run_rlt_stage2_actor.py --rlt-dir "$RLT_DIR" --vla-dir "$VLA_DIR" --run-dir "$RUN_DIR" --demo-buffer "$RUN_DIR/demo_buffer.npz" --resume "$RUN_DIR/checkpoints/latest.pt"
+python scripts/rlt_stage2_actor.py --rlt-dir "$RLT_DIR" --vla-dir "$VLA_DIR" --run-dir "$RUN_DIR" --demo-buffer "$RUN_DIR/demo_buffer.npz" --resume "$RUN_DIR/checkpoints/latest.pt"
 # 固定历史策略做纯推理，选择实际存在的文件，不写回放或更新
-python scripts/run_rlt_stage2_actor.py --rlt-dir "$RLT_DIR" --vla-dir "$VLA_DIR" --run-dir "$RUN_DIR" --mode serve --actor-weights "$RUN_DIR/checkpoints/ckpt_ep000020.pt"
+python scripts/rlt_stage2_actor.py --rlt-dir "$RLT_DIR" --vla-dir "$VLA_DIR" --run-dir "$RUN_DIR" --mode serve --actor-weights "$RUN_DIR/checkpoints/ckpt_ep000020.pt"
 # 双进程时先启动以下 Learner，第二步服务命令另加 --async-learner，续训参数只给 Learner
-python scripts/train_rlt_stage2_learner.py --rlt-dir "$RLT_DIR" --run-dir "$RUN_DIR" --demo-buffer "$RUN_DIR/demo_buffer.npz"
+python scripts/rlt_stage2_learner.py --rlt-dir "$RLT_DIR" --run-dir "$RUN_DIR" --demo-buffer "$RUN_DIR/demo_buffer.npz"
 ```
 
 切换回纯 VLA 推理可用 `--mode vla_only`。真机频率、设备互通、真实权重耗时和策略成功率均需现场验证。

@@ -16,6 +16,7 @@ import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
+import urllib.request
 
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 os.environ["HIP_VISIBLE_DEVICES"] = ""
@@ -23,10 +24,10 @@ os.environ["NO_PROXY"] = "127.0.0.1,localhost"
 
 import numpy as np
 from openpi_client.websocket_client_policy import WebsocketClientPolicy
+from rlt_stage2_learner import add_training_args
+from rlt_stage2_learner import start
 import torch
 from torch import nn
-from train_rlt_stage2_learner import add_training_args
-from train_rlt_stage2_learner import start
 
 from openpi.rlt import config as stage1
 from openpi.rlt import stage2_contract
@@ -485,12 +486,13 @@ def websocket(policy):
         while True:
             if task.done() or time.monotonic() >= deadline:
                 raise RuntimeError("server did not start")
-            with socket.socket() as probe:
-                try:
-                    probe.bind((host, port))
-                except OSError:
-                    break
-            time.sleep(0.01)
+            # A readiness probe must not compete with the server for its port.
+            try:
+                with urllib.request.urlopen(f"http://{host}:{port}/healthz", timeout=1) as response:
+                    if response.status == 200:
+                        break
+            except OSError:
+                time.sleep(0.01)
         client = WebsocketClientPolicy(host, port)
         try:
             yield client

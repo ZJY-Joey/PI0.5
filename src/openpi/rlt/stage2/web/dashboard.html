@@ -1,0 +1,1312 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>RLT · UR10e 轨迹与选模</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #eef2f6;
+      color: #172839;
+      font:
+        13px/1.45 system-ui,
+        sans-serif;
+      font-variant-numeric: tabular-nums;
+    }
+    header,
+    section,
+    .tile {
+      background: #fff;
+      border: 1px solid #dae1e9;
+      border-radius: 13px;
+    }
+    header,
+    .row,
+    .bar,
+    .legend,
+    .stats,
+    nav {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    header {
+      border-radius: 0;
+      padding: 13px max(2vw, 16px);
+      gap: 16px;
+    }
+    .logo {
+      background: #193347;
+      color: #75f2cc;
+      border-radius: 10px;
+      padding: 6px;
+      width: 39px;
+      height: 39px;
+    }
+    h1,
+    h2,
+    h3,
+    p {
+      margin: 0;
+    }
+    h1 {
+      font-size: 18px;
+      letter-spacing: -0.4px;
+    }
+    h2 {
+      font-size: 15px;
+    }
+    h3 {
+      font-size: 13px;
+    }
+    small,
+    .muted {
+      color: #687d90;
+      font-size: 12px;
+    }
+    .grow {
+      flex: 1;
+    }
+    .pill {
+      padding: 5px 9px;
+      border-radius: 6px;
+      font-size: 12px;
+      background: #e4f7f2;
+      color: #06765f;
+    }
+    #net:before {
+      content: "●";
+      margin-right: 7px;
+    }
+    .stats {
+      gap: 24px;
+    }
+    .stats b {
+      display: block;
+      font:
+        600 16px ui-monospace,
+        monospace;
+    }
+    button,
+    select,
+    input {
+      font: inherit;
+      cursor: pointer;
+      accent-color: #119f82;
+    }
+    button,
+    select {
+      color: inherit;
+      background: white;
+      border: 1px solid #d5dfe6;
+      border-radius: 6px;
+      padding: 5px 10px;
+      white-space: nowrap;
+    }
+    button:hover,
+    select:hover {
+      border-color: #2eb99a;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+    button.primary {
+      color: #fff;
+      background: #08785f;
+      border-color: #08785f;
+    }
+    main {
+      max-width: 1980px;
+      margin: auto;
+      padding: 16px 2vw;
+      display: grid;
+      gap: 14px;
+    }
+    .upper,
+    .lower {
+      display: grid;
+      gap: 14px;
+      grid-template-columns: minmax(0, 1.14fr) minmax(0, 1fr);
+    }
+    section {
+      min-width: 0;
+      overflow: hidden;
+    }
+    .bar {
+      padding: 13px 16px;
+      flex-wrap: wrap;
+    }
+    .scene {
+      background: #102232;
+      color: #ecf6ff;
+      border-color: #102232;
+      display: flex;
+      flex-direction: column;
+    }
+    .scene button,
+    .scene select {
+      color: #d8e7f1;
+      background: #1e3445;
+      border-color: #354a5c;
+      padding: 4px 9px;
+    }
+    .scene button:hover,
+    .scene button.on {
+      background: #d1eee9;
+      color: #173f40;
+    }
+    .scene small {
+      color: #98b2c9;
+    }
+    .scene .bar {
+      padding-bottom: 8px;
+    }
+    #view {
+      width: 100%;
+      height: 100%;
+      position: absolute;
+      cursor: grab;
+      touch-action: none;
+    }
+    #view:active {
+      cursor: grabbing;
+    }
+    .viewport {
+      flex: 1;
+      position: relative;
+      min-height: 340px;
+      background: radial-gradient(ellipse at 47% 55%, #203f55, #102232 71%);
+    }
+    .overlay {
+      position: absolute;
+      left: 16px;
+      top: 9px;
+      pointer-events: none;
+      color: #a1bbce;
+      font: 12px monospace;
+    }
+    #guard {
+      padding: 5px 8px;
+      border-radius: 5px;
+      background: #113f3b;
+      color: #7de3bb;
+    }
+    #guard.hot {
+      background: #802f3b;
+      color: white;
+    }
+    .legend {
+      padding: 0 16px 9px;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    label {
+      display: flex;
+      gap: 5px;
+      align-items: center;
+      cursor: pointer;
+    }
+    input {
+      margin: 0;
+    }
+    label input {
+      accent-color: currentColor;
+    }
+    .metrics {
+      display: flex;
+      gap: 18px;
+      align-items: center;
+      padding: 12px 16px;
+      border-top: 1px solid #2d4250;
+      flex-wrap: wrap;
+    }
+    #deltas {
+      flex: 1;
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    #deltas b {
+      display: block;
+      font: 15px monospace;
+      margin-top: 4px;
+    }
+    #grips {
+      flex: 1;
+      min-width: 165px;
+    }
+    #grips div {
+      display: grid;
+      grid-template-columns: 34px auto 38px;
+      gap: 7px;
+      align-items: center;
+      font: 11px/1.65 monospace;
+    }
+    .track {
+      height: 5px;
+      border-radius: 4px;
+      background: #304758;
+    }
+    .track i {
+      display: block;
+      height: 100%;
+      border-radius: 4px;
+      background: currentColor;
+    }
+    .charts {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      grid-template-rows: repeat(3, 1fr);
+      gap: 10px;
+      min-width: 0;
+    }
+    .tile {
+      padding: 12px 13px 6px;
+      min-width: 0;
+      position: relative;
+    }
+    .tile canvas {
+      display: block;
+      width: 100%;
+      height: clamp(106px, 8.6vw, 175px);
+    }
+    .keys {
+      display: flex;
+      gap: 9px;
+      flex-wrap: wrap;
+      font-size: 11px;
+      margin-top: 4px;
+    }
+    .keys span:before {
+      content: "";
+      display: inline-block;
+      width: 9px;
+      border-top: 2px solid;
+      vertical-align: middle;
+      margin-right: 4px;
+    }
+    #tip {
+      position: fixed;
+      z-index: 2;
+      pointer-events: none;
+      background: #102232ed;
+      color: white;
+      white-space: pre;
+      padding: 10px;
+      border-radius: 8px;
+      font: 12px/1.6 monospace;
+    }
+    .timeline {
+      padding: 12px 16px;
+      flex-wrap: wrap;
+    }
+    #slider {
+      flex: 1;
+      min-width: 135px;
+    }
+    #counter {
+      font: 12px monospace;
+    }
+    .lower {
+      grid-template-columns: minmax(0, 2.25fr) minmax(330px, 1fr);
+    }
+    .scroll {
+      overflow: auto;
+      max-height: 335px;
+    }
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      font-size: 12px;
+      text-align: right;
+      white-space: nowrap;
+    }
+    th,
+    td {
+      padding: 10px 11px;
+      border-top: 1px solid #e8edf1;
+    }
+    th {
+      font-weight: 500;
+      background: #f7fafb;
+      color: #5e7185;
+      position: sticky;
+      top: 0;
+    }
+    td:first-child,
+    th:first-child {
+      text-align: left;
+      padding-left: 16px;
+    }
+    td:last-child {
+      max-width: 180px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      text-align: left;
+      direction: rtl;
+    }
+    tbody tr {
+      cursor: pointer;
+    }
+    tbody tr:hover,
+    tr.selected {
+      background: #eaf8f4;
+    }
+    tr.selected {
+      box-shadow: inset 3px 0 #159f82;
+    }
+    .best {
+      color: #087761;
+      font-weight: 700;
+    }
+    #rule {
+      padding: 10px 16px;
+      border-top: 1px solid #e8edf1;
+    }
+    #probe {
+      padding: 0 16px 14px;
+      line-height: 2;
+    }
+    #probe .row {
+      justify-content: space-between;
+    }
+    #probe b {
+      font: 600 13px monospace;
+    }
+    #path {
+      font: 12px/1.5 monospace;
+      overflow-wrap: anywhere;
+      color: #586e80;
+      display: block;
+      background: #f2f6f8;
+      padding: 7px;
+      border-radius: 5px;
+      margin: 9px 0;
+    }
+    #probe p {
+      font-size: 12px;
+    }
+    footer {
+      text-align: center;
+      color: #617588;
+      font-size: 12px;
+    }
+    @media (max-width: 1120px) {
+      .upper,
+      .lower {
+        grid-template-columns: 1fr;
+      }
+      .viewport {
+        min-height: 400px;
+      }
+      .tile canvas {
+        height: 135px;
+      }
+    }
+    @media (max-width: 700px) {
+      header {
+        flex-wrap: wrap;
+        gap: 9px;
+      }
+      .stats {
+        width: 100%;
+        justify-content: space-between;
+        gap: 4px;
+      }
+      h1 {
+        font-size: 15px;
+      }
+      .charts {
+        grid-template-columns: 1fr;
+      }
+      .viewport {
+        min-height: 330px;
+      }
+      .bar,
+      .legend {
+        gap: 7px;
+      }
+      .metrics {
+        display: block;
+      }
+      #grips {
+        margin-top: 12px;
+      }
+      .timeline {
+        gap: 6px;
+      }
+      #slider {
+        order: 5;
+        flex-basis: 100%;
+      }
+      .scene button {
+        padding: 4px 6px;
+      }
+    }
+  </style>
+  <header>
+    <svg
+      class="logo"
+      viewBox="0 0 32 32"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2.3"
+      stroke-linejoin="round"
+    >
+      <path d="M3 22l13 7 13-7M3 16l13 7 13-7M3 10l13-7 13 7-13 7z" />
+    </svg>
+    <div>
+      <h1>RLT · 轨迹与选模</h1>
+      <small>STAGE 02　 /　 UR10e　 /　 TD3 + BC</small>
+    </div>
+    <span class="pill" id="net">连接中</span>
+    <div class="grow"></div>
+    <div class="stats">
+      <div><small>当前版本</small><b id="version">—</b></div>
+      <div><small>更新步</small><b id="steps">—</b></div>
+      <div><small>回合</small><b id="ep">—</b></div>
+      <div><small>自主成功率 · 近 20</small><b id="success">—</b></div>
+    </div>
+  </header>
+  <main>
+    <div class="upper">
+      <section class="scene">
+        <div class="bar">
+          <h2>空间轨迹</h2>
+          <small id="fk">EEF Visual IK</small>
+          <div class="grow"></div>
+          <nav id="presets"></nav>
+        </div>
+        <div class="legend" id="layers">
+          <label style="color: #edf7ff"><input checked type="checkbox" />实体与尾迹</label
+          ><label style="color: #4ed5ff"><input checked type="checkbox" />冻结 VLA</label
+          ><label style="color: #ffbc59"><input checked type="checkbox" />残差 Δ</label>
+          <select aria-label="箭头倍率" id="scale">
+            <option value="1">1×</option>
+            <option value="3">3×</option>
+            <option value="5">5×</option>
+          </select>
+          <label style="color: #48e5ab"><input checked type="checkbox" />最终目标</label>
+        </div>
+        <div class="viewport">
+          <canvas id="view"></canvas>
+          <div class="overlay">
+            <span id="guard">等待遥测</span>
+            <p id="where" style="margin-top: 10px"></p>
+          </div>
+        </div>
+        <div class="metrics">
+          <div id="deltas"></div>
+          <div id="grips"></div>
+        </div>
+      </section>
+      <div class="charts" id="charts"></div>
+    </div>
+    <section class="row timeline">
+      <button id="play" class="primary">▶ 播放</button
+      ><select id="speed" aria-label="播放速度">
+        <option value=".5">0.5×</option>
+        <option value="1" selected>1×</option>
+        <option value="3">3×</option>
+        <option value="10">10×</option>
+      </select>
+      <select id="episode" aria-label="定位回合"></select
+      ><input type="range" aria-label="轨迹时间轴" id="slider" min="0" max="0" value="0" /><span id="counter"
+        >等待帧</span
+      ><button id="back">返回轨迹</button>
+    </section>
+    <div class="lower">
+      <section>
+        <div class="bar">
+          <h2>权重排行榜</h2>
+          <span class="pill" id="best">暂无推荐</span><span class="grow"></span><small>点击版本查看探针</small>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>版本</th>
+                <th>更新步</th>
+                <th>回合 / 排除</th>
+                <th>成功率</th>
+                <th>Critic ± σ</th>
+                <th>Actor</th>
+                <th>Q</th>
+                <th>Δ mm / °</th>
+                <th>护栏 %</th>
+                <th>权重路径</th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+        <p class="muted" id="rule">
+          先看自主成功率，再依次选平均 Q 高、护栏触发率低、Critic
+          标准差小的版本。接管或混版回合不计成功率，无自主回合不推荐，缺失值排后。
+        </p>
+      </section>
+      <section>
+        <div class="bar">
+          <h2>固定探针 · 01</h2>
+          <span id="compare" class="pill">等待热更新</span><span class="grow"></span
+          ><button id="copy" disabled>复制加载命令</button>
+        </div>
+        <div id="probe"></div>
+      </section>
+    </div>
+    <footer>
+      左键旋转　·　右键平移　·　滚轮缩放　·　轨迹为法兰物理坐标　·　控制链路独立于只读看板　<span
+        id="drops"
+      ></span>
+    </footer>
+  </main>
+  <div id="tip" hidden></div>
+  <script>
+    "use strict";
+    const $ = (id) => document.getElementById(id),
+      text = (id, v) => ($(id).textContent = v);
+    const fmt = (x, n = 3) => (Number.isFinite(x) ? x.toFixed(n) : "—"),
+      pct = (x) => (x == null ? "—" : fmt(x * 100, 1) + "%");
+    const colors = ["#e3f1fb", "#4ed5ff", "#ffbc59", "#48e5ab"],
+      previous = "#cdacff",
+      red = "#ff6679";
+    const frames = [],
+      updates = [],
+      episodes = [],
+      probes = new Map(),
+      layers = [...document.querySelectorAll("#layers input")];
+    let board = { rows: [] },
+      pos = 0,
+      playing = false,
+      follow = true,
+      mode = "",
+      selected = null,
+      preview = null,
+      dirty = true,
+      statsDirty = true,
+      next = 0,
+      connected = false;
+    const add = (a, b) => a.map((x, i) => x + b[i]),
+      sub = (a, b) => a.map((x, i) => x - b[i]),
+      mul = (a, s) => a.map((x) => x * s),
+      norm = (a) => Math.hypot(...a),
+      unit = (a) => mul(a, 1 / (norm(a) || 1));
+    const cross = ([x, y, z], [a, b, c]) => [y * c - z * b, z * a - x * c, x * b - y * a],
+      dot = (a, b) => a.reduce((s, x, i) => s + x * b[i], 0);
+    const { sin, cos, PI } = Math,
+      xyz = (p) => p.slice(0, 3),
+      O = [0, 0, 0],
+      X = [1, 0, 0],
+      Y = [0, 1, 0],
+      Z = [0, 0, 1];
+    function rotate(v, axis, t) {
+      return add(add(mul(v, cos(t)), mul(cross(axis, v), sin(t))), mul(axis, dot(v, axis) * (1 - cos(t))));
+    }
+    function orientation(p, rpy) {
+      const r = p.slice(3, 6);
+      return [X, Y, Z].map((v) =>
+        rpy ? rotate(rotate(rotate(v, X, r[0]), Y, r[1]), Z, r[2]) : rotate(v, unit(r), norm(r)),
+      );
+    }
+    // Standard DH, nominal UR10e. X/Z at the flange orient the two fingers.
+    function fk(q) {
+      let p = O,
+        x = X,
+        y = Y,
+        z = Z,
+        points = [O];
+      const a = [0, -0.6127, -0.57155, 0, 0, 0],
+        d = [0.1807, 0, 0, 0.17415, 0.11985, 0.11655],
+        alpha = [PI / 2, 0, 0, PI / 2, -PI / 2, 0];
+      for (let i = 0; i < 6; i++) {
+        x = add(mul(x, cos(q[i])), mul(y, sin(q[i])));
+        p = add(p, add(mul(x, a[i]), mul(z, d[i])));
+        points.push(p);
+        z = rotate(z, x, alpha[i]);
+        y = cross(z, x);
+      }
+      return { points, x, z };
+    }
+    function visual(p, rpy) {
+      const [x, y, z] = orientation(p, rpy),
+        end = xyz(p),
+        base = [0, 0, 0.1807],
+        wrist = sub(end, mul(z, 0.11655)),
+        bend = add(wrist, mul(y, 0.11985));
+      const side = unit([-bend[1], bend[0], 0]),
+        joint = sub(bend, mul(side, 0.17415)),
+        u = unit(sub(joint, base)),
+        l = Math.min(1.184, Math.max(0.042, norm(sub(joint, base))));
+      const h = (0.6127 ** 2 - 0.57155 ** 2 + l * l) / (2 * l),
+        elbow = add(base, add(mul(u, h), mul(unit(cross(u, side)), Math.sqrt(Math.max(0, 0.6127 ** 2 - h * h)))));
+      return { points: [O, base, elbow, joint, bend, wrist, end], x, z };
+    }
+    function surface(canvas) {
+      const w = canvas.clientWidth,
+        h = canvas.clientHeight,
+        k = Math.min(2, devicePixelRatio || 1);
+      if (canvas.width !== Math.round(w * k) || canvas.height !== Math.round(h * k)) {
+        canvas.width = Math.round(w * k);
+        canvas.height = Math.round(h * k);
+      }
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(k, 0, 0, k, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      return [ctx, w, h];
+    }
+    let yaw = 0.31,
+      pitch = 0.43,
+      zoom = 1,
+      pan = [0, 0],
+      drag;
+    const view = $("view");
+    for (const [name, angles] of Object.entries({
+      Iso: [0.31, 0.5],
+      Top: [0, PI / 2],
+      Front: [0, 0],
+      Side: [PI / 2, 0],
+    })) {
+      const btn = document.createElement("button");
+      btn.textContent = name;
+      btn.onclick = () => {
+        [yaw, pitch] = angles;
+        zoom = 1;
+        pan = [0, 0];
+        dirty = true;
+        document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("on", b === btn));
+      };
+      $("presets").append(btn);
+      if (name === "Iso") btn.click();
+    }
+    view.oncontextmenu = (e) => e.preventDefault();
+    view.onpointerdown = (e) => {
+      view.setPointerCapture(e.pointerId);
+      drag = [e.clientX, e.clientY, e.button];
+    };
+    view.onpointermove = (e) => {
+      if (!drag) return;
+      const dx = e.clientX - drag[0],
+        dy = e.clientY - drag[1];
+      drag = [e.clientX, e.clientY, drag[2]];
+      if (drag[2] === 2) pan = add(pan, [dx, dy]);
+      else {
+        yaw += dx * 0.008;
+        pitch = Math.min(PI / 2, Math.max(-PI / 2, pitch + dy * 0.008));
+        document.querySelector(".on")?.classList.remove("on");
+      }
+      dirty = true;
+    };
+    view.onlostpointercapture = () => (drag = null);
+    view.onwheel = (e) => {
+      e.preventDefault();
+      zoom = Math.min(14, Math.max(0.3, zoom * Math.exp(-e.deltaY * 0.001)));
+      dirty = true;
+    };
+    $("layers").onchange = () => (dirty = true);
+    function render() {
+      const [c, w, h] = surface(view),
+        f = preview?.new || frames[pos];
+      if (!f) return;
+      const on = layers.map((x) => x.checked),
+        j = f.joints?.length === 6 ? f.joints : null,
+        rpy = f.rotation === "rpy",
+        real = j ? fk(j) : visual(f.state, rpy);
+      const center = [f.state[0] * 0.48, f.state[1] * 0.48, 0.41],
+        right = [cos(yaw), sin(yaw), 0],
+        up = [-sin(yaw) * sin(pitch), cos(yaw) * sin(pitch), cos(pitch)],
+        eye = cross(right, up);
+      const project = (
+        p,
+        origin = center,
+        k = Math.min(w * 0.55, h * 0.91) * zoom,
+        offset = [w * 0.46 + pan[0], h * 0.5 + pan[1]],
+      ) => {
+        let d = sub(p, origin),
+          s = (k * 3.3) / Math.max(0.15, 3.3 - dot(d, eye));
+        return add(offset, [dot(right, d) * s, -dot(up, d) * s]);
+      };
+      function line(pts, color, width = 1, dash = []) {
+        c.strokeStyle = color;
+        c.lineWidth = width;
+        c.lineCap = "round";
+        c.lineJoin = "round";
+        c.setLineDash(dash);
+        c.beginPath();
+        pts.forEach(([x, y], i) => (i ? c.lineTo(x, y) : c.moveTo(x, y)));
+        c.stroke();
+        c.setLineDash([]);
+      }
+      const path = (ps, ...opts) =>
+        line(
+          ps.map((p) => project(p)),
+          ...opts,
+        );
+      function disc([x, y], r, col) {
+        c.fillStyle = col;
+        c.beginPath();
+        c.arc(x, y, r, 0, 2 * PI);
+        c.fill();
+      }
+      function arrow(a, b, col, dashed = true) {
+        const u = unit(sub(b, a)),
+          v = [-u[1], u[0]],
+          m = Math.min(7, norm(sub(b, a)) * 0.55);
+        line([a, b], col, 1.7, dashed ? [4, 3] : []);
+        line(
+          [add(b, mul(add(mul(u, -1), mul(v, 0.55)), m)), b, add(b, mul(sub(mul(u, -1), mul(v, 0.55)), m))],
+          col,
+          2,
+        );
+      }
+      for (let i = -15; i <= 15; i++) {
+        let a = i / 10;
+        for (const ps of [
+          [
+            [a, -1.5, 0],
+            [a, 1.5, 0],
+          ],
+          [
+            [-1.5, a, 0],
+            [1.5, a, 0],
+          ],
+        ])
+          path(ps, i % 5 ? "#7093aa26" : "#79abc049");
+      }
+      const box = f.workspace || [
+        [-0.8, 0.8],
+        [-0.65, 0.65],
+        [0, 0.85],
+      ];
+      for (let i = 0; i < 3; i++)
+        for (let b = 0; b < 4; b++) {
+          const a = box.map((r, k) => r[(b >> (k - i + 2) % 3) & 1]);
+          a[i] = box[i][0];
+          let z = a.slice();
+          z[i] = box[i][1];
+          path([a, z], "#62bfce66", 1, [5, 5]);
+        }
+      function robot({ points, x, z }, grip, col, solid = false) {
+        const size = Math.min(2.2, Math.max(0.62, (h / 420) * zoom)),
+          end = points.at(-1);
+        c.save();
+        c.globalAlpha = solid ? 1 : 0.24;
+        for (let i = 1; i < points.length; i++) {
+          const pair = points.slice(i - 1, i + 1),
+            a = project(pair[0]),
+            b = project(pair[1]),
+            r = (i === 1 ? 17 : i < 4 ? 11 : 7) * size;
+          if (solid) {
+            const v = unit(sub(a, b)),
+              t = mul([-v[1], v[0]], r),
+              g = c.createLinearGradient(...sub(a, t), ...add(a, t));
+            ["#526e88", "#ccdfeb", "#f2f8ff", "#829faf", "#355063"].forEach((s, k) => g.addColorStop(k / 4, s));
+            line([a, b], "#0b1a27", 2 * r + 3);
+            line([a, b], g, r * 2);
+            disc(a, r + 2, "#314e66");
+            disc(a, r, "#a3c1d5");
+            disc(a, r * 0.77, "#44647d");
+            disc(a, r * 0.55, "#83aec6");
+          } else path(pair, col, 1.45 * r);
+        }
+        const tool = add(end, mul(z, 0.045)),
+          l = 0.012 + Math.max(0, Math.min(1, grip ?? 0.5)) * 0.04;
+        path([end, tool], col, 9 * size);
+        for (let sign of [-1, 1]) {
+          let a = add(tool, mul(x, l * sign));
+          path([tool, a, add(a, mul(z, 0.07))], col, 4 * size);
+        }
+        c.restore();
+      }
+      const target = f.guard ? red : colors[3],
+        v = f.a_vla,
+        e = f.a_exec;
+      if (on[0]) {
+        robot(real, f.state[6], colors[0], true);
+        if (!preview)
+          path(
+            frames
+              .slice(Math.max(0, pos - 300), pos + 1)
+              .filter((t) => t.episode === f.episode)
+              .map((t) => xyz(t.state)),
+            "#fff",
+            2.5,
+          );
+      }
+      if (on[1]) robot(visual(v.at(-1), rpy), v.at(-1)[6], colors[1]);
+      if (on[3]) robot(visual(e.at(-1), rpy), e.at(-1)[6], target);
+      function trajectories(pr) {
+        const trace = (poses, col, dash = []) => {
+          const p = poses.map((x) => pr(xyz(x)));
+          line(p, col, 2.6, dash);
+          disc(p.at(-1), 3.7, col);
+        };
+        if (on[1]) trace(v, colors[1]);
+        if (on[3]) {
+          if (preview) trace(preview.prev.a_exec, previous, [3, 4]);
+          if (f.guard) trace(f.a_raw, red, [3, 3]);
+          trace(e, target);
+        }
+        if (on[2])
+          v.forEach((a, i) => {
+            if (i % 3 && i !== v.length - 1) return;
+            const end = add(xyz(a), mul(xyz(sub(e[i], a)), +$("scale").value));
+            arrow(pr(xyz(a)), pr(end), colors[2]);
+          });
+      }
+      trajectories((p) => project(p));
+      const axis = [40, h - 39];
+      c.font = "11px monospace";
+      [X, Y, Z].forEach((a, i) => {
+        let color = ["#ff8c7e", "#6fefbd", "#73bcff"][i],
+          b = project(a, O, 25, axis);
+        arrow(axis, b, color, false);
+        c.fillStyle = color;
+        c.fillText("XYZ"[i], b[0] + 4, b[1] - 3);
+      });
+      const iw = Math.min(213, w * 0.34),
+        ih = Math.min(129, h * 0.36),
+        left = w - iw - 10,
+        top = h - ih - 6;
+      c.save();
+      c.beginPath();
+      c.roundRect(left, top, iw, ih, 9);
+      c.fillStyle = "#091925e8";
+      c.fill();
+      c.clip();
+      const points = [...v, ...e, ...(f.guard ? f.a_raw : []), ...(preview ? preview.prev.a_exec : [])].map(xyz),
+        mid = mul(points.reduce(add, O), 1 / points.length);
+      const offsets = points.map((p) => project(p, mid, 1, [0, 0]));
+      const k = Math.min(
+        (iw - 22) / 2 / Math.max(0.002, ...offsets.map((p) => Math.abs(p[0]))),
+        (ih - 34) / 2 / Math.max(0.002, ...offsets.map((p) => Math.abs(p[1]))),
+      );
+      trajectories((p) => project(p, mid, k, [left + iw / 2, top + ih / 2 + 9]));
+      c.fillStyle = "#bed3e4";
+      c.fillText(preview ? "探针 · 紫虚线为上版" : "轨迹细节 · C=" + v.length, left + 9, top + 16);
+      c.restore();
+      text("fk", j ? "Joint FK" : "EEF Visual IK");
+      text(
+        "where",
+        (preview ? "PROBE 01" : "OBS " + (pos + 1)) + "   /   " + (f.workspace ? "法兰工作区" : "示意边界"),
+      );
+      $("guard").className = f.guard ? "hot" : "";
+      const peak = (a) => fmt(a[0], 1) + " mm · " + fmt(a[1], 3) + " rad";
+      text(
+        "guard",
+        f.guard
+          ? (f.aborted ? "中止 " : "回退 ") + f.guard + "　" + peak(f.before) + " → " + peak(f.after)
+          : "护栏正常　5 mm / 0.05 rad",
+      );
+      const d = f.delta[0];
+      $("deltas").innerHTML = ["Δx mm", "Δy mm", "Δz mm", "Δrot °", "Δgrip"]
+        .map(
+          (label, i) =>
+            "<div><small>" +
+            label +
+            "</small><b>" +
+            fmt(i < 3 ? 1000 * d[i] : i === 3 ? f.rot_deg : d[6], i === 4 ? 3 : 2) +
+            "</b></div>",
+        )
+        .join("");
+      $("grips").innerHTML = [f.state, v[0], e[0]]
+        .map(
+          (a, i) =>
+            '<div style="color:' +
+            [colors[0], colors[1], target][i] +
+            '">' +
+            ["当前", "VLA", "最终"][i] +
+            '<div class="track"><i style="width:' +
+            Math.min(100, Math.max(0, 100 * a[6])) +
+            '%"></i></div>' +
+            fmt(a[6], 2) +
+            "</div>",
+        )
+        .join("");
+    }
+
+    const ink = ["#007ba3", "#7557c8", "#199775", "#ca7621"];
+    const graphs = [
+      [
+        "Critic Loss",
+        updates,
+        [
+          ["critic1", "Q1"],
+          ["critic2", "Q2"],
+        ],
+      ],
+      [
+        "Actor / BC Loss",
+        updates,
+        [
+          ["actor_loss", "Actor"],
+          ["bc_loss", "BC", 3],
+        ],
+      ],
+      [
+        "Twin-Q 估值",
+        updates,
+        [
+          ["q1", "Q1"],
+          ["q2", "Q2"],
+          ["target_q", "Target"],
+        ],
+      ],
+      [
+        "残差 ‖Δ‖",
+        frames,
+        [
+          ["mm", "位移 mm"],
+          ["deg", "姿态 °", 3],
+        ],
+      ],
+      ["Guard Clip %", frames, [["guard_pct", "版本累计 %", 3]]],
+      [
+        "回合结果与成功率",
+        episodes,
+        [
+          ["success", "奖励"],
+          ["rolling", "近 20", 2],
+          ["intervention", "接管", 3],
+        ],
+      ],
+    ].map(([title, data, series]) => {
+      let box = document.createElement("div");
+      box.className = "tile";
+      box.innerHTML = "<h3>" + title + '</h3><div class="keys"></div><canvas></canvas>';
+      $("charts").append(box);
+      let canvas = box.querySelector("canvas"),
+        keys = box.querySelector(".keys");
+      const color = (i) => ink[series[i][2] ?? i],
+        value = (o, key) => (o?.[key] == null ? null : Number(o[key]));
+      const show = (o, k) =>
+        k === "rolling"
+          ? pct(value(o, k))
+          : k === "intervention"
+            ? o?.intervention
+              ? "是"
+              : "否"
+            : fmt(value(o, k), k === "success" ? 0 : k === "guard_pct" ? 1 : 3);
+      function draw(hover = null) {
+        const [c, w, h] = surface(canvas),
+          n = data.length,
+          L = 45,
+          R = w - 9,
+          B = h - 19,
+          T = 10,
+          idx = hover ?? n - 1;
+        keys.innerHTML = series
+          .map(
+            ([k, name], i) =>
+              '<span style="color:' + color(i) + '">' + name + " " + show(data[idx], k) + "</span>",
+          )
+          .join("");
+        let lo = Infinity,
+          hi = -Infinity;
+        for (const d of data)
+          for (const [key] of series) {
+            let v = value(d, key);
+            if (v != null) {
+              lo = Math.min(lo, v);
+              hi = Math.max(hi, v);
+            }
+          }
+        if (!n || lo === Infinity) {
+          c.fillStyle = "#758797";
+          c.fillText("等待数据", L, h / 2);
+          return;
+        }
+        if (data === episodes) {
+          lo = 0;
+          hi = 1;
+        } else if (lo === hi) {
+          lo -= 0.01;
+          hi += 0.01;
+        }
+        const x = (i) => L + ((R - L) * i) / Math.max(1, n - 1),
+          y = (v) => B - ((B - T) * (v - lo)) / (hi - lo);
+        c.font = "10px monospace";
+        c.textAlign = "right";
+        c.fillStyle = "#708296";
+        for (let a = 0; a <= 4; a++) {
+          let v = lo + ((hi - lo) * a) / 4;
+          c.strokeStyle = "#e8edf3";
+          c.beginPath();
+          c.moveTo(L, y(v));
+          c.lineTo(R, y(v));
+          c.stroke();
+          if (a % 2 === 0) c.fillText(String(+v.toPrecision(3)), L - 5, y(v) + 3);
+        }
+        const label = (i) =>
+          data === updates ? "u" + data[i].step : data === episodes ? "E" + data[i].episode : "#" + (i + 1);
+        c.fillText(label(n - 1), R, h - 4);
+        c.textAlign = "left";
+        if (n > 1) c.fillText(label(0), L, h - 4);
+        const marker = hover ?? (data === frames ? pos : null);
+        if (marker != null) {
+          c.strokeStyle = "#8da4b6";
+          c.beginPath();
+          c.moveTo(x(marker), T);
+          c.lineTo(x(marker), B);
+          c.stroke();
+        }
+        series.forEach(([k], i) => {
+          c.lineWidth = 1.8;
+          c.strokeStyle = c.fillStyle = color(i);
+          c.beginPath();
+          for (let j = 0; j < n; j++) {
+            const v = value(data[j], k);
+            if (v == null) continue;
+            if (k === "intervention") {
+              if (v) c.fillRect(x(j) - 2, T + 6, 4, B - T - 12);
+            } else if (k === "success") {
+              c.fillRect(x(j) - 3, y(v) - 3, 6, 6);
+            } else {
+              c.lineTo(x(j), y(v));
+              if (j === idx || j === marker) c.fillRect(x(j) - 2, y(v) - 2, 4, 4);
+            }
+          }
+          c.stroke();
+        });
+      }
+      canvas.onpointermove = (e) => {
+        if (!data.length) return;
+        const i = Math.max(
+            0,
+            Math.min(
+              data.length - 1,
+              Math.round(((e.offsetX - 45) / (canvas.clientWidth - 54)) * (data.length - 1)),
+            ),
+          ),
+          o = data[i];
+        draw(i);
+        const tip = $("tip");
+        tip.hidden = false;
+        tip.textContent =
+          o.version +
+          " · " +
+          (data === updates ? "更新 " + o.step : "回合 " + o.episode + (data === frames ? " / #" + (i + 1) : "")) +
+          "\n" +
+          series.map(([k, label]) => label + "  " + show(o, k)).join("\n");
+        tip.style.left = Math.min(innerWidth - tip.offsetWidth - 6, e.clientX + 12) + "px";
+        tip.style.top = Math.min(innerHeight - tip.offsetHeight - 6, e.clientY + 12) + "px";
+      };
+      canvas.onpointerleave = () => {
+        $("tip").hidden = true;
+        draw();
+      };
+      return draw;
+    });
+    function compare() {
+      const item = board.rows.find((r) => r.version === (selected || board.best)) || board.rows.at(-1),
+        panel = $("probe");
+      panel.replaceChildren();
+      $("copy").disabled = !item?.command;
+      if (!item) return;
+      const p = probes.get(item.version);
+      text("compare", item.version + (p ? " · u" + p.prev.update_step + " → u" + p.new.update_step : ""));
+      if (p) {
+        const magnitude = (d) => Math.hypot(...xyz(d[0])) * 1000;
+        const delta = p.new.actor_delta || p.delta_new,
+          old = p.prev.actor_delta || p.delta_prev;
+        for (const [name, a, b] of [
+          ["首步原始 ‖Δxyz‖ mm", magnitude(old), magnitude(delta)],
+          ["执行 ‖Δxyz‖ mm · C 均值", p.prev.mm, p.new.mm],
+          ["执行 Δrot ° · C 均值", p.prev.deg, p.new.deg],
+          ["首步原始 Δgrip", old[0][6], delta[0][6]],
+          ["Twin-Q 均值", p.q_prev, p.q_new],
+        ]) {
+          let line = document.createElement("div");
+          line.className = "row";
+          line.innerHTML =
+            "<span>" +
+            name +
+            "</span><b>" +
+            fmt(a) +
+            " → " +
+            fmt(b) +
+            " (" +
+            (b >= a ? "+" : "") +
+            fmt(b - a) +
+            ")</b>";
+          panel.append(line);
+        }
+        const tip = document.createElement("p");
+        tip.className = "muted";
+        tip.textContent = preview ? "紫色虚线为上一版，绿色为所选版。" : "选择表格行，将固定帧送入 3D 视口。";
+        panel.append(tip);
+      } else panel.textContent = "本版本暂无固定探针记录。";
+      const path = document.createElement("span");
+      path.id = "path";
+      path.textContent = item.path || "未归档";
+      panel.append(path);
+      $("copy").onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(item.command);
+          text("copy", "已复制");
+          setTimeout(() => text("copy", "复制加载命令"), 1200);
+        } catch {
+          path.textContent = item.command;
+          let r = document.createRange();
+          r.selectNodeContents(path);
+          getSelection().removeAllRanges();
+          getSelection().addRange(r);
+        }
+      };
+    }
+    function ranking() {
+      const rows = $("rows");
+      rows.replaceChildren();
+      text("best", board.best ? "推荐 " + board.best : "暂无推荐");
+      text("drops", board.dropped ? "队列丢弃 " + board.dropped + " 条" : "");
+      for (const r of board.rows) {
+        const tr = rows.insertRow();
+        tr.tabIndex = 0;
+        tr.classList.toggle("selected", selected === r.version);
+        const best = r.version === board.best;
+        for (const val of [
+          (best ? "★ " : "") + r.version,
+          r.update_step,
+          r.episodes + " / " + r.assisted,
+          pct(r.success_rate),
+          fmt(r.critic) + " ± " + fmt(r.stability),
+          fmt(r.actor),
+          fmt(r.q),
+          fmt(r.mm, 2) + " / " + fmt(r.deg, 2),
+          fmt(r.guard_pct, 1),
+          r.path || "—",
+        ]) {
+          let td = tr.insertCell();
+          td.textContent = val;
+          td.title = val;
+        }
+        if (best) tr.cells[0].className = "best";
+        tr.onclick = () => {
+          selected = r.version;
+          preview = probes.get(selected);
+          follow = playing = false;
+          dirty = statsDirty = true;
+        };
+        tr.onkeydown = (e) => {
+          if (e.key === "Enter") tr.click();
+        };
+      }
+      compare();
+    }
+    function seek(i) {
+      pos = Math.max(0, Math.min(i, frames.length - 1));
+      follow = playing = false;
+      selected = preview = null;
+      dirty = statsDirty = true;
+    }
+    $("slider").oninput = (e) => seek(+e.target.value);
+    $("episode").onchange = (e) => seek(+e.target.value);
+    $("back").onclick = () => {
+      seek(mode === "live" ? frames.length - 1 : pos);
+      follow = mode === "live";
+    };
+    $("play").onclick = () => {
+      let run = !playing;
+      seek(pos === frames.length - 1 ? 0 : pos);
+      playing = run;
+      next = 0;
+    };
+    function receive(e) {
+      switch (e.type) {
+        case "hello":
+          mode = e.mode;
+          updates.length = episodes.length = frames.length = 0;
+          probes.clear();
+          $("episode").replaceChildren();
+          seek(0);
+          follow = mode === "live";
+          text("net", { demo: "模拟演示", live: "实时监控", replay: "离线回放" }[mode]);
+          break;
+        case "step":
+          if (frames.at(-1)?.episode !== e.episode)
+            $("episode").add(new Option("回合 " + e.episode, frames.length));
+          e.optionIndex = $("episode").length - 1;
+          frames.push(e);
+          if (follow) {
+            pos = frames.length - 1;
+            dirty = true;
+          }
+          break;
+        case "episode":
+          episodes.push(e);
+          break;
+        case "update":
+          updates.push(e);
+          break;
+        case "probe_diff":
+          probes.set(e.version, e);
+          break;
+        case "leaderboard":
+          board = e;
+          break;
+        case "ready":
+          connected = true;
+          if (mode === "demo") {
+            playing = true;
+            pos = Math.min(Math.floor(frames.length * 0.62), frames.length - 1);
+          }
+          dirty = true;
+          break;
+      }
+      statsDirty = true;
+    }
+    function connect() {
+      const ws = new WebSocket((location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host + "/ws");
+      ws.onmessage = (m) => receive(JSON.parse(m.data));
+      ws.onclose = () => {
+        text("net", "连接中断 · 重试");
+        connected = false;
+        setTimeout(connect, 2500);
+      };
+    }
+    let lastStats = 0;
+    function tick(t) {
+      if (playing && frames.length && t >= next) {
+        let delay = 1000 * ((frames[pos + 1]?.time ?? 0) - (frames[pos]?.time ?? 0));
+        if (pos < frames.length - 1) pos++;
+        else if (mode === "demo") pos = 0;
+        else {
+          playing = false;
+          follow = mode === "live";
+        }
+        next = t + Math.min(1200, delay > 0 ? delay : 100) / +$("speed").value;
+        dirty = true;
+      }
+      if (dirty) {
+        render();
+        const f = preview?.new || frames[pos];
+        text("play", playing ? "Ⅱ 暂停" : "▶ 播放");
+        text("back", mode === "live" ? "跟随实时" : "返回轨迹");
+        if (f) {
+          text("version", preview ? selected : f.version);
+          text("steps", f.update_step);
+          text("ep", preview ? "探针" : f.episode);
+          $("slider").max = frames.length - 1;
+          $("slider").value = pos;
+          text("counter", pos + 1 + " / " + frames.length);
+          if (!preview) $("episode").selectedIndex = f.optionIndex;
+        }
+        dirty = false;
+      }
+      if (connected && t - lastStats > 135 && (statsDirty || playing)) {
+        graphs.forEach((draw) => draw());
+        if (statsDirty) ranking();
+        text("success", pct(episodes.at(-1)?.rolling));
+        lastStats = t;
+        statsDirty = false;
+      }
+      requestAnimationFrame(tick);
+    }
+    window.onresize = () => (dirty = statsDirty = true);
+    connect();
+    requestAnimationFrame(tick);
+  </script>
+</html>

@@ -4,6 +4,7 @@ import copy
 from dataclasses import asdict
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import random
@@ -42,6 +43,9 @@ class TD3BCLearner:
         self.journal = TransitionJournal(self.run_dir, identity) if run_dir else None
         self.discount = torch.tensor([c.gamma**k for k in range(c.chunk_length)], device=device)
         self.ready = False
+        self.monitor = None
+        self.viz_export = False
+        self.viz_updates = []
 
     @torch.no_grad()
     def td_target(self, b):
@@ -80,6 +84,26 @@ class TD3BCLearner:
                 self.actor_updates += 1
             finally:
                 self.critic.requires_grad_(requires_grad=True)
+        if self.viz_export:
+            try:
+                heads = q.detach()[:, :2]
+                c1, c2 = (heads - y[:, None]).square().mean(0).tolist()
+                q1, q2 = heads.mean(0).tolist()
+                event = {
+                    "step": self.global_step,
+                    "critic1": c1,
+                    "critic2": c2,
+                    "q1": q1,
+                    "q2": q2,
+                    "target_q": y.mean().item(),
+                    "actor_loss": metrics.get("actor_loss"),
+                    "bc_loss": anchor.detach().item() if "actor_loss" in metrics else None,
+                }
+                self.viz_updates.append(event)
+                if self.monitor:
+                    self.monitor.update(self.buffer.total_online * self.c.utd_ratio, event)
+            except Exception:
+                logging.exception("Skipping telemetry update")
         return metrics
 
     def catch_up(self):
@@ -116,7 +140,18 @@ class TD3BCLearner:
             "actor": self.actor.state_dict(),
         }
 
+    def archive_version(self):
+        try:
+            from openpi.rlt.stage2.viz_server import archive  # noqa: PLC0415
+
+            archive(self)
+        except Exception:
+            logging.exception("Skipping dashboard snapshot")
+            self.viz_updates.clear()
+
     def export(self):
+        if self.viz_export:
+            self.archive_version()
         with atomic_file(self.run_dir / "actor_latest.pt") as f:
             torch.save(self.snapshot(), f)
 
