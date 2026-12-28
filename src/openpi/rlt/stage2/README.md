@@ -11,7 +11,7 @@ export PYTHONPATH="$PWD:$PWD/src:$PWD/packages/openpi-client/src:${PYTHONPATH:-}
 CUDA_VISIBLE_DEVICES="" python scripts/rlt_stage2_verify_mock.py
 ```
 
-用 `CUDA_VISIBLE_DEVICES="" pytest -q tests/test_rlt_stage2*.py` 运行上述八项门禁和看板集成测试。脚本现统一为 `scripts/rlt_stage2_actor.py`、`scripts/rlt_stage2_learner.py` 和 `scripts/rlt_stage2_verify_mock.py`。旧命令中的 `run_rlt_stage2_actor.py`、`train_rlt_stage2_learner.py`、`verify_rlt_stage2_mock.py` 需对应替换。
+用 `CUDA_VISIBLE_DEVICES="" pytest -q tests/test_rlt_stage2*.py` 运行上述八项门禁和看板集成测试。`python scripts/verify_rlt_stage2_mock.py` 是扩展验收入口，复用上述八项门禁并增加本地、真实回环 WebSocket 和非零 Actor 回退测试。当前服务和训练入口为 `scripts/rlt_stage2_actor.py`、`scripts/rlt_stage2_learner.py`。
 
 ## 看板与回放
 
@@ -56,6 +56,27 @@ python scripts/rlt_stage2_viz_replay.py "$RUN_DIR/viz_telemetry.jsonl" --port 80
 - `DATA_220` 指向含 `blocked76.json`、`config.json`、`plan1222.json`、`plan.json` 和两天 LeRobot 数据的根目录。预填校验 124+96 条轨迹及 Stage 1 切分，整套示范按成功处理，含 Stage 1 表征训练的留出轨迹。请另用独立回合评估。
 - 设 `RUN_DIR` 为已挂载数据盘上的独占新目录，例如 `/media/zjy/RTL9210C/rlt_stage2_runs/A01`。命令拒绝根分区或余量低于 10 GiB 的目标。每个目录只运行一个写 journal 的服务和一个 Learner。
 - 真机前先确认现场急停、工具 TCP、工作区和相机反馈。必须已有相机服务和支持 `policy_final_block` 的 ROS 采集后端。以下第三步会启动真机客户端，按 Enter 后才开始本轮。未经现场验证请先只运行前两步和离线验收。
+
+## 上机前第 0 步：10 帧块单步影子体检
+
+在仓库根目录设置前文的 `PYTHONPATH` 和 `DATA_220`，回放环境需有 PyArrow、Pillow。仅用录制观测，无需相机、ROS 或机械臂。先用 `python scripts/shadow_test_rlt_stage2.py --mock` 跑 CPU 合成回合。下列命令每次前移一帧，检查 10 个起点的完整 C=10 窗，尾部不补帧。合并根目录按 1222、1223 顺序从 0 编号，也可传单日 LeRobot 根目录。
+
+**本地回放**默认 CPU，校验 Stage 1 契约及文件摘要。路线 B 非因果 5000 步示例如下。可加 `--actor-path "$RUN_DIR/actor_latest.pt"` 固定已训快照，或加 `--chunk-length 20` 检查 C=20。
+
+```bash
+ARCHIVE=/media/zjy/RTL9210C/pi0.5微调权重/抓黄块
+RLT_DIR="$ARCHIVE/抓黄块_12.28_RLT-Stage1-冻结RECAP4-220条100_真机回采/5000_非因果CrossAttn"
+VLA_DIR="$ARCHIVE/抓黄块_12.24_V2-RECAP-4-同视角-接220条6000_真机回采/100"
+python scripts/shadow_test_rlt_stage2.py --dataset-root "$DATA_220" --episode-index 0 --max-frames 10 --stride 1 --chunk-length 10 --rlt-dir "$RLT_DIR" --vla-dir "$VLA_DIR"
+```
+
+**WebSocket 联调**连接已启动的独立 Stage 2 推理服务，推荐 `--mode serve`。只发普通推理请求，不回传执行、训练或保存指令。此模式不加载本地模型，按服务端回退原因和返回动作复查物理安全，无法独立核算归一化残差和相对 VLA 偏差。
+
+```bash
+python scripts/shadow_test_rlt_stage2.py --dataset-root "$DATA_220" --episode-index 0 --max-frames 10 --stride 1 --chunk-length 10 --ws-host 127.0.0.1 --ws-port 8765
+```
+
+两种模式均可加 `--workspace XMIN XMAX YMIN YMAX ZMIN ZMAX`（法兰，米）和 `--out-json 新文件.json`。前 C 步按录制动作计算位置欧氏距离、相对旋转角和夹爪的 RMSE，全 50 步检查形状、有限性、夹爪范围和护栏。首帧延迟单列，稳态从第二帧起算。PASS 表示检查通过，WARN 表示已安全回退，两者退出码均为 0。FAIL 表示中止或违规，退出码为 1。影子结果不证明真机可执行性。
 
 ## 三步启动
 
