@@ -181,6 +181,79 @@
       min-height: 340px;
       background: radial-gradient(ellipse at 47% 55%, #203f55, #102232 71%);
     }
+    .scene.full {
+      position: fixed;
+      inset: 0;
+      z-index: 10;
+      border: 0;
+      border-radius: 0;
+    }
+    .full .viewport {
+      min-height: 0;
+    }
+    body:has(.scene.full) {
+      overflow: hidden;
+    }
+    .scene nav, .scene .tools {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .scene .tools button {
+      min-width: 29px;
+      min-height: 29px;
+    }
+    .scene #expand {
+      background: #155255;
+      border-color: #388788;
+      color: #c0fff2;
+    }
+    .scene #expand:hover {
+      background: #20696b;
+    }
+    .scene #detail {
+      position: absolute;
+      right: 10px;
+      bottom: 8px;
+      padding: 0;
+      width: clamp(146px, 31%, 285px);
+      height: clamp(93px, 32%, 177px);
+      border-radius: 10px;
+      border-color: #40637a;
+      text-align: left;
+      background: #091925f5;
+      color: #cce2ef;
+      font-size: 12px;
+    }
+    .scene #detail:hover {
+      border-color: #79d7df;
+    }
+    .scene #detail[aria-expanded="true"] {
+      z-index: 1;
+      width: calc(100% - 20px);
+      height: calc(100% - 16px);
+      background: #091925;
+    }
+    #detail canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
+    #detail .caption {
+      position: absolute;
+      inset: 9px 11px auto;
+      display: flex;
+      justify-content: space-between;
+    }
+    #detailToggle {
+      color: #81e0ed;
+    }
+    @media (max-height: 550px) {
+      .full .metrics { display: none; }
+      .full .bar { padding: 4px 9px; }
+      .full .legend { padding: 0 9px 3px; }
+    }
     .overlay {
       position: absolute;
       left: 16px;
@@ -443,6 +516,12 @@
         order: 5;
         flex-basis: 100%;
       }
+      .scene .bar {
+        padding: 9px 10px;
+      }
+      .scene .tools {
+        flex-wrap: wrap;
+      }
       .scene button {
         padding: 4px 6px;
       }
@@ -476,10 +555,16 @@
     <div class="upper">
       <section class="scene">
         <div class="bar">
-          <h2>空间轨迹</h2>
+          <h2>UR10e · 空间轨迹</h2>
           <small id="fk">EEF Visual IK</small>
           <div class="grow"></div>
-          <nav id="presets"></nav>
+          <nav id="presets" aria-label="预设视角"></nav>
+          <div class="tools">
+            <button id="zoomIn" aria-label="放大" title="放大">+</button>
+            <button id="zoomOut" aria-label="缩小" title="缩小">-</button>
+            <button id="resetView">重置视角</button>
+            <button id="expand" aria-pressed="false" title="再次点击或按 Esc 还原">⛶ 放大 / 全屏</button>
+          </div>
         </div>
         <div class="legend" id="layers">
           <label style="color: #edf7ff"><input checked type="checkbox" />实体与尾迹</label
@@ -493,7 +578,11 @@
           <label style="color: #48e5ab"><input checked type="checkbox" />最终目标</label>
         </div>
         <div class="viewport">
-          <canvas id="view"></canvas>
+          <canvas id="view" aria-label="UR10e 与 Robotiq 2F-85 双指夹爪"></canvas>
+          <button id="detail" aria-expanded="false" aria-controls="detailView">
+            <canvas id="detailView"></canvas>
+            <span class="caption"><span id="detailTitle">轨迹细节</span><span id="detailToggle">展开</span></span>
+          </button>
           <div class="overlay">
             <span id="guard">等待遥测</span>
             <p id="where" style="margin-top: 10px"></p>
@@ -612,39 +701,297 @@
         rpy ? rotate(rotate(rotate(v, X, r[0]), Y, r[1]), Z, r[2]) : rotate(v, unit(r), norm(r)),
       );
     }
-    // Standard DH, nominal UR10e. X/Z at the flange orient the two fingers.
+    // real2sim2real / experiments/ur10e_insertion/station/manifests/chain.json.
+    // Express the USD joint transforms in base coordinates (metres).
+    const shoulder = 0.1807, upper = 0.6127, fore = 0.57155,
+      d4 = 0.17415, d5 = 0.11985, d6 = 0.11655;
+    const along = (p, axis, distance) => add(p, mul(axis, distance));
     function fk(q) {
-      let p = O,
-        x = X,
-        y = Y,
-        z = Z,
-        points = [O];
-      const a = [0, -0.6127, -0.57155, 0, 0, 0],
-        d = [0.1807, 0, 0, 0.17415, 0.11985, 0.11655],
+      let p = O, x = X, y = Y, z = Z, side;
+      const points = [O],
+        a = [0, -upper, -fore, 0, 0, 0],
+        d = [shoulder, 0, 0, d4, d5, d6],
         alpha = [PI / 2, 0, 0, PI / 2, -PI / 2, 0];
       for (let i = 0; i < 6; i++) {
         x = add(mul(x, cos(q[i])), mul(y, sin(q[i])));
-        p = add(p, add(mul(x, a[i]), mul(z, d[i])));
+        p = along(along(p, x, a[i]), z, d[i]);
         points.push(p);
         z = rotate(z, x, alpha[i]);
+        if (!i) side = z;
         y = cross(z, x);
       }
-      return { points, x, z };
+      return { points, side, x, z };
     }
-    function visual(p, rpy) {
+    function visual(p, rpy, reference) {
       const [x, y, z] = orientation(p, rpy),
-        end = xyz(p),
-        base = [0, 0, 0.1807],
-        wrist = sub(end, mul(z, 0.11655)),
-        bend = add(wrist, mul(y, 0.11985));
-      const side = unit([-bend[1], bend[0], 0]),
-        joint = sub(bend, mul(side, 0.17415)),
-        u = unit(sub(joint, base)),
-        l = Math.min(1.184, Math.max(0.042, norm(sub(joint, base))));
-      const h = (0.6127 ** 2 - 0.57155 ** 2 + l * l) / (2 * l),
-        elbow = add(base, add(mul(u, h), mul(unit(cross(u, side)), Math.sqrt(Math.max(0, 0.6127 ** 2 - h * h)))));
-      return { points: [O, base, elbow, joint, bend, wrist, end], x, z };
+        end = xyz(p), base = mul(Z, shoulder), wrist = along(end, z, -d6),
+        radial = [wrist[0], wrist[1], 0], r = norm(radial),
+        u = r > 1e-8 ? unit(radial) : X, lateral = Math.min(1, d4 / Math.max(r, 1e-8));
+      // The horizontal shoulder axis must project the wrist centre onto d4.
+      // Match the measured configuration when available, otherwise prefer elbow up.
+      let best, score = Infinity;
+      for (const sign of [1, -1]) {
+        const side = along(mul(u, lateral), cross(Z, u), sign * Math.sqrt(1 - lateral ** 2));
+        const normal = cross(z, side);
+        // Clamp unreachable inputs to the mechanical envelope for the model
+        // only. Keep recorded positions unchanged for all trajectory plots.
+        const offset = along(wrist, side, Math.max(0, d4 - r));
+        for (const flip of [-1, 1]) {
+          const axis = norm(normal) < 1e-7 ? y : unit(normal);
+          const desired = along(along(offset, axis, flip * d5), side, -d4),
+            delta = sub(desired, base), length = norm(delta),
+            span = Math.max(upper - fore, Math.min(upper + fore, length)),
+            h = (upper ** 2 - fore ** 2 + span ** 2) / (2 * span),
+            dir = length > 1e-8 ? unit(delta) : Z, perp = unit(cross(dir, side)),
+            joint = along(base, dir, span), bend = along(joint, side, d4),
+            hub = along(bend, axis, -flip * d5), flange = along(hub, z, d6);
+          for (const branch of [sign, -sign]) {
+            const elbow = along(along(base, dir, h), perp, branch * Math.sqrt(Math.max(0, upper ** 2 - h ** 2)));
+            const error = Math.abs(length - span);
+            const cost = error * 100 + (reference
+              ? norm(sub(side, reference.side)) + norm(sub(elbow, reference.points[2])) + norm(sub(bend, reference.points[4]))
+              : (sign < 0 ? 2 : 0) + (flip > 0 ? 2 : 0) - elbow[2]);
+            if (cost < score) {
+              best = { points: [O, base, elbow, joint, bend, hub, flange], side, x, z,
+                clamped: norm(sub(flange, end)) > 1e-5 };
+              score = cost;
+            }
+          }
+        }
+      }
+      return best;
     }
+
+    // CPU-only scan conversion. Each pose has one depth pass, so transparent
+    // surfaces are composited once per pixel even where the housings overlap.
+    const metal = [183, 196, 205], shell = [133, 149, 160], blue = [102, 188, 241],
+      seal = [36, 50, 62], steel = [88, 103, 114], rubber = [19, 31, 40];
+    const palettes = new Map();
+    function palette(rgb, ghost) {
+      const key = ghost || rgb;
+      if (palettes.has(key)) return palettes.get(key);
+      const tint = ghost ? ghost.match(/\w\w/g).map((v) => parseInt(v, 16)) : rgb;
+      const t = new Uint8ClampedArray(256 * 4);
+      for (let i = 0; i < 256; i++) {
+        const l = i / 155;
+        for (let j = 0; j < 3; j++)
+          t[i * 4 + j] = tint[j] * l + Math.max(0, l - 1) * 65;
+        t[i * 4 + 3] = ghost ? 7 + 20 * l : 255;
+      }
+      const lut = new Uint32Array(t.buffer);
+      palettes.set(key, lut);
+      return lut;
+    }
+
+    const buffer = document.createElement("canvas"), paint = buffer.getContext("2d");
+    let depth, pixels, rgba;
+    function raster(c, w, h, project, scale, right, up, eye, ghost) {
+      const moving = playing || drag || (follow && mode === "live");
+      const ratio = Math.min(moving ? 1.5 : 2, Math.sqrt((moving ? 1500000 : 2600000) / (w * h))),
+        W = Math.ceil(w * ratio), H = Math.ceil(h * ratio);
+      if (buffer.width !== W || buffer.height !== H || !pixels) {
+        buffer.width = W;
+        buffer.height = H;
+        pixels = paint.createImageData(W, H);
+        rgba = new Uint32Array(pixels.data.buffer);
+        depth = new Float32Array(W * H);
+      }
+      depth.fill(-Infinity);
+      rgba.fill(0);
+      let left = W, rightmost = 0, top = H, bottom = 0;
+      function triangle(a, b, d, lut) {
+        if (a[1] > b[1]) [a, b] = [b, a];
+        if (b[1] > d[1]) [b, d] = [d, b];
+        if (a[1] > b[1]) [a, b] = [b, a];
+        const start = Math.max(0, Math.ceil(a[1])), stop = Math.min(H, Math.ceil(d[1]));
+        if (start >= stop) return;
+        for (let y = start; y < stop; y++) {
+          const p = y < b[1] ? a : b, q = y < b[1] ? b : d,
+            t = (y - a[1]) / (d[1] - a[1]), s = (y - p[1]) / (q[1] - p[1]),
+            x0 = a[0] + (d[0] - a[0]) * t, x1 = p[0] + (q[0] - p[0]) * s,
+            lo = Math.max(0, Math.ceil(Math.min(x0, x1))), hi = Math.min(W, Math.ceil(Math.max(x0, x1)));
+          if (lo >= hi) continue;
+          left = Math.min(left, lo);
+          rightmost = Math.max(rightmost, hi);
+          top = Math.min(top, y);
+          bottom = Math.max(bottom, y + 1);
+          const z0 = a[2] + (d[2] - a[2]) * t, l0 = a[3] + (d[3] - a[3]) * t,
+            dz = (p[2] + (q[2] - p[2]) * s - z0) / (x1 - x0),
+            dl = (p[3] + (q[3] - p[3]) * s - l0) / (x1 - x0);
+          let z = z0 + (lo - x0) * dz, light = l0 + (lo - x0) * dl;
+          for (let i = y * W + lo; i < y * W + hi; i++, z += dz, light += dl) {
+            if (z <= depth[i]) continue;
+            depth[i] = z;
+            rgba[i] = lut[light | 0];
+          }
+        }
+      }
+      const vertex = (p) => {
+        const [x, y] = project(p);
+        return [x * ratio - 0.5, y * ratio - 0.5, dot(p, eye), 0];
+      };
+      const camera = (v) => [dot(v, right), dot(v, up), dot(v, eye)];
+      function light(x, y, z) {
+        const key = Math.max(0, -0.49 * x + 0.67 * y + 0.55 * z);
+        const specular = Math.max(0, -0.28 * x + 0.38 * y + 0.88 * z) ** 20;
+        return Math.min(255, 73 + 18 * y + 102 * key + 63 * specular + 44 * Math.max(0, x - z * 0.5));
+      }
+      // Revolve an axial profile. Each row defines distance, radius and
+      // material for the band leading to the next row. Distances are in mm.
+      function lathe(p, axis, profile, sides = 24) {
+        // Project each radial direction once, then reuse it across every ring.
+        const tangent = unit(cross(axis, Math.abs(axis[2]) < 0.9 ? Z : Y)),
+          u = camera(tangent), v = camera(cross(axis, tangent)), dirs = [],
+          [ax, ay, az] = camera(axis), px = (ratio * scale) / 1000;
+        for (let i = 0; i < sides; i++) {
+          const a = (i * 2 * PI) / sides;
+          dirs.push(add(mul(u, cos(a)), mul(v, sin(a))));
+        }
+        let prev;
+        for (let k = 0; k < profile.length; k++) {
+          const [z, r] = profile[k], center = vertex(along(p, axis, z / 1000));
+          const ring = dirs.map(([x, y, nz]) => [
+            center[0] + px * r * x, center[1] - px * r * y, center[2] + (r * nz) / 1000, 0,
+          ]);
+          if (prev) {
+            const [z0, r0, color] = profile[k - 1], lut = palette(color, ghost),
+              dz = z - z0, dr = r0 - r, length = Math.hypot(dz, dr);
+            for (let i = 0; i < sides; i++) {
+              const [x, y, nz] = dirs[i];
+              prev[i][3] = ring[i][3] = light(
+                (x * dz + ax * dr) / length, (y * dz + ay * dr) / length, (nz * dz + az * dr) / length,
+              );
+            }
+            for (let i = 0; i < sides; i++) {
+              const j = (i + 1) % sides;
+              if (r0) triangle(prev[i], prev[j], ring[i], lut);
+              if (r) triangle(ring[i], prev[j], ring[j], lut);
+            }
+          }
+          prev = ring;
+        }
+      }
+      function block(p, u, v, w, color) {
+        // Half-extent vectors in metres, with an orthogonal local basis.
+        const axes = [u, v, w], lut = palette(color, ghost);
+        for (let i = 0; i < 3; i++) {
+          const n = mul(axes[i], dot(axes[i], eye) > 0 ? 1 : -1),
+            mid = add(p, n), a = axes[(i + 1) % 3], b = axes[(i + 2) % 3],
+            face = [add(a, b), sub(a, b), mul(add(a, b), -1), sub(b, a)].map((r) => vertex(add(mid, r)));
+          const l = light(...camera(unit(n)));
+          for (const point of face) point[3] = l;
+          triangle(face[0], face[1], face[2], lut);
+          triangle(face[2], face[3], face[0], lut);
+        }
+      }
+      function finish(showBase) {
+        if (rightmost <= left) return;
+        if (ghost) {
+          const edge = new Uint8ClampedArray(4);
+          edge.set([...ghost.match(/\w\w/g).map((v) => parseInt(v, 16)), 211]);
+          const ink = new Uint32Array(edge.buffer)[0], step = Math.ceil(ratio * 1.15);
+          for (let y = top; y < bottom; y++)
+            for (let i = y * W + left; i < y * W + rightmost; i++) {
+              if (!rgba[i]) continue;
+              if (showBase) pixels.data[4 * i + 3] *= 3;
+              const z = depth[i] - 0.046;
+              if (depth[i - step] < z || depth[i + step] < z || depth[i - W * step] < z || depth[i + W * step] < z)
+                rgba[i] = ink;
+            }
+        }
+        // Keep interpolation at the cropped border clear of the last pose.
+        left = Math.max(0, left - 2);
+        top = Math.max(0, top - 2);
+        const width = Math.min(W, rightmost + 2) - left, height = Math.min(H, bottom + 2) - top;
+        paint.putImageData(pixels, 0, 0, left, top, width, height);
+        c.drawImage(buffer, left, top, width, height, left / ratio, top / ratio, width / ratio, height / ratio);
+      }
+      return { lathe, block, finish };
+    }
+    function robot({ lathe, block, finish }, { points, side, x, z }, grip, showBase) {
+      const [, base, elbow, joint, bend, wrist, end] = points;
+      // Axes two through four are parallel. Their mathematical origins lie
+      // on one plane. The two tubes sit in different planes along these axes.
+      const high = (p) => along(p, side, 0.17), low = (p) => along(p, side, 0.04);
+      function housing(p, axis, r, a, b) {
+        lathe(p, axis, [
+          [a, 0, seal], [a, r * 0.91, seal], [a + 4, r * 0.91, steel], [a + 5, r * 0.97, shell],
+          [a + 9, r, shell],
+          [b - 13, r, shell], [b - 8, r * 0.95, seal], [b - 8, r * 0.88, blue],
+          [b - 5, r * 0.88, blue], [b - 2, r * 0.81, blue], [b, r * 0.72, blue],
+          [b + 1.8, r * 0.56, blue], [b + 3, r * 0.32, blue], [b + 3.35, 0],
+        ]);
+      }
+      function link(a, b, radius, length) {
+        const axis = unit(sub(b, a)), r = radius, l = length * 1000;
+        lathe(a, axis, [
+          [0, 0, shell], [0, r + 12, shell], [62, r + 12, shell], [89, r + 5, shell],
+          [99, r + 5, seal], [101, r + 5, steel], [104, r, metal],
+          [l - 104, r, steel], [l - 101, r + 5, seal], [l - 99, r + 5, shell],
+          [l - 89, r + 5, shell], [l - 62, r + 12, shell], [l, r + 12, shell], [l, 0],
+        ]);
+      }
+      if (showBase) {
+        // Mounting bolts in station/code/geometry.py, transformed from the table into base space.
+        lathe(O, Z, [[0, 0, steel], [0, 102, steel], [7, 102, shell], [10, 99, shell], [10, 0]]);
+        for (const theta of [0.65, -0.65, 2.48, -2.48]) {
+          const a = theta - Math.atan2(0.00647497, -0.99997904);
+          lathe([0.086 * cos(a), 0.086 * sin(a), 0], Z, [[10, 5.3, steel], [13, 5.3, seal], [13, 0]], 6);
+        }
+        lathe(O, Z, [
+          [8, 0, seal], [8, 79, seal], [15, 79, metal], [18, 76, shell],
+          [58, 76, steel], [64, 73, seal], [69, 73, shell], [74, 76, shell],
+          [131, 76, shell], [186, 70, shell], [186, 0],
+        ]);
+      }
+      housing(base, mul(side, -1), 78, -94, 78);
+      housing(high(base), side, 78, -76, 78);
+      link(high(base), high(elbow), 49, upper);
+      housing(high(elbow), side, 70, -70, 71);
+      housing(low(elbow), mul(side, -1), 66, -60, 66);
+      link(low(elbow), low(joint), 43, fore);
+      housing(low(joint), mul(side, -1), 56, -68, 58);
+      const wristAxis = unit(sub(wrist, bend));
+      housing(bend, side, 54, -66.15, 54);
+      housing(wrist, wristAxis, 54, -70, 54);
+      lathe(wrist, z, [
+        [0, 0, shell], [0, 50, shell], [54, 50, seal], [58, 50, shell],
+        [62, 49, shell], [78, 49, shell], [89, 42, steel], [93, 42, seal],
+        [98, 39, metal], [113, 39, steel], [116.55, 36, steel], [116.55, 0],
+      ]);
+      gripper(lathe, block, end, x, z, grip);
+      finish(showBase);
+    }
+    function gripper(lathe, block, end, x, z, grip) {
+      const y = cross(z, x), at = (a, b) => along(along(end, x, a / 1000), z, b / 1000);
+      lathe(end, z, [
+        [0, 0, metal], [0, 42, metal], [5.8, 42, seal], [5.8, 37, seal],
+        [16.8, 37, steel], [19, 39, steel], [25, 39, seal], [31, 33, seal],
+        [60, 31, rubber], [64, 28, rubber], [64, 0],
+      ]);
+      block(at(-1.67, 66), mul(x, 0.038), mul(y, 0.021), mul(z, 0.014), seal);
+      // 2F-85 mimic joints and installed pad bounds from chain.json.
+      const angle = (1 - Math.min(1, Math.max(0, grip ?? 0.5))) * 0.7882602;
+      function bar(a, b, width, thickness, material) {
+        const diff = sub(b, a), normal = unit(cross(y, diff));
+        block(mul(add(a, b), 0.5), mul(diff, 0.5), mul(y, width / 2000), mul(normal, thickness / 2000), material);
+      }
+      for (const sign of [-1, 1]) {
+        const outer = at(sign * 30.602 - 1.666, 71.417), inner = at(sign * 12.7 - 1.666, 77.933),
+          link = rotate(sub(at(sign * 37.157, 43.422), end), y, -sign * angle),
+          tip = add(outer, link), knuckle = add(inner, link),
+          finger = (a, b) => along(along(tip, x, sign * a / 1000), z, b / 1000);
+        bar(outer, tip, 19, 14, steel);
+        bar(inner, knuckle, 14, 9, seal);
+        bar(tip, knuckle, 18, 13, steel);
+        bar(tip, finger(-8, 62), 22, 15, seal);
+        for (const p of [outer, tip])
+          lathe(p, y, [[-13, 0, metal], [-13, 7, steel], [13, 7, metal], [13, 0]], 10);
+        block(finger(-14.509, 73.286), mul(x, 0.0115), mul(y, 0.0155), mul(z, 0.017735), steel);
+        block(finger(-24.5, 73.286), mul(x, 0.00151), mul(y, 0.0156), mul(z, 0.0178), rubber);
+      }
+    }
+
     function surface(canvas) {
       const w = canvas.clientWidth,
         h = canvas.clientHeight,
@@ -658,14 +1005,13 @@
       ctx.clearRect(0, 0, w, h);
       return [ctx, w, h];
     }
-    let yaw = 0.31,
-      pitch = 0.43,
+    let yaw, pitch,
       zoom = 1,
       pan = [0, 0],
       drag;
     const view = $("view");
     for (const [name, angles] of Object.entries({
-      Iso: [0.31, 0.5],
+      Iso: [3.09, 0.28],
       Top: [0, PI / 2],
       Front: [0, 0],
       Side: [PI / 2, 0],
@@ -682,6 +1028,33 @@
       $("presets").append(btn);
       if (name === "Iso") btn.click();
     }
+    const scene = document.querySelector(".scene"), detail = $("detail");
+    function magnify(factor) {
+      zoom = Math.min(14, Math.max(0.3, zoom * factor));
+      dirty = true;
+    }
+    $("zoomIn").onclick = () => magnify(1.2);
+    $("zoomOut").onclick = () => magnify(1 / 1.2);
+    $("resetView").onclick = () => $("presets").firstElementChild.click();
+    $("expand").onclick = () => {
+      const full = scene.classList.toggle("full");
+      $("expand").setAttribute("aria-pressed", full);
+      text("expand", full ? "⛶ 还原视口" : "⛶ 放大 / 全屏");
+      document.querySelectorAll("header, .charts, .timeline, .lower").forEach((el) => (el.inert = full));
+      dirty = statsDirty = true;
+    };
+    detail.onclick = () => {
+      const open = detail.getAttribute("aria-expanded") !== "true";
+      detail.setAttribute("aria-expanded", open);
+      text("detailToggle", open ? "收起" : "展开");
+      dirty = true;
+    };
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      if (detail.getAttribute("aria-expanded") === "true") detail.click();
+      else if (scene.classList.contains("full")) $("expand").click();
+    });
+    new ResizeObserver(() => (dirty = true)).observe(view);
     view.oncontextmenu = (e) => e.preventDefault();
     view.onpointerdown = (e) => {
       view.setPointerCapture(e.pointerId);
@@ -696,38 +1069,38 @@
       else {
         yaw += dx * 0.008;
         pitch = Math.min(PI / 2, Math.max(-PI / 2, pitch + dy * 0.008));
-        document.querySelector(".on")?.classList.remove("on");
+        document.querySelector("#presets .on")?.classList.remove("on");
       }
       dirty = true;
     };
-    view.onlostpointercapture = () => (drag = null);
+    view.onlostpointercapture = () => {
+      drag = null;
+      dirty = true;
+    };
     view.onwheel = (e) => {
       e.preventDefault();
-      zoom = Math.min(14, Math.max(0.3, zoom * Math.exp(-e.deltaY * 0.001)));
-      dirty = true;
+      magnify(Math.exp(-e.deltaY * 0.001));
     };
     $("layers").onchange = () => (dirty = true);
     function render() {
-      const [c, w, h] = surface(view),
-        f = preview?.new || frames[pos];
-      if (!f) return;
+      let [c, w, h] = surface(view);
+      const f = preview?.new || frames[pos];
+      if (!f || !w || !h) return;
       const on = layers.map((x) => x.checked),
         j = f.joints?.length === 6 ? f.joints : null,
         rpy = f.rotation === "rpy",
         real = j ? fk(j) : visual(f.state, rpy);
-      const center = [f.state[0] * 0.48, f.state[1] * 0.48, 0.41],
+      const center = [real.points[6][0] * 0.5, real.points[6][1] * 0.5, 0.4],
         right = [cos(yaw), sin(yaw), 0],
         up = [-sin(yaw) * sin(pitch), cos(yaw) * sin(pitch), cos(pitch)],
-        eye = cross(right, up);
-      const project = (
-        p,
-        origin = center,
-        k = Math.min(w * 0.55, h * 0.91) * zoom,
-        offset = [w * 0.46 + pan[0], h * 0.5 + pan[1]],
-      ) => {
-        let d = sub(p, origin),
-          s = (k * 3.3) / Math.max(0.15, 3.3 - dot(d, eye));
-        return add(offset, [dot(right, d) * s, -dot(up, d) * s]);
+        eye = cross(right, up),
+        bounds = [...real.points, along(real.points[6], real.z, 0.22), along(real.points[2], real.side, 0.17)],
+        extent = (axis) => Math.max(...bounds.map((p) => Math.abs(dot(sub(p, center), axis)))) + 0.105,
+        scale = Math.min(w * 0.57, h * 0.93, (w * 0.43) / extent(right), (h * 0.48) / extent(up)) * zoom,
+        screen = [w * 0.445 + pan[0], h * 0.51 + pan[1]];
+      const project = (p, origin = center, k = scale, offset = screen) => {
+        const d = sub(p, origin);
+        return [offset[0] + dot(right, d) * k, offset[1] - dot(up, d) * k];
       };
       function line(pts, color, width = 1, dash = []) {
         c.strokeStyle = color;
@@ -762,20 +1135,38 @@
           2,
         );
       }
-      for (let i = -15; i <= 15; i++) {
-        let a = i / 10;
-        for (const ps of [
-          [
-            [a, -1.5, 0],
-            [a, 1.5, 0],
-          ],
-          [
-            [-1.5, a, 0],
-            [1.5, a, 0],
-          ],
-        ])
-          path(ps, i % 5 ? "#7093aa26" : "#79abc049");
+      // Table coordinates are independent of the base-frame telemetry.
+      const table = (x, y, z = 0) => rotate([x - 0.1864, y - 0.504, z + 0.002], Z, -Math.atan2(0.00647497, -0.99997904));
+      const corners = [[-0.8, -0.2], [1.2, -0.2], [1.2, 1.2], [-0.8, 1.2]];
+      function face(points, color) {
+        c.beginPath();
+        for (const p of points) c.lineTo(...project(p));
+        c.closePath();
+        c.fillStyle = color;
+        c.fill();
       }
+      const desk = corners.map(([x, y]) => table(x, y));
+      for (let i = 0; i < 4; i++) {
+        const a = desk[i], b = desk[(i + 1) % 4];
+        if (dot(cross(sub(b, a), Z), eye) > 0)
+          face([a, b, along(b, Z, -0.04), along(a, Z, -0.04)], "#102536");
+      }
+      face(desk, "#244256");
+      for (let i = -8; i <= 12; i++) {
+        const a = i / 10, color = i % 5 ? "#81afc322" : "#91c0d739";
+        path([table(a, -0.2), table(a, 1.2)], color);
+        if (i >= -2) path([table(-0.8, a), table(1.2, a)], color);
+      }
+      path([...desk, desk[0]], "#6a93a8");
+      c.save();
+      c.translate(...project(O));
+      c.scale(scale, Math.max(0.01, scale * Math.abs(sin(pitch))));
+      const shadow = c.createRadialGradient(0, 0, 0.07, 0, 0, 0.22);
+      shadow.addColorStop(0, "#05121fee");
+      shadow.addColorStop(1, "#05121f00");
+      c.fillStyle = shadow;
+      c.fillRect(-0.22, -0.22, 0.44, 0.44);
+      c.restore();
       const box = f.workspace || [
         [-0.8, 0.8],
         [-0.65, 0.65],
@@ -789,43 +1180,13 @@
           z[i] = box[i][1];
           path([a, z], "#62bfce66", 1, [5, 5]);
         }
-      function robot({ points, x, z }, grip, col, solid = false) {
-        const size = Math.min(2.2, Math.max(0.62, (h / 420) * zoom)),
-          end = points.at(-1);
-        c.save();
-        c.globalAlpha = solid ? 1 : 0.24;
-        for (let i = 1; i < points.length; i++) {
-          const pair = points.slice(i - 1, i + 1),
-            a = project(pair[0]),
-            b = project(pair[1]),
-            r = (i === 1 ? 17 : i < 4 ? 11 : 7) * size;
-          if (solid) {
-            const v = unit(sub(a, b)),
-              t = mul([-v[1], v[0]], r),
-              g = c.createLinearGradient(...sub(a, t), ...add(a, t));
-            ["#526e88", "#ccdfeb", "#f2f8ff", "#829faf", "#355063"].forEach((s, k) => g.addColorStop(k / 4, s));
-            line([a, b], "#0b1a27", 2 * r + 3);
-            line([a, b], g, r * 2);
-            disc(a, r + 2, "#314e66");
-            disc(a, r, "#a3c1d5");
-            disc(a, r * 0.77, "#44647d");
-            disc(a, r * 0.55, "#83aec6");
-          } else path(pair, col, 1.45 * r);
-        }
-        const tool = add(end, mul(z, 0.045)),
-          l = 0.012 + Math.max(0, Math.min(1, grip ?? 0.5)) * 0.04;
-        path([end, tool], col, 9 * size);
-        for (let sign of [-1, 1]) {
-          let a = add(tool, mul(x, l * sign));
-          path([tool, a, add(a, mul(z, 0.07))], col, 4 * size);
-        }
-        c.restore();
-      }
+      const model = (pose, grip, tint) =>
+        robot(raster(c, w, h, project, scale, right, up, eye, tint), pose, grip, !tint || !on[0]);
       const target = f.guard ? red : colors[3],
         v = f.a_vla,
         e = f.a_exec;
       if (on[0]) {
-        robot(real, f.state[6], colors[0], true);
+        model(real, f.state[6]);
         if (!preview)
           path(
             frames
@@ -836,8 +1197,9 @@
             2.5,
           );
       }
-      if (on[1]) robot(visual(v.at(-1), rpy), v.at(-1)[6], colors[1]);
-      if (on[3]) robot(visual(e.at(-1), rpy), e.at(-1)[6], target);
+      if (on[1]) model(visual(v.at(-1), rpy, real), v.at(-1)[6], colors[1]);
+      if (on[3]) model(visual(e.at(-1), rpy, real), e.at(-1)[6], target);
+      const arrowTips = v.map((a, i) => along(xyz(a), xyz(sub(e[i], a)), +$("scale").value));
       function trajectories(pr) {
         const trace = (poses, col, dash = []) => {
           const p = poses.map((x) => pr(xyz(x)));
@@ -853,8 +1215,7 @@
         if (on[2])
           v.forEach((a, i) => {
             if (i % 3 && i !== v.length - 1) return;
-            const end = add(xyz(a), mul(xyz(sub(e[i], a)), +$("scale").value));
-            arrow(pr(xyz(a)), pr(end), colors[2]);
+            arrow(pr(xyz(a)), pr(arrowTips[i]), colors[2]);
           });
       }
       trajectories((p) => project(p));
@@ -867,28 +1228,36 @@
         c.fillStyle = color;
         c.fillText("XYZ"[i], b[0] + 4, b[1] - 3);
       });
-      const iw = Math.min(213, w * 0.34),
-        ih = Math.min(129, h * 0.36),
-        left = w - iw - 10,
-        top = h - ih - 6;
-      c.save();
-      c.beginPath();
-      c.roundRect(left, top, iw, ih, 9);
-      c.fillStyle = "#091925e8";
-      c.fill();
-      c.clip();
-      const points = [...v, ...e, ...(f.guard ? f.a_raw : []), ...(preview ? preview.prev.a_exec : [])].map(xyz),
+      // Independent orthographic fit includes amplified arrow tips and the prior probe.
+      const [detailContext, iw, ih] = surface($("detailView"));
+      c = detailContext;
+      const expanded = detail.getAttribute("aria-expanded") === "true",
+        points = [...v, ...e, ...(f.guard ? f.a_raw : []), ...(preview ? preview.prev.a_exec : []),
+          ...(on[2] ? arrowTips : [])].map(xyz),
         mid = mul(points.reduce(add, O), 1 / points.length);
+      text("detailTitle", preview ? (iw < 180 ? "探针 · 旧版紫线" : "探针 · 紫虚线为上版") : "轨迹细节 · C=" + v.length);
       const offsets = points.map((p) => project(p, mid, 1, [0, 0]));
-      const k = Math.min(
-        (iw - 22) / 2 / Math.max(0.002, ...offsets.map((p) => Math.abs(p[0]))),
-        (ih - 34) / 2 / Math.max(0.002, ...offsets.map((p) => Math.abs(p[1]))),
-      );
-      trajectories((p) => project(p, mid, k, [left + iw / 2, top + ih / 2 + 9]));
-      c.fillStyle = "#bed3e4";
-      c.fillText(preview ? "探针 · 紫虚线为上版" : "轨迹细节 · C=" + v.length, left + 9, top + 16);
-      c.restore();
-      text("fk", j ? "Joint FK" : "EEF Visual IK");
+      const pad = expanded ? 58 : 13,
+        k = Math.min(
+          Math.max(1, iw - 2 * pad) / 2 / Math.max(0.002, ...offsets.map((p) => Math.abs(p[0]))),
+          Math.max(1, ih - 2 * pad - 24) / 2 / Math.max(0.002, ...offsets.map((p) => Math.abs(p[1]))),
+        );
+      if (expanded) {
+        const mm = 10 ** Math.floor(Math.log10(70000 / k)), spacing = k * mm / 1000;
+        for (let x = 14; x < iw - 10; x += spacing) line([[x, 42], [x, ih - 32]], "#274051", 0.7);
+        for (let y = ih - 32; y > 42; y -= spacing) line([[14, y], [iw - 10, y]], "#274051", 0.7);
+        c.font = "12px monospace";
+        c.fillStyle = "#b2cbdc";
+        c.fillText("每格 " + mm + " mm", 14, ih - 11);
+        const labels = [["VLA", colors[1]], ["最终", target], ["Δ ×" + $("scale").value, colors[2]]];
+        if (preview) labels.push(["上版", previous]);
+        labels.forEach(([name, color], i) => {
+          c.fillStyle = color;
+          c.fillText(name, iw - 53 * (labels.length - i), ih - 11);
+        });
+      }
+      trajectories((p) => project(p, mid, k, [iw / 2, ih / 2 + 12]));
+      text("fk", j ? "Joint FK" : real.clamped ? "EEF Visual IK · 超出可达域" : "EEF Visual IK");
       text(
         "where",
         (preview ? "PROBE 01" : "OBS " + (pos + 1)) + "   /   " + (f.workspace ? "法兰工作区" : "示意边界"),

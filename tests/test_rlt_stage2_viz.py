@@ -16,6 +16,7 @@ sys.path[:0] = PATHS
 from collections import Counter
 from contextlib import contextmanager
 import json
+import shutil
 import subprocess
 import threading
 import time
@@ -62,6 +63,58 @@ def test_no_cdn():
     assert "https://" not in html
     assert "script src" not in html
     assert "stylesheet" not in html
+    assert sum(p.stat().st_size for p in viz.HTML.parent.rglob("*") if p.is_file()) < 250_000
+    for path in viz.HTML.parent.rglob("*.js"):
+        assert "http://" not in path.read_text()
+        assert "https://" not in path.read_text()
+
+
+def test_dashboard_geometry():
+    """Run the shipped JS model without a display, robot, or an external asset directory."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is needed to evaluate the inline model")
+    html = viz.HTML.read_text()
+    model = html[html.index("const add =") : html.index("function surface(")]
+    js = (
+        """
+    const document = {createElement: () => ({getContext: () => null})};
+    """
+        + model
+        + """
+    const q = fk([0.3, -1.25, 1.3, -1.6, -1.4, 0.5]);
+    function gap(value) {
+      const pads = [];
+      gripper(() => {}, (p, u, v, w, color) => {
+        if (color === rubber) pads.push([p[0] - norm(u), p[0] + norm(u)]);
+      }, O, X, Z, value);
+      return pads[1][0] - pads[0][1];
+    }
+    const links = [];
+    robot({
+      lathe(p, axis, profile) {
+        if (profile.at(-1)[0] > 500) links.push(p);
+      }, block() {}, finish() {}
+    }, q, 1, true);
+    const pose = visual([0.58, -0.12, 0.26, 3.08, 0.04, 0.12], false);
+    console.log(JSON.stringify({
+      q, links, gaps: [gap(1), gap(0)], end: pose.points[6],
+      lengths: pose.points.slice(1).map((p,i) => norm(sub(p, pose.points[i])))
+    }));
+    """
+    )
+    result = subprocess.run([node], input=js, text=True, capture_output=True, timeout=10, check=True)
+    data = json.loads(result.stdout)
+    # Independent station/manifests/chain.json product of a @ Rz(q) @ b, in the robot base frame.
+    q = data["q"]
+    np.testing.assert_allclose(q["points"][-1], [-0.78478092, -0.44578879, 0.61625568], atol=1e-7)
+    np.testing.assert_allclose(q["x"], [0.20530703, 0.96875382, -0.13915838], atol=1e-7)
+    np.testing.assert_allclose(q["z"], [0.06980573, -0.15631994, -0.98523664], atol=1e-7)
+    offsets = np.array(data["links"]) - q["points"][1:3]
+    np.testing.assert_allclose(offsets, np.outer([0.17, 0.04], q["side"]), atol=1e-8)
+    np.testing.assert_allclose(data["gaps"], [0.0835, 0], atol=1e-5)
+    np.testing.assert_allclose(data["lengths"], [0.1807, 0.6127, 0.57155, 0.17415, 0.11985, 0.11655])
+    np.testing.assert_allclose(data["end"], [0.58, -0.12, 0.26])
 
 
 @contextmanager
