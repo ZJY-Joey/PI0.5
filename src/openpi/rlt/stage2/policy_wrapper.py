@@ -12,10 +12,13 @@ import torch
 
 from openpi.rlt.stage2.buffer import EpisodeTransitionBuilder
 from openpi.rlt.stage2.buffer import Observation
+from openpi.rlt.stage2.buffer import with_pending
+from openpi.rlt.stage2.config import RTC_LEAD
 from openpi.rlt.stage2.config import Stage2Config
 from openpi.rlt.stage2.networks import Stage2Actor
 from openpi.rlt.stage2.safety import SafetyAbortError
 from openpi.rlt.stage2.safety import UR10eSafetyGuard
+from openpi.rlt.stage2.safety import bound_gripper
 
 DEFAULT = Stage2Config()
 
@@ -60,6 +63,7 @@ class RLTStage2Policy(BasePolicy):
             "execution_horizon": self.c.chunk_length,
             "rtc": self.c.rtc,
             "rtc_mode": "v2",
+            "rlt_rtc_lead": RTC_LEAD if self.c.rtc and self.journal is not None else None,
             "rtc_denoise_steps": self.c.denoise_steps,
             "rtc_training_max_delay": 15,
             "training": self.journal is not None,
@@ -99,6 +103,7 @@ class RLTStage2Policy(BasePolicy):
         obs = []
         actions = []
         sources = []
+        queues = []
         c = self.c.chunk_length
         for block in packet["blocks"]:
             decision = block["decision"]
@@ -108,11 +113,33 @@ class RLTStage2Policy(BasePolicy):
             executed = self.runtime.normalize_actions(block["executed"])
             if executed.shape != (c, 7):
                 raise ValueError("unconfirmed or partial action block")
+            if self.c.rtc:
+                # The actor selected the suffix at prefetch time. Check both the model's
+                # committed prefix and the driver's acknowledged offset before recording it.
+                delay = block.get("offset", 0 if source == "human" else None)
+                decision = dict(decision)
+                if (
+                    type(delay) is not int or delay not in (0, RTC_LEAD)
+                    or decision.pop("prefix_delay", None) != delay
+                    or np.shape(decision["reference"]) != (50, 7)
+                    or (delay and (not actions or source == "human" or sources[-1] == "human"))
+                    or (not delay and actions and source != "human" and sources[-1] != "human")
+                    or block["update_step"] != self.step
+                ):
+                    raise ValueError("Inconsistent RTC decision, policy version or handoff")
+                pending = np.zeros((RTC_LEAD, 8), np.float32)
+                if delay:
+                    if not np.allclose(decision["reference"][:delay], actions[-delay:], rtol=0, atol=1e-4):
+                        raise ValueError("RTC prefix differs from the preceding executed tail")
+                    pending[:, :7] = actions[-delay:]
+                    pending[:, 7] = 1
+                queues.append(pending)
+                decision["reference"] = decision["reference"][delay : delay + c]
             actions.extend(executed)
             sources.extend([source] * c)
             obs.append(Observation(**decision))
             frames = block["intermediate"]
-            if len(frames) != c - 1:
+            if len(frames) != c - 1 or (self.c.rtc and any(f is not None for f in frames)):
                 raise ValueError("invalid intermediate observations")
             for i, frame in enumerate(frames, 1):
                 obs.append(
@@ -122,6 +149,8 @@ class RLTStage2Policy(BasePolicy):
                 )
         obs.append(self.runtime.extract_token_and_ref_actions(packet["final"]))
         rows = EpisodeTransitionBuilder(self.c).build(obs, actions, sources, packet["success"])
+        if self.c.rtc:
+            rows = with_pending(rows, queues, c)
         self.journal.append(rows)
         if self.monitor:
             try:
@@ -162,9 +191,22 @@ class RLTStage2Policy(BasePolicy):
         phys = self.runtime.unnormalize_actions
         raw, baseline = phys(proposal), phys(ref)
         try:
+            # The measured state remains the model and replay input. During prefetch
+            # it trails the last servo command, which precedes the six pending targets.
+            origin = obs["state"]
+            if "rtc_last_command" in obs:
+                if not (self.c.rtc and self.journal is not None and obs.get("record") and start == RTC_LEAD):
+                    raise ValueError("Unexpected RTC command feedback")
+                last = np.asarray(obs["rtc_last_command"])
+                if last.shape != (7,) or not np.isfinite(last).all():
+                    raise ValueError("Invalid RTC last command")
+                tracking = self.guard.reason(last[None], origin, last[None])
+                if tracking:
+                    raise SafetyAbortError(f"tracking {tracking}")
+                origin = last
             actions, reason = self.guard.enforce(
                 raw,
-                obs["state"],
+                origin,
                 baseline,
                 residual=proposal - ref if self.c.actor_mode == "zero_init_residual" else None,
                 limit=self.c.residual_limit,
@@ -173,18 +215,23 @@ class RLTStage2Policy(BasePolicy):
             if self.monitor:
                 self._observe(obs, info, start, baseline, raw, None, str(exc))
             raise
+        # Preserve the proposal for diagnostics and apply the same grip saturation as the capture backend.
+        commands = bound_gripper(actions)
         if self.monitor:
-            self._observe(obs, info, start, baseline, raw, actions, reason)
+            self._observe(obs, info, start, baseline, raw, commands, reason)
         result = {
-            "actions": actions,
+            "actions": commands,
+            "gripper_clipped": int(np.count_nonzero(commands[:, 6] != actions[:, 6])),
             "fallback": reason,
             "step": self.step,
             "mode": "rlt_actor" if active else "vla_only",
         }
         if obs.get("record"):
-            if self.journal is None or start:
-                raise ValueError("training requires stop-and-go and a journal")
+            if self.journal is None or (start and (not self.c.rtc or start != RTC_LEAD)):
+                raise ValueError("Recording requires a journal and a matching training schedule")
             result["decision"] = asdict(info)
+            if self.c.rtc:
+                result["decision"]["prefix_delay"] = start
         return result
 
     def _observe(self, *args):
@@ -202,4 +249,11 @@ class RLTStage2Policy(BasePolicy):
             return {"checkpoint_requested": True}
         if "episode" in obs:
             return self.commit_episode(obs["episode"])
-        return self.predict(obs)
+        try:
+            return self.predict(obs)
+        except SafetyAbortError as exc:
+            if not (self.c.rtc and self.journal is not None and obs.get("record") and obs.get("rtc_rollout")):
+                raise
+            # No trajectory in this response. The rollout stops and discards the
+            # incomplete episode, but the socket can be used after operator reset.
+            return {"rtc_abort": str(exc)}

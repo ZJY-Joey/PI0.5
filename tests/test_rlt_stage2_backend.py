@@ -501,3 +501,131 @@ def test_legacy_final_keeps_original_50_to_10_contract(bus):
     assert bus.events[-1]["steps"] == 10
     assert "offset" not in bus.events[-1]
     assert bus.node.capture_init_state == "idle"
+
+
+class RTCInference(Inference):
+    def get_server_metadata(self):
+        return dict(super().get_server_metadata(), rtc=True, rtc_mode="v2", rlt_rtc_lead=6)
+
+    def infer(self, request):
+        if "episode" in request or "checkpoint" in request:
+            return super().infer(request) if "episode" in request else {}
+        result = super().infer(request)
+        if request.get("prefix_delay"):
+            assert request["prefix_delay"] == 6
+            np.testing.assert_allclose(request["prefix_actions"], result["actions"][:6], atol=1e-6)
+        return result
+
+
+def run_training(bus, monkeypatch, events, *, count=10, limit=60, client=None):
+    from concurrent.futures import Future
+
+    from openpi.rlt.stage2 import rtc_rollout
+
+    class ClockedWorker:
+        def submit(self, fn, obs):
+            f = Future()
+            f.set_result(fn(obs))
+            return f
+
+    def interrupt():
+        if events and len(bus.dispatch) >= events[0][0]:
+            return events.pop(0)[1]
+        return None
+
+    monkeypatch.setattr(rtc_rollout, "ThreadPoolExecutor", lambda **kw: nullcontext(ClockedWorker()))
+    monkeypatch.setattr(rtc_rollout, "time", bus)
+    keys = env.CallbackRewardProvider(lambda obs: None)
+    keys.poll_interrupt = interrupt
+    bus.client = client or RTCInference(count)
+    backend = bus.backend_env()
+    return env.collect_episode(bus.client, backend, keys, env.KeyboardIntervention(), train_rtc=True, max_steps=limit)
+
+
+@pytest.mark.parametrize("count", [10, 20])
+def test_rtc_training_continuous_and_aligned(bus, monkeypatch, count):
+    assert run_training(bus, monkeypatch, [(2 * count + 1, "success")], count=count) == {"transitions": 3}
+    blocks = bus.client.episode["blocks"]
+    assert [b["offset"] for b in blocks] == [0, 6, 6]
+    np.testing.assert_allclose(
+        np.concatenate([b["executed"] for b in blocks])[:, 0], np.arange(1, count * 3 + 1) * 0.0005, atol=1e-6
+    )
+    assert len(bus.dispatch) == 3 * count
+    assert np.max(np.diff(bus.dispatch)) < TICK + 0.002
+    assert [e["settled"] for e in bus.events if e["kind"] == "complete"] == [False, False, True]
+    assert bus.node.policy_session is None
+
+
+@pytest.mark.parametrize("when", [2, 6, 7, 12, 16, 20, 26])
+def test_rtc_training_cancel_unstarted(bus, monkeypatch, when):
+    run_training(bus, monkeypatch, [(when, "failure")])
+    assert not bus.client.episode["success"]
+    assert len(bus.client.episode["blocks"]) == (when + 9) // 10
+    assert len(bus.dispatch) == ((when + 9) // 10) * 10
+    assert bus.node.policy_session is None
+
+
+def test_rtc_training_manual_boundary(bus, monkeypatch):
+    run_training(bus, monkeypatch, [(7, "intervene"), (13, "intervene"), (23, "success")])
+    blocks = bus.client.episode["blocks"]
+    assert [b["source"] for b in blocks] == ["online", "human", "online"]
+    assert [b.get("offset", 0) for b in blocks] == [0, 0, 0]
+    assert len(bus.dispatch) == 30
+
+
+@pytest.mark.parametrize("key", ["discard", "stop", None])
+def test_rtc_training_unlabelled_dropped(bus, monkeypatch, key):
+    if key == "stop":
+        with pytest.raises(KeyboardInterrupt):
+            run_training(bus, monkeypatch, [(4, key)])
+    else:
+        assert run_training(bus, monkeypatch, [(4, key)], limit=20) == {"transitions": 0}
+    assert len(bus.dispatch) == (4 if key else 20)
+    assert bus.client.episode is None
+    assert bus.node.policy_session is None
+
+
+@pytest.mark.parametrize("fault", ["prefix", "ack", "stale", "late", "last_target", "missing_target"])
+def test_rtc_training_bad_handoff(bus, monkeypatch, fault):
+    ack = robot.PolicyBackendClient._on_ack
+
+    def corrupt(self, msg):
+        e = json.loads(msg.data)
+        if e["kind"] == "prefetch":
+            if fault == "last_target":
+                e["last_target"][0] += 0.01
+            if fault == "missing_target":
+                del e["last_target"]
+            if fault == "prefix":
+                e["previous_actions"][0][0] += 0.01
+            if fault == "stale":
+                e["capture"] -= 1
+            if fault == "late":
+                bus.now += 0.22
+        if e["kind"] == "complete" and fault == "ack":
+            e["offset"] += 1
+        ack(self, SimpleNamespace(data=json.dumps(e)))
+
+    monkeypatch.setattr(robot.PolicyBackendClient, "_on_ack", corrupt)
+    with pytest.raises(RuntimeError):
+        run_training(bus, monkeypatch, [(25, "success")])
+    assert bus.client.episode is None
+    assert bus.node.policy_session is None
+
+
+def test_rtc_guard_abort_stops_without_episode(bus, monkeypatch):
+    from openpi.rlt.stage2.safety import SafetyAbortError
+
+    class Rejected(RTCInference):
+        def infer(self, request):
+            if request.get("prefix_delay"):
+                assert request["rtc_rollout"]
+                np.testing.assert_allclose(request["rtc_last_command"][:6], bus.events[-1]["last_target"])
+                return {"rtc_abort": "tracking translation"}
+            return super().infer(request)
+
+    with pytest.raises(SafetyAbortError, match="tracking translation"):
+        run_training(bus, monkeypatch, [], client=Rejected(10))
+    assert bus.node.policy_session is None
+    assert bus.client.episode is None
+    assert len(bus.dispatch) < 10

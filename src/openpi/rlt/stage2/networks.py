@@ -3,15 +3,16 @@
 import torch
 from torch import nn
 
+from openpi.rlt.stage2.config import RTC_LEAD
 from openpi.rlt.stage2.config import Stage2Config
 
 DEFAULT = Stage2Config()
 
 
 class InputFusionEncoder(nn.Module):
-    def __init__(self, c):
+    def __init__(self, c, extra_state=0):
         super().__init__()
-        dims = (c.z_rl_dim, c.proprio_dim, c.chunk_length * c.action_dim)
+        dims = (c.z_rl_dim, c.proprio_dim + extra_state, c.chunk_length * c.action_dim)
         self.concat = c.input_fusion == "concat_ln"
         if self.concat:
             self.width = sum(dims)
@@ -31,9 +32,9 @@ class InputFusionEncoder(nn.Module):
 
 
 class ChunkNet(nn.Module):
-    def __init__(self, c, out):
+    def __init__(self, c, out, *, extra_state=0):
         super().__init__()
-        self.fusion = InputFusionEncoder(c)
+        self.fusion = InputFusionEncoder(c, extra_state)
         width = self.fusion.width
         layers = []
         for _ in range(c.mlp_num_layers):
@@ -71,9 +72,14 @@ class Stage2Actor(ChunkNet):
 class TwinQCritic(nn.Module):
     def __init__(self, c=DEFAULT):
         super().__init__()
-        self.qs = nn.ModuleList(ChunkNet(c, 1) for _ in range(c.num_qs))
+        self.extra_state = RTC_LEAD * (c.action_dim + 1) if c.rtc else 0
+        self.qs = nn.ModuleList(ChunkNet(c, 1, extra_state=self.extra_state) for _ in range(c.num_qs))
 
-    def forward(self, z, state, action):
+    def forward(self, z, state, action, pending=None):
+        if self.extra_state:
+            # The dashboard probe is captured on a first decision with no pending actions.
+            queue = state.new_zeros(len(state), self.extra_state) if pending is None else pending.flatten(1)
+            state = torch.cat((state, queue), dim=1)
         return torch.cat([q(z, state, action) for q in self.qs], dim=1)
 
     @torch.no_grad()

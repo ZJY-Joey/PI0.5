@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from openpi.rlt.config import sha
+from openpi.rlt.stage2.config import RTC_LEAD
 from openpi.rlt.stage2.config import Stage2Config
 from openpi.rlt.stage2.config import atomic_file
 
@@ -29,6 +30,23 @@ class ChunkTransition:
     done: bool
     source: str
     t: int
+
+
+@dataclass(frozen=True)
+class RTCTransition(ChunkTransition):
+    # Each row holds the committed, normalized 7-D command and a validity bit.
+    pending: np.ndarray
+    next_pending: np.ndarray
+
+
+def with_pending(rows, queues, count):
+    """Attach the two decision-time queues, excluding any trimmed reaction-time tail."""
+    result = []
+    for row in rows:
+        i = row.t // count
+        following = np.zeros_like(queues[i]) if row.done else queues[i + 1]
+        result.append(RTCTransition(**vars(row), pending=queues[i], next_pending=following))
+    return result
 
 
 @dataclass(frozen=True)
@@ -109,7 +127,7 @@ class EpisodeTransitionBuilder:
 def pack(rows):
     if not rows:
         raise ValueError("empty episode")
-    return {field.name: np.asarray([getattr(r, field.name) for r in rows]) for field in fields(ChunkTransition)}
+    return {field.name: np.asarray([getattr(r, field.name) for r in rows]) for field in fields(rows[0])}
 
 
 def save_rows(path, rows, identity):
@@ -121,8 +139,9 @@ def load_rows(path, identity):
     with np.load(path, allow_pickle=False) as data:
         if str(data["identity"]) != identity:
             raise ValueError("replay contract mismatch")
-        columns = [data[f.name] for f in fields(ChunkTransition)]
-    return [ChunkTransition(*row) for row in zip(*columns, strict=True)]
+        cls = RTCTransition if "pending" in data else ChunkTransition
+        columns = [data[f.name] for f in fields(cls)]
+    return [cls(*row) for row in zip(*columns, strict=True)]
 
 
 class DualReplayBuffer:
@@ -139,6 +158,21 @@ class DualReplayBuffer:
     def extend(self, rows, *, demo=False):
         pool = self.demo_pool if demo else self.online_pool
         for row in rows:
+            if isinstance(row, RTCTransition):
+                if not self.c.rtc or demo:
+                    raise ValueError("Unexpected queued RTC replay")
+                for queue in (row.pending, row.next_pending):
+                    if (
+                        queue.shape != (RTC_LEAD, 8)
+                        or not np.isfinite(queue).all()
+                        or not (np.all(queue[:, -1] == 1) or np.all(queue == 0))
+                    ):
+                        raise ValueError("Invalid committed RTC action queue")
+            elif self.c.rtc:
+                if not demo:
+                    raise ValueError("RTC training requires decision-time queues in online replay")
+                empty = np.zeros((RTC_LEAD, 8), np.float32)
+                row = RTCTransition(**vars(row), pending=empty, next_pending=empty)
             if (
                 row.action.shape != (self.c.chunk_length, 7)
                 or row.next_a_tilde.shape != row.action.shape
@@ -181,7 +215,7 @@ class DualReplayBuffer:
         rows = self.sample()
         return {
             f.name: torch.as_tensor(np.asarray([getattr(r, f.name) for r in rows]), device=device, dtype=torch.float32)
-            for f in fields(ChunkTransition)
+            for f in fields(rows[0])
             if f.name not in ("source", "t")
         }
 

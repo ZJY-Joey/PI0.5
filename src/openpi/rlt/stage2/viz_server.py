@@ -19,6 +19,7 @@ import time
 
 import numpy as np
 
+from openpi.rlt.stage2.safety import bound_gripper
 from openpi.rlt.stage2.safety import quaternion
 
 LOG = logging.getLogger(__name__)
@@ -400,6 +401,7 @@ class Monitor:
         # Retain only small arrays. Never queue camera images or live models.
         state = np.array(obs["state"], copy=True)
         joints = obs.get("joints", obs.get("joint_positions"))
+        last_command = obs.get("rtc_last_command")
         keyframe = obs.get("record") and not obs.get("vla_only") and not start
         stamp = time.time()
 
@@ -435,12 +437,22 @@ class Monitor:
                 time=stamp,
                 update_step=step,
                 workspace=self.c.safety.workspace,
+                limits=[1000 * self.c.safety.max_step_m, self.c.safety.max_step_rad],
                 joints=np.asarray(joints).tolist() if joints is not None else None,
             )
-            if reason:
-                # Stage 2 checks all H poses even though only C are dispatched.
-                full = motion(state, ref, safe_raw, final, reason)
-                current.update(before=full["before"], after=full["after"])
+            if reason or last_command is not None:
+                # The visible chunk skips the committed prefix. Compute peaks on
+                # the full command timeline and report measured lag separately.
+                origin = state if last_command is None else np.asarray(last_command)
+                full = motion(origin, ref, safe_raw, final, reason)
+                current.update(before=full["before"], after=full["after"] if actions is not None else [0.0, 0.0])
+                if last_command is not None:
+                    current.update(
+                        rtc_last_command=origin.tolist(),
+                        prefix_delay=start,
+                        tracking_mm=float(1000 * np.linalg.norm(state[:3] - origin[:3])),
+                        tracking_rad=float(angle(state[None], origin[None])[0]),
+                    )
             events.append(current)
             return events
 
@@ -536,7 +548,7 @@ class Monitor:
                 limit=c.residual_limit,
             )
             abort = reason and (c.safety.violation == "abort" or guard.reason(vla, p["state"], vla))
-            final = np.tile(p["state"], (n, 1)) if abort else (vla if reason else raw)[:n]
+            final = np.tile(p["state"], (n, 1)) if abort else bound_gripper((vla if reason else raw)[:n])
             result = motion(
                 p["state"],
                 vla[:n],
@@ -546,6 +558,7 @@ class Monitor:
                 q=q,
                 update_step=saved["step"],
                 workspace=c.safety.workspace,
+                limits=[1000 * c.safety.max_step_m, c.safety.max_step_rad],
                 aborted=bool(abort),
             )
             result["actor_delta"] = (raw[:n] - vla[:n]).tolist()

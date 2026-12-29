@@ -12,6 +12,7 @@ import numpy as np
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from openpi.rlt.stage2.config import SafetyConfig
 from openpi.rlt.stage2.viz_server import VizServer
 from openpi.rlt.stage2.viz_server import motion
 from openpi.rlt.stage2.viz_server import playback
@@ -40,14 +41,16 @@ def demo_motion(t, version, *, clip=False):
     raw[:, 2] += 0.0008 * version * u
     raw[:, 4] += 0.01 * version * u
     raw[:, 6] -= 0.016 * version * u
+    limits = SafetyConfig()
     if clip:
-        raw[:, 2] += 0.012
+        raw[:, 2] += limits.max_step_m + 0.01
     return motion(
         state,
         ref,
         raw,
         ref if clip else raw,
         "translation" if clip else None,
+        limits=[1000 * limits.max_step_m, limits.max_step_rad],
         workspace=[[0.22, 0.87], [-0.34, 0.35], [0.06, 0.57]],
     )
 

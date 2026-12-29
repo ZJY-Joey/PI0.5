@@ -1268,7 +1268,9 @@
         "guard",
         f.guard
           ? (f.aborted ? "中止 " : "回退 ") + f.guard + "　" + peak(f.before) + " → " + peak(f.after)
-          : "护栏正常　5 mm / 0.05 rad",
+          : f.limits
+            ? "护栏正常　" + peak(f.limits)
+            : "护栏正常",
       );
       const d = f.delta[0];
       $("deltas").innerHTML = ["Δx mm", "Δy mm", "Δz mm", "Δrot °", "Δgrip"]

@@ -14,10 +14,14 @@ from typing import Protocol
 import numpy as np
 
 from openpi.rlt.config import PROMPT
+from openpi.rlt.stage2.config import RTC_LEAD
 from openpi.rlt.stage2.config import RewardConfig
+from openpi.rlt.stage2.config import SafetyConfig
+from openpi.rlt.stage2.rtc_rollout import run_segment
 from openpi.rlt.stage2.safety import UR10eSafetyGuard
 
 DEFAULT = RewardConfig()
+TCP_LIMITS = SafetyConfig()
 
 
 class ChunkEnv(Protocol):
@@ -105,9 +109,11 @@ class MockUR10eChunkEnv:
         self.stopped = True
 
 
-def rollout_steps(meta):
-    if not meta.get("training") or meta.get("rtc") is not False:
-        raise ValueError("need Stage 2 training server without RTC")
+def rollout_steps(meta, *, train_rtc=False):
+    if not meta.get("training") or meta.get("rtc") is not train_rtc:
+        raise ValueError("Stage 2 training server and rollout RTC settings must match")
+    if train_rtc and (meta.get("rtc_mode") != "v2" or meta.get("rlt_rtc_lead") != RTC_LEAD):
+        raise ValueError("Missing RLT RTC V2 training support")
     count = meta.get("execution_horizon")
     if type(count) is not int or count not in (10, 20) or meta.get("action_horizon") != 50:
         raise ValueError("Stage 2 requires a 50-step prediction and a fixed 10- or 20-step block")
@@ -121,11 +127,12 @@ def collect_episode(
     intervention: InterventionSource | None = None,
     *,
     critical_only=False,
+    train_rtc=False,
     max_steps=900,
 ):
     """Space switches at a chunk boundary. Esc interrupts execution; partial or discarded episodes never train."""
     meta = client.get_server_metadata()
-    count = rollout_steps(meta)
+    count = rollout_steps(meta, train_rtc=train_rtc)
     human = False
     critical = not critical_only
     blocks = []
@@ -158,6 +165,17 @@ def collect_episode(
                     raise RuntimeError("no intervention source configured, stopping")
             if step + count > max_steps:
                 return {"transitions": 0}
+
+            if train_rtc and not human:
+                segment, key = run_segment(client, env, reward, obs, count, max_steps - step, vla_only=not critical)
+                if key == "discard":
+                    return {"transitions": 0}
+                step += len(segment) * count
+                if critical:
+                    blocks.extend(segment)
+                if key:
+                    pending.append(key)
+                continue
 
             def check_stop():
                 key = reward.poll_interrupt()
@@ -251,7 +269,7 @@ class BackendChunkEnv:
         if max(self.robot.endpoint_error(self.offset, self.get_offset())) > 1e-6:
             raise RuntimeError("active TCP changed")
 
-    def observe(self):
+    def observe(self, *, prefetch=None):
         from openpi.shared.ur10e_cameras import rgb224
         from openpi.shared.ur10e_pose import pose_on_home_branch
 
@@ -276,7 +294,14 @@ class BackendChunkEnv:
             capture = min(pair.opst_frame.capture_monotonic_ns, pair.wrist_frame.capture_monotonic_ns) / 1e9
             if self.completed_at is None or capture >= self.completed_at:
                 break
-        self.state, stamp = self.driver.state()
+        if prefetch is None:
+            self.state, stamp = self.driver.state()
+        else:
+            # Never call the idle-only state service while servoing.
+            self.state = np.asarray(prefetch["state"], dtype=float)
+            stamp = prefetch["capture"]
+            if self.state.shape != (7,) or not np.isfinite(self.state).all() or not 0 <= time.monotonic() - stamp < 0.25:
+                raise RuntimeError("Invalid or stale RTC state")
         self.verify_offset()
         self.capture = min(stamp, capture)
         if not 0 <= time.monotonic() - self.capture <= 0.25:
@@ -291,7 +316,9 @@ class BackendChunkEnv:
     def execute(self, actions, check_stop):
         self.verify_offset()
         targets = self.robot.offset_pose(actions, self.offset)
-        self.robot.validate_targets(targets, self.state[:6], self.workspace, 0.005, 0.05)
+        self.robot.validate_targets(
+            targets, self.state[:6], self.workspace, TCP_LIMITS.max_step_m, TCP_LIMITS.max_step_rad
+        )
         if not 0 <= time.monotonic() - self.capture <= 0.25:
             raise RuntimeError("stale prediction")
         session = self.driver.session

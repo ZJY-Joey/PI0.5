@@ -343,6 +343,7 @@ def main() -> None:
                     "rtc_adaptive_handoff": True,
                     "policy_final_block": True,
                     "rlt_chunk_v1": True,
+                    "rlt_rtc_v1": True,
                 }
             )
             return response
@@ -429,28 +430,36 @@ def main() -> None:
 
         def _execute_rlt(self, command, now):
             """A session uses either fixed RLT blocks or the legacy horizon scheduler, never both."""
-            if self.policy_stop or self.policy_block is not None or self.policy_next is not None:
-                raise ValueError("RLT does not allow queued commands")
+            rtc = command["kind"] == "execute_rlt_rtc"
+            queued = self.policy_block is not None
+            if self.policy_stop or self.policy_next is not None or (queued and not rtc):
+                raise ValueError("Unexpected queued RLT block")
             if self.policy_sequence and self.rlt_steps is None:
                 raise ValueError("Cannot switch from a scheduled session to RLT")
-            if command.keys() - {"kind", "session", "seq", "actions", "steps", "lead", "capture", "workspace"}:
-                raise ValueError("Scheduling fields are not supported by execute_rlt")
+            fields = {"kind", "session", "seq", "actions", "steps", "lead", "capture", "workspace"}
+            if rtc:
+                fields.update(("anchor", "final"))
+            if command.keys() - fields:
+                raise ValueError("Invalid RLT scheduling fields")
             seq, steps, lead = command["seq"], command["steps"], command["lead"]
             if type(seq) is not int or seq != self.policy_sequence + 1:
                 raise ValueError("Invalid RLT sequence")
             if type(steps) is not int or steps not in (10, 20) or self.rlt_steps not in (None, steps):
                 raise ValueError("Expected a fixed RLT length of 10 or 20")
-            if type(lead) is not int or lead != 0:
-                raise ValueError("RLT requires lead=0")
+            if type(lead) is not int or (not 1 <= lead < min(16, steps) if rtc else lead != 0):
+                raise ValueError("Invalid RLT lead")
+            final = command.get("final", False)
+            if type(final) is not bool:
+                raise ValueError("Invalid RLT end marker")
             actions = np.asarray(command["actions"])
             if actions.shape != (steps, 7) or actions.dtype.kind not in "fiu" or not np.isfinite(actions).all():
                 raise ValueError("Invalid RLT actions")
             capture = command["capture"]
             if type(capture) not in (float, int) or not 0 <= now - capture < args.stale_after:
                 raise ValueError("Stale RLT observation")
-            if now >= self.policy_idle_deadline or (
+            if not queued and (now >= self.policy_idle_deadline or command.get("anchor") is not None or (
                 self.rlt_completed_at is not None and capture < self.rlt_completed_at
-            ):
+            )):
                 raise ValueError("Expired RLT wait or pre-completion observation")
             bounds = command.get("workspace")
             workspace = None if bounds is None else np.asarray(bounds, dtype=float)
@@ -460,8 +469,21 @@ def main() -> None:
                 or np.any(workspace[:, 0] >= workspace[:, 1])
             ):
                 raise ValueError("Invalid RLT workspace")
-            # Use the existing activation, safety checks and 30 Hz dispatcher at offset zero.
-            plan = (seq, capture, capture, actions.astype(float), steps, 0, workspace, None, False, False)
+            if queued:
+                anchor = command["anchor"]
+                if (
+                    self.rlt_steps is None or self.policy_final or self.rlt_settle_deadline is not None
+                    or self.policy_lead != lead or self.policy_prefetch is None
+                    or type(anchor) not in (float, int) or not capture <= anchor <= now
+                    or self.policy_prefetch[:2] != (anchor, lead)
+                    or not np.array_equal(self.policy_workspace, workspace)
+                ):
+                    raise ValueError("RLT prediction does not match live prefetch")
+                # Reuse the scheduled handoff. Its offset skips the already committed tail exactly once.
+                horizon = np.concatenate((self.policy_block[-lead:], actions))
+                self.policy_next = (seq, capture, anchor, horizon, steps, lead, workspace, lead, final, False)
+                return
+            plan = (seq, capture, capture, actions.astype(float), steps, lead, workspace, None, final, False)
             self._activate_policy_plan(plan, now, handoff=False)
             self.rlt_steps = steps
             self.policy_heartbeat = now
@@ -495,7 +517,10 @@ def main() -> None:
             self.policy_block = self.policy_horizon = None
             self.rlt_completed_at = time.monotonic()
             self.policy_idle_deadline = self.rlt_completed_at + 3
-            self._reply_policy(self.policy_sequence, kind="complete", offset=0, steps=self.policy_index)
+            self._reply_policy(
+                self.policy_sequence, kind="complete", offset=self.policy_offset, steps=self.policy_index,
+                **({"settled": True} if self.policy_lead else {}),
+            )
 
         def _on_policy_command(self, msg):
             try:
@@ -514,9 +539,12 @@ def main() -> None:
                 self.policy_stop = True
             elif kind == "heartbeat":
                 self.policy_heartbeat = now
-            elif kind == "execute_rlt" or (kind == "execute" and self.rlt_steps is not None):
+            elif kind == "drain_rlt" and self.rlt_steps and self.policy_lead:
+                self.policy_next = None
+                self.policy_final = True
+            elif kind in ("execute_rlt", "execute_rlt_rtc") or (kind == "execute" and self.rlt_steps is not None):
                 try:
-                    if kind != "execute_rlt":
+                    if kind == "execute":
                         raise ValueError("Cannot schedule a horizon in an RLT session")
                     self._execute_rlt(command, now)
                 except (KeyError, TypeError, ValueError, RuntimeError, OverflowError) as exc:
@@ -629,9 +657,17 @@ def main() -> None:
                     self.policy_adaptive and self.policy_next is not None
                 ):
                     if self.rlt_steps is not None:
-                        self._settle_rlt(now)
-                        return
-                    self._reply_policy(self.policy_sequence, kind="complete", steps=self.policy_index)
+                        if not self.policy_lead or self.policy_final:
+                            self._settle_rlt(now)
+                            return
+                        if self.policy_next is None:
+                            raise RuntimeError("RLT RTC missed the scheduled handoff")
+                        self._reply_policy(
+                            self.policy_sequence, kind="complete", steps=self.policy_index,
+                            offset=self.policy_offset, settled=False,
+                        )
+                    else:
+                        self._reply_policy(self.policy_sequence, kind="complete", steps=self.policy_index)
                     if self.policy_final:
                         self.get_logger().info(
                             f"Policy execution finished final block ({len(self.policy_block)} steps); stopping cleanly."
@@ -665,6 +701,10 @@ def main() -> None:
                         delay if self.policy_adaptive else max(delay, len(self.policy_horizon) - len(self.policy_block))
                     )
                     previous = self.policy_horizon[start : start + overlap]
+                    # Snapshot the last accepted target BEFORE sending the first prefix point.
+                    feedback = {}
+                    if self.rlt_steps is not None and self.policy_index:
+                        feedback["last_target"] = driver.commanded_tcp_pose()[:6].tolist()
                     self._reply_policy(
                         self.policy_sequence,
                         kind="prefetch",
@@ -672,6 +712,7 @@ def main() -> None:
                         capture=capture,
                         previous_actions=previous.tolist(),
                         inference_delay=delay,
+                        **feedback,
                     )
                 action = self.policy_block[self.policy_index]
                 workspace = self.policy_workspace

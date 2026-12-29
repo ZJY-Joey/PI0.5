@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from dataclasses import asdict
 from dataclasses import dataclass
+from dataclasses import field
 import json
 import os
 from pathlib import Path
@@ -11,11 +12,20 @@ import tempfile
 
 import yaml
 
+RTC_LEAD = 6  # 200 ms at 30 Hz, less than either supported block length.
+
+
+# The slot launcher selects the previously validated field profile explicitly.
+# Keep the standard ceiling for all other Stage 2 invocations.
+_SLOT_RECAP5 = os.environ.get("OPENPI_UR10E_SLOT_PROFILE") == "recap5"
+
 
 @dataclass(frozen=True)
 class SafetyConfig:
-    max_step_m: float = 0.005
-    max_step_rad: float = 0.05
+    """Per-waypoint limits for the active Stage 2 profile."""
+
+    max_step_m: float = 0.030 if _SLOT_RECAP5 else 0.005
+    max_step_rad: float = 0.08 if _SLOT_RECAP5 else 0.05
     deviation_abort_threshold: float = 0.25
     workspace: tuple[tuple[float, float], ...] | None = None
     violation: str = "fallback_to_vla"
@@ -75,8 +85,8 @@ class Stage2Config(BufferConfig, RuntimeConfig):
     target_noise_sigma: float = 0.05
     target_noise_clip: float = 0.1
     grad_clip: float = 10.0
-    safety: SafetyConfig = SafetyConfig()
-    reward: RewardConfig = RewardConfig()
+    safety: SafetyConfig = field(default_factory=SafetyConfig)
+    reward: RewardConfig = field(default_factory=RewardConfig)
 
     def __post_init__(self):
         if (self.proprio_dim, self.action_dim, self.vla_action_horizon) != (7, 7, 50) or self.chunk_length not in (

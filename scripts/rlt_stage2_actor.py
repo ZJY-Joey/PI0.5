@@ -7,6 +7,7 @@ from importlib import import_module
 import logging
 from pathlib import Path
 import sys
+import time
 
 
 def factory(spec):
@@ -21,6 +22,7 @@ def rollout():
     from openpi.rlt.stage2.env_interface import KeyboardRewardProvider
     from openpi.rlt.stage2.env_interface import collect_episode
     from openpi.rlt.stage2.env_interface import rollout_steps
+    from openpi.rlt.stage2.safety import SafetyAbortError
 
     p = argparse.ArgumentParser(description="Collect acknowledged chunks; requires the existing camera/ROS backend.")
     p.add_argument("--host", default="127.0.0.1")
@@ -30,13 +32,17 @@ def rollout():
     p.add_argument("--camera-port", type=int, default=8023)
     p.add_argument("--workspace", nargs=6, type=float)
     p.add_argument("--critical-only", action="store_true")
+    p.add_argument("--train-rtc", action="store_true")
     p.add_argument("--env-factory", help="module:factory(stack,args) -> ChunkEnv")
     p.add_argument("--intervention", help="module:factory() -> InterventionSource")
     p.add_argument("--execute", action="store_true", required=True)
     args = p.parse_args(sys.argv[2:])
     client = WebsocketClientPolicy(args.host, args.port)
-    count = rollout_steps(client.get_server_metadata())
-    if not args.env_factory:
+    meta = client.get_server_metadata()
+    count = rollout_steps(meta, train_rtc=args.train_rtc)
+    if args.train_rtc:
+        print(f"RTC V2 在线训练 | H=50 C={count} | 30 Hz | 提前 {meta['rlt_rtc_lead']} 步推理")
+    elif not args.env_factory:
         print(f"ROS rlt_chunk_v1 | H=50 C={count} | 块内 30 Hz / 块间停稳 | 每轮先完成后端初始化")
     keys = KeyboardRewardProvider()
     source = factory(args.intervention)() if args.intervention else keys.jog
@@ -44,11 +50,22 @@ def rollout():
         build = factory(args.env_factory) if args.env_factory else BackendChunkEnv
         env = build(stack, args)
         while input("确认已复位后按 Enter 开始本轮 / q 退出 > ").strip() != "q":
-            with keys.listen():
-                print(collect_episode(client, env, keys, source, critical_only=args.critical_only), flush=True)
+            try:
+                with keys.listen():
+                    outcome = collect_episode(
+                        client, env, keys, source, critical_only=args.critical_only, train_rtc=args.train_rtc
+                    )
+                    print(outcome, flush=True)
+            except SafetyAbortError as exc:
+                if not args.train_rtc:
+                    raise
+                print(f"RTC 安全中止 · {exc} · 本轮未入库。请检查现场后重新确认回位。", flush=True)
 
 
 def serve():
+    started = time.monotonic()
+    if "--help" not in sys.argv and "-h" not in sys.argv:
+        print("正在初始化 PyTorch 和 RLT 推理环境…", flush=True)
     from rlt_stage2_learner import add_training_args
     from rlt_stage2_learner import settings
     from rlt_stage2_learner import start
@@ -66,17 +83,23 @@ def serve():
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--mode", choices=("episode_barrier", "serve", "vla_only"), default="episode_barrier")
     p.add_argument("--async-learner", action="store_true")
+    p.add_argument("--train-rtc", action="store_true")
     p.add_argument("--viz-port", type=int)
     p.add_argument("--viz-host", default="127.0.0.1")
     p.add_argument("--viz-log", type=Path)
     args = p.parse_args()
     train = args.mode == "episode_barrier" and not args.actor_weights
+    if args.train_rtc and (not train or args.async_learner or args.rtc):
+        p.error("--train-rtc requires episode_barrier without --async-learner, --actor-weights or --rtc")
     if (args.rtc and train) or (args.resume and (not train or args.async_learner)):
-        p.error("RTC is inference only. Resume on the active learner process.")
+        p.error("Use --train-rtc for online RTC. Resume on the active learner process.")
+    args.rtc = args.rtc or args.train_rtc
     c, identity = settings(args)
+    print(f"正在校验并加载 Stage 1 编码器和 VLA 权重到 {args.device}…", flush=True)
     runtime = FrozenVLAStage2Runtime(args.rlt_dir, args.vla_dir, c, args.device)
     if runtime.identity != identity:
         raise ValueError("Stage 1 contract changed")
+    print(f"权重加载完成 · 已用 {time.monotonic() - started:.1f} 秒 · 正在初始化策略和看板…", flush=True)
     monitor = None
     if args.viz_port is not None or args.viz_log:
         try:

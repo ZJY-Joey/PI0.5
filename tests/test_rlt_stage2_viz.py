@@ -25,6 +25,7 @@ import urllib.request
 import numpy as np
 import pytest
 import rlt_stage2_verify_mock as mock
+from openpi.rlt.stage2.config import SafetyConfig
 import torch
 from websockets.sync.client import connect
 
@@ -176,8 +177,8 @@ def test_demo_and_replay(tmp_path):
     assert demo[-2]["best"] == "v3"
     assert len(demo[-2]["rows"]) == 5
     clipped = next(e for e in demo if e.get("guard"))
-    assert clipped["before"][0] > 5
-    assert clipped["after"][0] <= 5
+    assert clipped["limits"] == [SafetyConfig().max_step_m * 1000, SafetyConfig().max_step_rad]
+    assert clipped["before"][0] > clipped["limits"][0] >= clipped["after"][0]
     assert clipped["a_exec"] == clipped["a_vla"] != clipped["a_raw"]
 
 
@@ -381,7 +382,7 @@ def test_connected_client_guard_and_fk(tmp_path):
     state = np.zeros(7)
     ref = np.tile(state, (50, 1))
     raw = ref.copy()
-    raw[24, 3] = 0.06
+    raw[24, 3] = 0.09
     try:
         with connect(f"ws://127.0.0.1:{server.port}/ws") as ws:
             read(ws, lambda e: e["type"] == "ready")
@@ -390,7 +391,8 @@ def test_connected_client_guard_and_fk(tmp_path):
             step = events[-1]
             assert step["guard"] == "rotation"
             assert step["aborted"]
-            assert step["before"][1] == pytest.approx(0.06)
+            assert step["limits"] == [SafetyConfig().max_step_m * 1000, SafetyConfig().max_step_rad]
+            assert step["before"][1] == pytest.approx(0.09)
             assert step["after"][1] == 0
             assert step["joints"] == [0] * 6
             assert len(step["a_exec"]) == mock.SMALL.chunk_length

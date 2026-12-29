@@ -63,6 +63,15 @@ fi
 
 echo "UR10e safety: speed=${SPEED}m/s, max_speed=${MAX_SPEED}m/s, acceleration=${ACCELERATION}m/s^2, max_acceleration=${MAX_ACCELERATION}m/s^2, max_position=${MAX_POSITION_DELTA}m, max_angle=${MAX_ANGULAR_DELTA}rad, max_step=${MAX_TARGET_STEP}m, max_target_speed=${MAX_TARGET_SPEED}m/s, max_angular_step=${MAX_ANGULAR_STEP}rad, max_angular_speed=${MAX_ANGULAR_SPEED}rad/s, max_tcp_x=${MAX_TCP_X}m, vision_pro_max_downward_delta=${MAX_DOWNWARD_DELTA}m"
 
+# Only the Stage 2 launcher requests this check. Never stop a different configured controller.
+if [[ -n ${PI05_RLT_PREFLIGHT_IP:-} ]]; then
+  if [[ "$ROBOT_IP" != "$PI05_RLT_PREFLIGHT_IP" ]]; then
+    echo "RLT 与后端的机器人 IP 不一致，已取消启动。" >&2
+    exit 1
+  fi
+  "${PYTHON_BIN}" -m ur_capture.rlt_dashboard "$ROBOT_IP"
+fi
+
 "${PYTHON_BIN}" -m teleop_ur10e_rtde.preflight \
   --robot-ip "${ROBOT_IP}" \
   --require-gripper

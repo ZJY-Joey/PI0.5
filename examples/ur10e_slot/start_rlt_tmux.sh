@@ -27,7 +27,7 @@ env = os.environ.get
 home = Path.home()
 p = argparse.ArgumentParser(
     prog=script.name, allow_abbrev=False,
-    description="黄块 RLT Stage 2 独立四窗格。默认在线训练，块间停稳。RTC 仅评估。",
+    description="黄块 RLT Stage 2 独立四窗格。默认块间停稳。--train-rtc 连续训练，--eval-rtc 独立评估。",
     epilog="可用 RLT_DIR、VLA_DIR、RUN_DIR、DEMO_BUFFER。运行目录请选择独占外盘，例如 "
            "/media/zjy/RTL9210C/rlt_stage2_runs/A01。仅使用可信本地权重。")
 for name in ("rlt-dir", "vla-dir", "run-dir", "demo-buffer"):
@@ -35,6 +35,7 @@ for name in ("rlt-dir", "vla-dir", "run-dir", "demo-buffer"):
 mode = p.add_mutually_exclusive_group()
 mode.add_argument("--resume", nargs="?", const="", metavar="PATH", help="续训，默认 checkpoints/latest.pt")
 mode.add_argument("--eval-rtc", action="store_true", help="独立目录 V2 评估，不写训练回放")
+p.add_argument("--train-rtc", action="store_true", help="RTC V2 连续在线训练，提前 6 步推理，回合结束后更新")
 p.add_argument("--actor-weights", nargs="?", const="", metavar="PATH", help="仅评估，默认 checkpoints/latest.pt")
 p.add_argument("--chunk-length", type=int, choices=(10, 20), default=10)
 p.add_argument("--port", type=int, default=8765)
@@ -114,6 +115,7 @@ if a.quit:
 for name in ("rlt_dir", "vla_dir", "run_dir"):
     if not getattr(a, name):
         p.error("缺少 --" + name.replace("_", "-") + "，也可设置 " + name.upper())
+require(not (a.train_rtc and a.eval_rtc), "--train-rtc 和 --eval-rtc 不能同时使用。")
 require(a.eval_rtc or a.actor_weights is None, "--actor-weights 只能与 --eval-rtc 一起使用。")
 require(a.prompt == prompt, "当前契约只允许 --prompt " + prompt)
 require(len({8023, a.port, a.viz_port}) == 3 and all(1 <= n <= 65535 for n in (a.port, a.viz_port)),
@@ -155,6 +157,11 @@ robot_path = os.pathsep.join(map(str, [repo / ".venv/ur10e-client-deps", py_path
 model_env = [f"OPENPI_DATA_HOME={data}", f"PYTHONPATH={py_path}", "TORCH_COMPILE_DISABLE=1", "OMP_NUM_THREADS=4"]
 robot_env = [f"TELEOP_ROOT={teleop}", f"ROBOT_IP={a.robot_ip}", f"PI05_ROS_SETUP={ros}", f"PI05_CONDA_SH={conda}",
              f"RLT_CLIENT_PATH={robot_path}"]
+# A pre-existing tmux server may have inherited a different slot profile.
+if a.train_rtc:
+    profile = "OPENPI_UR10E_SLOT_PROFILE=" + env("OPENPI_UR10E_SLOT_PROFILE", "")
+    robot_env.append(profile)
+    model_env.append(profile)
 activate = """set -eo pipefail
 source "$PI05_ROS_SETUP"
 source "$PI05_CONDA_SH"
@@ -192,12 +199,25 @@ else:
     if snapshot:
         model += ["--resume", str(snapshot)]
     rollout = ["python", "-c", rounds, actor, "rollout", "--execute", *client]
+    if a.train_rtc:
+        model.append("--train-rtc")
+        rollout.append("--train-rtc")
 
-wait = """deadline=$((SECONDS + 900))
+# Health checks and the rollout WebSocket must both reach the local policy directly.
+wait = """no_proxy="${no_proxy:-${NO_PROXY:-}}"
+if [[ "$no_proxy" != "*" ]]; then
+    no_proxy="127.0.0.1,localhost,::1${no_proxy:+,$no_proxy}"
+fi
+export no_proxy NO_PROXY="$no_proxy"
+started=$SECONDS
+deadline=$((started + 900))
+echo "等待双相机 (8023) 和策略服务 ($1) 就绪…"
 until ss -H -ltn 'sport = :8023' | grep -q . && curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$1/healthz" >/dev/null 2>&1; do
     if (( SECONDS >= deadline )); then echo '相机或策略未就绪，请检查服务窗格。'; exit 1; fi
     sleep 1
+    printf '\\r等待相机和策略服务 · 已用 %d 秒 …' "$((SECONDS - started))"
 done
+printf '\\r相机和策略服务已就绪 · 用时 %d 秒        \\n' "$((SECONDS - started))"
 shift
 """
 def robot(command, setup=""):
@@ -207,11 +227,12 @@ hint = "RTC V2 评估，Space 暂停，r 回位，q 退出客户端。" if a.eva
     "在线训练，Enter 确认，s 成功 / f 失败 / d 丢弃 / Space 键盘微调 / Esc 停止。")
 commands = {
     "camera": robot([f"./{capture}/start_camera_service.sh"]),
-    "backend": robot([f"./{capture}/start_ur10e_backend.sh"], "export PI05_SLOT_HOMING=1\n"),
+    "backend": robot([f"./{capture}/start_ur10e_backend.sh"], 'export PI05_SLOT_HOMING=1 PI05_RLT_PREFLIGHT_IP="$ROBOT_IP"\n'),
     "model": model,
     "rollout": robot([str(a.port), *rollout], wait + f"echo '{hint}'\n"),
 }
-print(f"RLT {session} | {'RTC V2 只读评估' if a.eval_rtc else '在线训练，块间停稳'} | C={a.chunk_length}")
+label = "RTC V2 在线训练，提前 6 步推理" if a.train_rtc else "在线训练，块间停稳"
+print(f"RLT {session} | {'RTC V2 只读评估' if a.eval_rtc else label} | C={a.chunk_length}")
 print(f"训练目录 {run}\n本次目录 {out}\n看板 http://127.0.0.1:{a.viz_port}/\n指令 {prompt}", flush=True)
 if not a.workspace:
     print("注意：未传 --workspace，客户端没有附加工具 TCP 边界。", flush=True)
@@ -237,7 +258,8 @@ for f in (model_python, fast, teleop / "scripts/start_camera_service.sh", teleop
           *(repo / capture / f for f in ("start_camera_service.sh", "start_ur10e_backend.sh", "init.sh"))):
     check_file(f, True)
 for f in (ros, conda, repo / actor, repo / manual, repo / "scripts/rlt_stage2_learner.py",
-          repo / capture / "ur_capture/ros2_node.py", rlt / "contract.json", rlt / "rl_token_encoder.pt",
+          repo / capture / "ur_capture/ros2_node.py", repo / capture / "ur_capture/rlt_dashboard.py",
+          rlt / "contract.json", rlt / "rl_token_encoder.pt",
           rlt / "split.json", vla / "model.safetensors", data / "big_vision/paligemma_tokenizer.model"):
     check_file(f)
 stats = list(vla.glob("assets/*/train/norm_stats.json"))
@@ -301,7 +323,7 @@ meta = json.loads(contract.read_text())
 verify(meta["prompt"] == PROMPT and meta["route"] in ("A", "B"), "Stage 1 路线或 prompt 不匹配")
 verify(meta["encoder_sha256"] == sha(rlt / "rl_token_encoder.pt") and meta["split_sha256"] == sha(rlt / "split.json"),
        "Stage 1 编码器或 split 摘要不匹配")
-cfg = Stage2Config(chunk_length=int(chunk), exploration_std=0.0)
+cfg = Stage2Config(chunk_length=int(chunk), exploration_std=0.0, rtc=mode == "train_rtc")
 if demo:
     import numpy as np
     with np.load(demo, allow_pickle=False) as d:
@@ -322,7 +344,7 @@ if snapshot:
         for k in ("safety", "rtc", "exploration_std"):
             expected[k] = s["config"][k]
     verify(s["config"] == expected, "快照参数或 chunk-length 不匹配")
-    if mode == "resume":
+    if mode != "eval":
         verify((run / "contract.sha256").read_text() == identity and Stage2Config.load(run / "manifest.json") == cfg,
                "续训目录与契约或参数不匹配")
         verify({"critic", "target", "actor_opt", "critic_opt", "episodes", "journal_sha", "demo_sha",
@@ -336,13 +358,15 @@ if snapshot:
                == s["journal_sha"], "续训回放索引不匹配")
 """
 probe(model_python, py_path, "torch numpy yaml websockets msgpack safetensors transformers", validate,
-      run, out, rlt, str(a.chunk_length), str(snapshot or ""), str(demo or ""), "eval" if a.eval_rtc else "resume")
+      run, out, rlt, str(a.chunk_length), str(snapshot or ""), str(demo or ""),
+      "eval" if a.eval_rtc else "train_rtc" if a.train_rtc else "resume")
 print("静态预检通过。模型完整性、ROS 与设备状态需在实际启动时确认。", flush=True)
 if a.check:
     sys.exit()
 
 # Allocate all four panes before starting services. Keep dead panes for shutdown verification.
 camera = tmux("new-session", "-d", "-s", session, "-n", "rlt", "-c", str(repo), "-P", "-F", "#{pane_id}")
+tmux("set-option", "-t", session, "mouse", "on")
 tmux("set-option", "-w", "-t", camera, "remain-on-exit", "on")
 tmux("set-option", "-w", "-t", camera, "pane-border-status", "top")
 tmux("set-option", "-w", "-t", camera, "pane-border-format", "#{@rlt_title}")

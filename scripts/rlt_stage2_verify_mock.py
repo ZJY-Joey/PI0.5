@@ -444,7 +444,7 @@ def g7():
     cases = [
         ("nonfinite", 0, np.nan),
         ("nonfinite", 3, np.inf),
-        ("translation", 0, 0.008),
+        ("translation", 0, c.max_step_m + 0.001),
         ("rotation", 4, np.deg2rad(5)),
         ("workspace", 2, 0.12),
         ("deviation", 6, 0.26),

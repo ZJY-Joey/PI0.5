@@ -8,11 +8,15 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
 
+from examples.ur10e_capture.ur_capture import rlt_dashboard
+from examples.ur10e_capture.ur_capture.rlt_dashboard import ready_to_start
 from openpi.rlt.config import PROMPT
 from openpi.rlt.config import sha
 from openpi.rlt.stage2.config import Stage2Config
@@ -87,6 +91,7 @@ with patch("openpi.rlt.stage2.config.check_disk") as disk, patch("importlib.util
     )
     return {
         "HOME": str(tmp_path),
+        "OPENPI_UR10E_SLOT_PROFILE": os.environ.get("OPENPI_UR10E_SLOT_PROFILE", ""),
         "PATH": f"{tools}:{os.environ['PATH']}",
         "RLT_DIR": str(rlt),
         "VLA_DIR": str(vla),
@@ -113,10 +118,10 @@ def inventory(config):
     return {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in Path(config["HOME"]).rglob("*")}
 
 
-def checkpoint(config):
+def checkpoint(config, *, rtc=False):
     run = Path(config["RUN_DIR"])
     identity = sha(Path(config["RLT_DIR"]) / "contract.json")
-    cfg = Stage2Config(exploration_std=0.0)
+    cfg = Stage2Config(exploration_std=0.0, rtc=rtc)
     write(run / "contract.sha256", identity)
     write(run / "manifest.json", json.dumps(cfg.manifest()))
     state = {
@@ -140,9 +145,10 @@ def checkpoint(config):
         "critic_opt": {},
     }
     file = run / "checkpoints/ckpt_ep000000.pt"
-    file.parent.mkdir()
+    file.parent.mkdir(exist_ok=True)
     torch.save(state, file)
-    file.with_name("latest.pt").symlink_to(file.name)
+    if not file.with_name("latest.pt").exists():
+        file.with_name("latest.pt").symlink_to(file.name)
     return file
 
 
@@ -199,6 +205,7 @@ def test_resume_and_eval_check(config):
     [
         ("--resume",),
         ("--eval-rtc", "--resume"),
+        ("--eval-rtc", "--train-rtc"),
         ("--actor-weights", "x"),
         ("--chunk-length", "12"),
         ("--port", "8023"),
@@ -234,6 +241,8 @@ def plan(config, *args):
     assert panes["camera"][-1].endswith("/start_camera_service.sh")
     assert panes["backend"][-1].endswith("/start_ur10e_backend.sh")
     assert "PI05_SLOT_HOMING=1" in " ".join(panes["backend"])
+    assert 'PI05_RLT_PREFLIGHT_IP="$ROBOT_IP"' in " ".join(panes["backend"])
+    assert 'export no_proxy NO_PROXY="$no_proxy"' in " ".join(panes["rollout"])
     model = panes["model"]
     assert model[model.index("--vla-dir") + 1] == config["VLA_DIR"]
     assert model[model.index("--rlt-dir") + 1] == config["RLT_DIR"]
@@ -283,6 +292,26 @@ def test_train_plan_and_each_round(config, tmp_path):
         check=True,
     )
     assert result.stdout.count("homed") == result.stdout.count("episode") == 2
+
+
+def test_train_rtc_plan_and_resume_isolation(config):
+    model, client = plan(config, "--train-rtc")
+    assert "--train-rtc" in model
+    assert "--train-rtc" in client
+    assert "episode_barrier" in model
+    assert "rollout" in client
+    assert "--rtc" not in model
+    assert "--actor-weights" not in model
+    assert "预检通过" in invoke(config, "--train-rtc", "--check")
+    ckpt = checkpoint(config, rtc=True)
+    model, client = plan(config, "--train-rtc", "--resume")
+    assert str(ckpt) in model
+    assert "--train-rtc" in client
+    invoke(config, "--train-rtc", "--resume", "--check")
+    invoke(config, "--resume", "--check", ok=False)
+    invoke(config, "--eval-rtc", "--check")
+    checkpoint(config)
+    invoke(config, "--train-rtc", "--resume", "--check", ok=False)
 
 
 def test_resume_plan(config):
@@ -356,3 +385,94 @@ def test_quit_eval_does_not_require_checkpoint(config):
     invoke(config, "--quit")
     assert Path(config["LOG"]).read_text().endswith("kill-session -t =ur10e_rlt_slot\n")
     assert not Path(config["RUN_DIR"]).exists()
+
+
+def test_dashboard_idle_does_not_stop_or_prompt(monkeypatch):
+    send = Mock()
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("unexpected prompt"))
+    ready_to_start("robot", Mock(return_value=SimpleNamespace(running=False)), send)
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("change", [{"remote": False}, {"program_state": "other"}, {"safetymode": "FAULT"}])
+def test_dashboard_changed_does_not_stop(monkeypatch, change):
+    state = {"running": True, "remote": True, "program_state": "old", "robotmode": "RUNNING", "safetymode": "NORMAL"}
+    query = Mock(side_effect=[SimpleNamespace(**state), SimpleNamespace(**(state | change))])
+    send = Mock()
+    monkeypatch.setattr("builtins.input", lambda _: "stop")
+    with pytest.raises(RuntimeError, match="状态有变化"):
+        ready_to_start("robot", query, send)
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_dashboard_waits_for_stopped_program(monkeypatch, stopped):
+    active = SimpleNamespace(running=True, remote=True, program_state="old", robotmode="RUNNING", safetymode="NORMAL")
+    query = (
+        Mock(side_effect=[active, active, active, SimpleNamespace(running=False)])
+        if stopped
+        else Mock(return_value=active)
+    )
+    send = Mock(return_value=("", {"stop": "Stopping program"}))
+    monkeypatch.setattr("builtins.input", lambda _: "stop")
+    monkeypatch.setattr("examples.ur10e_capture.ur_capture.rlt_dashboard.time.sleep", lambda _: None)
+    if stopped:
+        ready_to_start("robot", query, send)
+        assert query.call_count == 4
+    else:
+        with pytest.raises(RuntimeError, match="未确认"):
+            ready_to_start("robot", query, send)
+    send.assert_called_once_with("robot", 29999, 2, ["stop"])
+
+
+@pytest.mark.parametrize("fault", [None, "playing", "occupied", "changed", "timeout", "already_stopped"])
+def test_rlt_auto_stop(monkeypatch, fault):
+    state = SimpleNamespace(
+        running=True,
+        remote=True,
+        robotmode="RUNNING",
+        safetymode="NORMAL",
+        program_state="PLAYING test.urp" if fault == "playing" else "STOPPED test.urp",
+    )
+    changed = SimpleNamespace(**vars(state))
+    if fault == "changed":
+        changed.program_state = "STOPPED other.urp"
+    if fault == "already_stopped":
+        changed.running = False
+    status = Mock(side_effect=[state, changed, state, SimpleNamespace(running=False)])
+    if fault == "timeout":
+        status = Mock(return_value=state)
+    send = Mock(return_value=("", {"stop": "Stopped"}))
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("unexpected prompt"))
+    monkeypatch.setattr(rlt_dashboard.time, "sleep", lambda _: None)
+    monkeypatch.setattr(rlt_dashboard, "check_idle", Mock())
+    monkeypatch.setattr(
+        rlt_dashboard.subprocess,
+        "check_output",
+        Mock(return_value="0 0 local:1234 robot:30004" if fault == "occupied" else ""),
+    )
+    if fault in (None, "already_stopped"):
+        ready_to_start("robot", status, send, auto_stop=True)
+    else:
+        with pytest.raises(RuntimeError):
+            ready_to_start("robot", status, send, auto_stop=True)
+    if fault in (None, "timeout"):
+        send.assert_called_once_with("robot", 29999, 2, ["stop"])
+    else:
+        send.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", [None, "stale", "motion", "target", "nan"])
+def test_rlt_requires_fresh_stationary_feedback(monkeypatch, fault):
+    reader = Mock()
+    reader.getTimestamp.side_effect = [0] * 6 if fault == "stale" else list(range(6))
+    reader.getActualQd.return_value = [0.01 if fault == "motion" else 0.0] * 6
+    reader.getTargetQd.return_value = [0.02 if fault == "target" else 0.0] * 6
+    if fault == "nan":
+        reader.getTargetQd.return_value[0] = float("nan")
+    monkeypatch.setattr(rlt_dashboard.time, "sleep", lambda _: None)
+    if fault:
+        with pytest.raises(RuntimeError):
+            rlt_dashboard.check_still(reader)
+    else:
+        rlt_dashboard.check_still(reader)

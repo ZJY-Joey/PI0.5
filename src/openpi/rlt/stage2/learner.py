@@ -54,8 +54,16 @@ class TD3BCLearner:
         noise = (torch.randn_like(ref) * c.target_noise_sigma).clamp(-c.target_noise_clip, c.target_noise_clip)
         self.actor.eval()
         act = self.actor(b["next_z"], b["next_state"], ref) + noise
-        q = self.target(b["next_z"], b["next_state"], act).amin(1)
-        return b["rewards"] @ self.discount + c.gamma**c.chunk_length * (1 - b["done"]) * q
+        q = self.target(b["next_z"], b["next_state"], act, b.get("next_pending")).amin(1)
+        reward = b["rewards"] @ self.discount
+        if c.rtc:
+            # Time between decisions is C + current delay - next delay.
+            # A sparse terminal reward arrives only after the old prefix has executed.
+            delay = b["pending"][:, :, -1].sum(1)
+            next_delay = b["next_pending"][:, :, -1].sum(1)
+            reward = c.gamma**delay * reward
+            return reward + c.gamma ** (c.chunk_length + delay - next_delay) * (1 - b["done"]) * q
+        return reward + c.gamma**c.chunk_length * (1 - b["done"]) * q
 
     def optimize(self, loss, net, opt):
         opt.zero_grad(set_to_none=True)
@@ -68,7 +76,7 @@ class TD3BCLearner:
         b = self.buffer.batch(self.device)
         y = self.td_target(b)
         inputs = b["z"], b["state"]
-        q = self.critic(*inputs, b["action"])
+        q = self.critic(*inputs, b["action"], b.get("pending"))
         loss = (q - y[:, None]).square().mean()
         metrics = {"mse": self.optimize(loss, self.critic, self.critic_opt)}
         self.target.update_targets(self.critic, self.c.tau)
@@ -79,7 +87,7 @@ class TD3BCLearner:
             try:
                 act = self.actor(*inputs, b["a_tilde"])
                 anchor = (act - b["a_tilde"]).square().mean()
-                loss = -self.critic(*inputs, act).amin(1).mean() + self.c.bc_weight * anchor
+                loss = -self.critic(*inputs, act, b.get("pending")).amin(1).mean() + self.c.bc_weight * anchor
                 metrics["actor_loss"] = self.optimize(loss, self.actor, self.actor_opt)
                 self.actor_updates += 1
             finally:

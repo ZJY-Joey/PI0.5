@@ -22,6 +22,7 @@ from openpi.rlt.stage2.config import Stage2Config
 from openpi.rlt.stage2.config import check_disk
 from openpi.rlt.stage2.safety import SafetyAbortError
 from openpi.rlt.stage2.safety import UR10eSafetyGuard
+from openpi.rlt.stage2.safety import bound_gripper
 from openpi.rlt.stage2.safety import quaternion
 
 
@@ -149,7 +150,8 @@ class LocalShadow:
         self.snapshot = self.pair = None
         started = time.perf_counter()
         try:
-            self.policy.predict(obs)
+            result = self.policy.predict(obs)
+            row["gripper_clipped"] = result["gripper_clipped"]
         except SafetyAbortError:
             if self.snapshot is None:
                 raise
@@ -231,6 +233,8 @@ class RemoteShadow:
             self.close()
             return None, match[1], None, None
         row.update(ms=(time.perf_counter() - started) * 1000, step=result["step"], mode=result["mode"])
+        if "gripper_clipped" in result:
+            row["gripper_clipped"] = result["gripper_clipped"]
         return np.asarray(result["actions"]), result["fallback"], None, None
 
     def close(self):
@@ -259,6 +263,7 @@ def evaluate(model, guard, t, obs, truth):
     row["guard_reason"] = reason
     if raw is not None and raw.shape == (50, 7) and np.isfinite(raw).all():
         row["proposal_rmse"] = rmse(raw, truth)
+        row["raw_gripper_range"] = [float(raw[:, 6].min()), float(raw[:, 6].max())]
     if actions is None:
         row["errors"].append("abort")
     elif actions.shape != (50, 7) or not np.isfinite(actions).all():
@@ -271,12 +276,13 @@ def evaluate(model, guard, t, obs, truth):
         if lo < -1 or hi > 1:
             row["errors"].append("gripper_range")
         # The remote protocol exposes only the guarded actions. Deviation is checked by the server.
-        issue = guard.reason(actions, obs["state"], baseline if baseline is not None else actions)
+        reference = bound_gripper(baseline) if baseline is not None else actions
+        issue = guard.reason(actions, obs["state"], reference)
         if issue:
             row["guard_reason"] = reason or issue
             row["errors"].append(issue)
         if reason:
-            if baseline is not None and not np.array_equal(actions, baseline):
+            if baseline is not None and not np.array_equal(actions, reference):
                 row["errors"].append("invalid_fallback")
             row["safe_fallback"] = not issue and "invalid_fallback" not in row["errors"] and -1 <= lo <= hi <= 1
     row["status"] = "FAIL" if row["errors"] else "WARN" if reason else "PASS"
@@ -301,6 +307,7 @@ def summarize(args, model, frames, path):
     errors = Counter(e for f in frames for e in f["errors"])
     ms = [f["ms"] for f in frames]
     grips = [f["gripper_range"] for f in frames if "gripper_range" in f]
+    clipped = [f["gripper_clipped"] for f in frames if "gripper_clipped" in f]
     return {
         "status": "FAIL" if errors else "WARN" if reasons else "PASS",
         "mode": "ws" if isinstance(model, RemoteShadow) else "local",
@@ -318,6 +325,7 @@ def summarize(args, model, frames, path):
         "intercepted": sum(reasons.values()),
         "safe_fallbacks": sum(f["safe_fallback"] for f in frames),
         "valid_outputs": len(grips),
+        "gripper_clipped": sum(clipped) if clipped else None,
         "gripper_range": [min(g[0] for g in grips), max(g[1] for g in grips)] if grips else None,
         "max_abs_diff": max((f["max_abs_diff"] for f in frames if "max_abs_diff" in f), default=None),
         "max_residual_l2": max((f["residual_l2"] for f in frames if "residual_l2" in f), default=None),
@@ -347,6 +355,8 @@ def display(report):
     print(
         f"有限 (50, 7) 输出 {report['valid_outputs']}/{n}  夹爪范围 {report['gripper_range']}  异常 {report['errors']}"
     )
+    if report["gripper_clipped"] is not None:
+        print(f"夹爪限幅 {report['gripper_clipped']} 个预测点 (含未执行的尾段)")
     for key, label in (("rmse", "输出"), ("proposal_rmse", "护栏前")):
         r = report[key]
         if r:

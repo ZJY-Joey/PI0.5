@@ -1046,6 +1046,7 @@ class PolicyBackendClient:
         self.session = handshake["session"]
         self.supports_final_block = bool(handshake.get("policy_final_block", False))
         self.supports_rlt_chunk = handshake.get("rlt_chunk_v1") is True
+        self.supports_rlt_rtc = handshake.get("rlt_rtc_v1") is True
         self.supports_adaptive_handoff = bool(handshake.get("rtc_adaptive_handoff", False))
         stack.callback(self.stop)
         if rtc and (handshake.get("rtc_prefix") is not True or handshake.get("rtc_scheduled_handoff") is not True):
@@ -1080,8 +1081,18 @@ class PolicyBackendClient:
         state = json.loads(self._call(self.state_client))
         return np.asarray(state["state"], dtype=float), float(state["capture"])
 
-    def submit_rlt(self, actions, capture, steps, workspace):
-        """Submit one unqueued RLT block and return its sequence for acknowledgement checks."""
+    def drain_rlt(self):
+        """Cancel queued work, then wait for the active block's settled acknowledgement."""
+        if not self.supports_rlt_rtc or not self.session:
+            raise RuntimeError("Active RLT RTC session required")
+        self._send("drain_rlt")
+
+    def submit_rlt(self, actions, capture, steps, workspace, *, lead=0, anchor=None, final=False):
+        """Submit exactly C new commands. RTC uses a separate negotiated wire command."""
+        if lead and not self.supports_rlt_rtc:
+            raise RuntimeError("RLT RTC requires an updated ROS backend")
+        if not lead and (anchor is not None or final):
+            raise ValueError("RTC fields require a positive lead")
         if not self.supports_rlt_chunk or not self.session:
             raise RuntimeError("An active rlt_chunk_v1 session is required")
         if type(steps) is not int or steps not in (10, 20):
@@ -1095,11 +1106,12 @@ class PolicyBackendClient:
         self.last_event = time.monotonic()
         self.event_timeout = steps * PERIOD_S + 2.5  # Allow up to two seconds to verify a standstill.
         self._send(
-            "execute_rlt",
+            "execute_rlt_rtc" if lead else "execute_rlt",
             actions=actions.tolist(),
             capture=float(capture),
             steps=steps,
-            lead=0,
+            lead=lead,
+            **({"anchor": anchor, "final": final} if lead else {}),
             workspace=None if workspace is None else workspace.tolist(),
         )
         return self.sequence

@@ -16,11 +16,20 @@ def quaternion(rotvec):
     return np.hstack((rotvec * 0.5 * np.sinc(angle / (2 * np.pi)), np.cos(angle / 2)))
 
 
+def bound_gripper(actions):
+    """Match the backend's clip((1 - grip) / 2, 0, 1) after validating the raw proposal."""
+    bounded = actions.copy()
+    bounded[:, 6] = np.clip(actions[:, 6], -1, 1)
+    return bounded
+
+
 class UR10eSafetyGuard:
     def __init__(self, c=DEFAULT):
         self.c = c
         if c.violation not in ("fallback_to_vla", "abort") or not (
-            0 < c.max_step_m <= 0.005 and 0 < c.max_step_rad <= 0.05 and 0 < c.deviation_abort_threshold <= 0.25
+            0 < c.max_step_m <= DEFAULT.max_step_m
+            and 0 < c.max_step_rad <= DEFAULT.max_step_rad
+            and 0 < c.deviation_abort_threshold <= DEFAULT.deviation_abort_threshold
         ):
             raise ValueError("invalid UR10e limits")
         if c.workspace is not None:
