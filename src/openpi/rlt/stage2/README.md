@@ -2,6 +2,31 @@
 
 服务端运行冻结 π0.5、Stage 1 编码器和轻量 TD3+BC。采集端只在后端确认整块执行后上报，人工给出回合标签。现有 `manual_chunk_ur10e.py` 仍可连同一服务做推理，它没有发送执行确认和训练标签。在线训练请用下方 `rollout`。
 
+## 四窗格一键启动（`start_rlt_tmux.sh`）
+
+在真机电脑的仓库根目录运行。沿用下文「上机准备」的同路线 `RLT_DIR`、`VLA_DIR` 和独占外盘 `RUN_DIR`，先导出这三个变量。已预填时再 `export DEMO_BUFFER="$RUN_DIR/demo_buffer.npz"`，无示范时 `unset DEMO_BUFFER`。也可用同名小写参数 `--rlt-dir`、`--vla-dir`、`--run-dir`、`--demo-buffer`。模型环境用 `UV_PROJECT_ENVIRONMENT` 和 `OPENPI_DATA_HOME`，机器人端用 ROS Humble、Miniforge 的 `fast` 环境和 `TELEOP_ROOT`，可覆盖 `PI05_ROS_SETUP`、`PI05_CONDA_SH`。
+
+```bash
+start=./examples/ur10e_slot/start_rlt_tmux.sh
+export RLT_DIR VLA_DIR RUN_DIR
+"$start" --print-plan
+"$start" --check
+
+# 以下启动方式每次只选一条。先核实设备地址、工具 TCP 工作区六个边界及现场急停。
+robot=(--robot-ip "${ROBOT_IP:?}" --workspace "${XMIN:?}" "${XMAX:?}" "${YMIN:?}" "${YMAX:?}" "${ZMIN:?}" "${ZMAX:?}")
+"$start" "${robot[@]}"                  # 新建在线训练
+"$start" "${robot[@]}" --resume         # 同配置、同示范续训
+"$start" "${robot[@]}" --eval-rtc       # 固定快照做 V2 评估
+
+# 在另一终端的仓库根目录执行
+./examples/ur10e_slot/start_rlt_tmux.sh --quit
+```
+
+- `--print-plan` 只打印命令。`--check` 可叠加 `--resume [PATH]` 或 `--eval-rtc [--actor-weights PATH]`，检查依赖、文件、契约、磁盘和会话冲突，不创建运行目录、不加载模型、不连接设备。两种模式默认读 `$RUN_DIR/checkpoints/latest.pt`。只选可信快照。默认 C=10，C=20 时各步统一加 `--chunk-length 20`。
+- 独立会话 `ur10e_rlt_slot` 的左上为双相机 8023，左下为唯一 ROS 后端，右上为策略 8765 和[实时看板](http://127.0.0.1:8090/)，右下为交互端。原 `start_tmux.sh` 保持独立，旧会话或端口占用时拒绝启动。启动前人工停妥其他控制程序和 GELLO 输入。可加 `--detach`，再用 `tmux attach -t =ur10e_rlt_slot` 进入。
+- 训练采用 `episode_barrier`，块内 30 Hz、块间停稳。每轮按提示确认回位，`init.sh` 成功后再按 Enter 下发。s/f 打标、d 作废、Space 切换键盘微调、Esc 中止。未接入 GELLO 实时接管。评估用固定黄块指令和匹配的执行步数，目标 30 Hz，Space 暂停、r 回位。训练目录只读，评估配置和看板日志写入同级独立 `<运行目录名>-rtc-eval-<随机标识>`，不启用 Learner 或写回放。
+- 退出前先完成打标并等待更新结束。`--quit` 仅处理本工作树创建的专属会话，先停客户端和后端，再通知模型退出。训练时检查 `latest.pt` 已更新，无法确认则保留会话供排查。软件退出不能替代现场急停。
+
 ## 离线验收
 
 在仓库根目录，使用 Linux、Python 3.11、Torch、NumPy、PyYAML、websockets ≥ 14、msgpack 和 typing_extensions。验证脚本用匿名内存文件装载真实尺寸编码器，以模拟摘要替换测试基座和统计文件的固定摘要。只连接本机临时 WebSocket 端口，输出 JSON，任一断言失败即退出。临时目录所在分区需有至少 10 GiB 余量。
