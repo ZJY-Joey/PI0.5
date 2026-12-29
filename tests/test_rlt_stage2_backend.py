@@ -31,6 +31,7 @@ class Bus:
 
     def __init__(self):
         self.now = 100.0
+        self.last_pair = -1
         self.pose = np.zeros(6)
         self.dispatch = []
         self.commands = []
@@ -119,7 +120,11 @@ class Bus:
         }
         self.publish(SimpleNamespace(data=json.dumps(command | fields)))
 
+    def latest_pair(self):
+        return self.pair(self.last_pair)
+
     def pair(self, sequence, **kwargs):
+        self.last_pair = sequence + 1
         self.now += 0.001
         frame = SimpleNamespace(capture_monotonic_ns=round(self.now * 1e9), bgr=np.zeros((224, 224, 3), np.uint8))
         return SimpleNamespace(pair_sequence=sequence + 1, opst_frame=frame, wrist_frame=frame)
@@ -166,7 +171,7 @@ def bus(monkeypatch):
         "std_msgs.msg": SimpleNamespace(String=SimpleNamespace),
         "std_srvs.srv": SimpleNamespace(Trigger=Mock()),
         "teleoperation.capture.camera_service": SimpleNamespace(
-            CameraServiceClient=Mock(return_value=Mock(wait_next_pair=bus.pair))
+            CameraServiceClient=Mock(return_value=Mock(latest_pair=bus.latest_pair, wait_next_pair=bus.pair))
         ),
     }.items():
         monkeypatch.setitem(sys.modules, name, module)
@@ -501,6 +506,73 @@ def test_legacy_final_keeps_original_50_to_10_contract(bus):
     assert bus.events[-1]["steps"] == 10
     assert "offset" not in bus.events[-1]
     assert bus.node.capture_init_state == "idle"
+
+
+def test_first_pair_starts_at_live_edge(bus):
+    arm = bus.backend_env()
+    bus.last_pair = 59
+    arm.camera.wait_next_pair = Mock(side_effect=AssertionError("buffer backlog was read"))
+    arm.observe()
+    assert arm.sequence == 60
+
+
+def test_cached_pair_before_ack_waits_for_both_cameras(bus):
+    arm = bus.backend_env()
+    arm.observe()
+    cached = bus.latest_pair()
+    bus.now += 0.05
+    arm.completed_at = bus.now
+    cached.opst_frame = SimpleNamespace(capture_monotonic_ns=bus.monotonic_ns(), bgr=cached.wrist_frame.bgr)
+    arm.camera.latest_pair = lambda: cached
+    arm.observe()
+    assert arm.sequence == cached.pair_sequence + 1
+    assert arm.capture >= arm.completed_at
+
+
+def test_rtc_replaces_stale_pair_without_changing_feedback_time(bus):
+    arm = bus.backend_env()
+    stale = bus.latest_pair()
+    bus.now += 0.31
+    arm.camera.latest_pair = lambda: stale
+    stamp = bus.now
+    arm.observe(prefetch={"state": np.zeros(7), "capture": stamp})
+    assert arm.capture == stamp
+    assert arm.sequence == stale.pair_sequence + 1
+    assert bus.now - stamp < TICK
+
+
+@pytest.mark.parametrize("camera", ["opst", "wrist"])
+def test_rtc_frozen_camera_stops_and_does_not_train(bus, monkeypatch, camera):
+    def latest():
+        pair = bus.latest_pair()
+        if bus.dispatch:
+            setattr(pair, camera + "_frame", SimpleNamespace(capture_monotonic_ns=bus.monotonic_ns() - 300_000_000))
+        return pair
+
+    def stalled_frame(previous, timeout_sec):
+        assert 0 < timeout_sec <= TICK + 1e-9
+        raise TimeoutError
+
+    from teleoperation.capture.camera_service import CameraServiceClient
+
+    camera_client = CameraServiceClient.return_value
+    camera_client.latest_pair = latest
+    camera_client.wait_next_pair = stalled_frame
+    with pytest.raises(env.ObservationTimeout, match=r"opst=.*wrist=.*state="):
+        run_training(bus, monkeypatch, [])
+    assert bus.node.policy_session is None
+    assert bus.client.episode is None
+    assert len(bus.dispatch) < 10
+
+
+def test_stale_camera_still_aborts(bus):
+    arm = bus.backend_env()
+    stale = bus.latest_pair()
+    bus.now += 0.5
+    arm.camera.latest_pair = lambda: stale
+    with pytest.raises(RuntimeError, match="stale observation"):
+        arm.observe()
+    assert not bus.dispatch
 
 
 class RTCInference(Inference):

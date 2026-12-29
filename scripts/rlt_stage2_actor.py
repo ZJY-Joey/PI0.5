@@ -22,6 +22,7 @@ def rollout():
     from openpi.rlt.stage2.env_interface import KeyboardRewardProvider
     from openpi.rlt.stage2.env_interface import collect_episode
     from openpi.rlt.stage2.env_interface import rollout_steps
+    from openpi.rlt.stage2.rtc_rollout import ObservationTimeout
     from openpi.rlt.stage2.safety import SafetyAbortError
 
     p = argparse.ArgumentParser(description="Collect acknowledged chunks; requires the existing camera/ROS backend.")
@@ -56,7 +57,7 @@ def rollout():
                         client, env, keys, source, critical_only=args.critical_only, train_rtc=args.train_rtc
                     )
                     print(outcome, flush=True)
-            except SafetyAbortError as exc:
+            except (ObservationTimeout, SafetyAbortError) as exc:
                 if not args.train_rtc:
                     raise
                 print(f"RTC 安全中止 · {exc} · 本轮未入库。请检查现场后重新确认回位。", flush=True)

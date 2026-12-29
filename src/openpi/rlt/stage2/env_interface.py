@@ -17,6 +17,7 @@ from openpi.rlt.config import PROMPT
 from openpi.rlt.stage2.config import RTC_LEAD
 from openpi.rlt.stage2.config import RewardConfig
 from openpi.rlt.stage2.config import SafetyConfig
+from openpi.rlt.stage2.rtc_rollout import ObservationTimeout
 from openpi.rlt.stage2.rtc_rollout import run_segment
 from openpi.rlt.stage2.safety import UR10eSafetyGuard
 
@@ -269,6 +270,51 @@ class BackendChunkEnv:
         if max(self.robot.endpoint_error(self.offset, self.get_offset())) > 1e-6:
             raise RuntimeError("active TCP changed")
 
+    @staticmethod
+    def _age_message(pair, stamp, now):
+        base = now - pair.opst_frame.capture_monotonic_ns / 1e9
+        wrist = now - pair.wrist_frame.capture_monotonic_ns / 1e9
+        feedback = "" if stamp is None else f" state={(now - stamp) * 1000:.1f} ms"
+        return (
+            f"stale observation: pair={pair.pair_sequence} "
+            f"opst={base * 1000:.1f} ms wrist={wrist * 1000:.1f} ms{feedback}"
+        )
+
+    def _fresh_pair(self, stamp):
+        # wait_next_pair(-1) returns the oldest buffered pair. Start at the live edge.
+        rtc = stamp is not None
+        deadline = stamp + 1 / 30 if rtc else time.monotonic() + 1
+        pair = self.camera.latest_pair()
+        previous = self.sequence
+        while True:
+            if pair.pair_sequence < previous:
+                raise RuntimeError("camera sequence regressed")
+            now = time.monotonic()
+            base = pair.opst_frame.capture_monotonic_ns / 1e9
+            wrist = pair.wrist_frame.capture_monotonic_ns / 1e9
+            capture = min(base, wrist)
+            settled = self.completed_at is None or capture >= self.completed_at
+            # At 30 Hz allow one tick for a newer pair. Leave 150 ms of the
+            # existing 250 ms age limit for the RTC inference and submission.
+            age_limit = 0.100 if rtc else 0.25
+            if (
+                pair.pair_sequence > self.sequence
+                and settled
+                and max(base, wrist) <= now + 1e-9
+                and now - capture < age_limit
+            ):
+                return pair, capture
+            remaining = deadline - now
+            if remaining <= 0 or (not rtc and now - capture >= 0.25):
+                raise ObservationTimeout(self._age_message(pair, stamp, now))
+            previous = pair.pair_sequence
+            try:
+                pair = self.camera.wait_next_pair(previous, timeout_sec=remaining)
+            except TimeoutError as exc:
+                raise ObservationTimeout(self._age_message(pair, stamp, time.monotonic())) from exc
+            if pair.pair_sequence <= previous:
+                raise ObservationTimeout(self._age_message(pair, stamp, time.monotonic()))
+
     def observe(self, *, prefetch=None):
         from openpi.shared.ur10e_cameras import rgb224
         from openpi.shared.ur10e_pose import pose_on_home_branch
@@ -281,31 +327,25 @@ class BackendChunkEnv:
                 raise RuntimeError(
                     "ROS backend lacks rlt_chunk_v1. Update and restart devel/rlt-online-rl before rollout."
                 )
-        # A camera pair cached during motion cannot be the endpoint of a completed block.
-        deadline = time.monotonic() + 1
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise RuntimeError("No fresh post-block camera pair")
-            pair = self.camera.wait_next_pair(self.sequence, timeout_sec=remaining)
-            if pair.pair_sequence <= self.sequence:
-                raise RuntimeError("stale camera pair")
-            self.sequence = pair.pair_sequence
-            capture = min(pair.opst_frame.capture_monotonic_ns, pair.wrist_frame.capture_monotonic_ns) / 1e9
-            if self.completed_at is None or capture >= self.completed_at:
-                break
-        if prefetch is None:
-            self.state, stamp = self.driver.state()
-        else:
-            # Never call the idle-only state service while servoing.
+        # A live RTC prefetch cannot spend the normal one-second post-settle wait
+        # on a camera. Keep its original feedback timestamp and reserve time for inference.
+        if prefetch is not None:
             self.state = np.asarray(prefetch["state"], dtype=float)
             stamp = prefetch["capture"]
-            if self.state.shape != (7,) or not np.isfinite(self.state).all() or not 0 <= time.monotonic() - stamp < 0.25:
-                raise RuntimeError("Invalid or stale RTC state")
+            if self.state.shape != (7,) or not np.isfinite(self.state).all():
+                raise RuntimeError("Invalid RTC state")
+            age = time.monotonic() - stamp
+            if not 0 <= age < 0.25:
+                raise ObservationTimeout(f"Invalid or stale RTC state ({age * 1000:.1f} ms)")
+        pair, capture = self._fresh_pair(None if prefetch is None else stamp)
+        if prefetch is None:
+            self.state, stamp = self.driver.state()
         self.verify_offset()
         self.capture = min(stamp, capture)
-        if not 0 <= time.monotonic() - self.capture <= 0.25:
-            raise RuntimeError("stale observation")
+        now = time.monotonic()
+        if not 0 <= now - stamp < 0.25 or not -1e-9 <= now - capture < 0.25:
+            raise ObservationTimeout(self._age_message(pair, stamp, now))
+        self.sequence = pair.pair_sequence
         return {
             "image": rgb224(pair.opst_frame.bgr[..., ::-1]),
             "wrist_image": rgb224(pair.wrist_frame.bgr[..., ::-1]),

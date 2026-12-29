@@ -12,6 +12,10 @@ from openpi.rlt.stage2.safety import SafetyAbortError
 from openpi.rlt.stage2.safety import UR10eSafetyGuard
 
 
+class ObservationTimeout(RuntimeError):
+    """Drop the incomplete episode and require an explicit new reset."""
+
+
 def _submit(env, request, result, count, *, anchor, final):
     delay = request.get("prefix_delay", 0)
     actions = np.asarray(result["actions"])
@@ -37,9 +41,10 @@ def _submit(env, request, result, count, *, anchor, final):
         env.robot.validate_targets(targets, env.state[:6], env.workspace, limits.max_step_m, limits.max_step_rad)
     except env.robot.TargetLimitError as exc:
         raise SafetyAbortError(f"TCP: {exc}") from exc
-    if not 0 <= time.monotonic() - env.capture < 0.25:
+    age = time.monotonic() - env.capture
+    if not 0 <= age < 0.25:
         if delay:
-            raise RuntimeError("Stale RTC prediction")
+            raise ObservationTimeout(f"Stale RTC prediction ({age * 1000:.1f} ms)")
         return None  # Initial inference expired before any command was submitted.
     seq = env.driver.submit_rlt(
         targets[-count:], env.capture, count, env.workspace, lead=RTC_LEAD, anchor=anchor, final=final
@@ -112,7 +117,7 @@ def run_segment(client, env, reward, obs, count, remaining, *, vla_only):
                     plans[plan[0]] = plan[1]
                     break
                 if attempt == 2:
-                    raise RuntimeError("Initial RTC prediction repeatedly expired")
+                    raise ObservationTimeout("Initial RTC prediction repeatedly expired")
                 obs = env.observe()
 
             pending = None
@@ -144,6 +149,11 @@ def run_segment(client, env, reward, obs, count, remaining, *, vla_only):
                 seq = first + len(complete)
                 kind = event.get("kind")
                 if kind == "error":
+                    if event.get("session") == driver.session and event["error"] in {
+                        "Stale RLT observation",
+                        "RLT RTC missed the scheduled handoff",
+                    }:
+                        raise ObservationTimeout(event["error"])
                     raise RuntimeError(event["error"])
                 if event.get("session") != driver.session or type(event.get("seq")) is not int or event["seq"] != seq:
                     raise RuntimeError("Unexpected RTC sequence or session")
