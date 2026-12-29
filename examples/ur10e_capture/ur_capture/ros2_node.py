@@ -136,6 +136,9 @@ def main() -> None:
             self.capture_init_state = "idle"
             self.capture_init_error = ""
             self.policy_session = None
+            self.rlt_steps = None
+            self.rlt_settle_deadline = None
+            self.rlt_completed_at = None
             self.policy_block = None
             self.policy_next = None
             self.policy_prefetch = None
@@ -339,6 +342,7 @@ def main() -> None:
                     "rtc_scheduled_handoff": True,
                     "rtc_adaptive_handoff": True,
                     "policy_final_block": True,
+                    "rlt_chunk_v1": True,
                 }
             )
             return response
@@ -423,6 +427,76 @@ def main() -> None:
             if not adaptive:
                 self._reply_policy(seq, kind="started", offset=offset, steps=steps)
 
+        def _execute_rlt(self, command, now):
+            """A session uses either fixed RLT blocks or the legacy horizon scheduler, never both."""
+            if self.policy_stop or self.policy_block is not None or self.policy_next is not None:
+                raise ValueError("RLT does not allow queued commands")
+            if self.policy_sequence and self.rlt_steps is None:
+                raise ValueError("Cannot switch from a scheduled session to RLT")
+            if command.keys() - {"kind", "session", "seq", "actions", "steps", "lead", "capture", "workspace"}:
+                raise ValueError("Scheduling fields are not supported by execute_rlt")
+            seq, steps, lead = command["seq"], command["steps"], command["lead"]
+            if type(seq) is not int or seq != self.policy_sequence + 1:
+                raise ValueError("Invalid RLT sequence")
+            if type(steps) is not int or steps not in (10, 20) or self.rlt_steps not in (None, steps):
+                raise ValueError("Expected a fixed RLT length of 10 or 20")
+            if type(lead) is not int or lead != 0:
+                raise ValueError("RLT requires lead=0")
+            actions = np.asarray(command["actions"])
+            if actions.shape != (steps, 7) or actions.dtype.kind not in "fiu" or not np.isfinite(actions).all():
+                raise ValueError("Invalid RLT actions")
+            capture = command["capture"]
+            if type(capture) not in (float, int) or not 0 <= now - capture < args.stale_after:
+                raise ValueError("Stale RLT observation")
+            if now >= self.policy_idle_deadline or (
+                self.rlt_completed_at is not None and capture < self.rlt_completed_at
+            ):
+                raise ValueError("Expired RLT wait or pre-completion observation")
+            bounds = command.get("workspace")
+            workspace = None if bounds is None else np.asarray(bounds, dtype=float)
+            if workspace is not None and (
+                workspace.shape != (3, 2)
+                or not np.isfinite(workspace).all()
+                or np.any(workspace[:, 0] >= workspace[:, 1])
+            ):
+                raise ValueError("Invalid RLT workspace")
+            # Use the existing activation, safety checks and 30 Hz dispatcher at offset zero.
+            plan = (seq, capture, capture, actions.astype(float), steps, 0, workspace, None, False, False)
+            self._activate_policy_plan(plan, now, handoff=False)
+            self.rlt_steps = steps
+            self.policy_heartbeat = now
+
+        def _settle_rlt(self, now):
+            """Poll fresh velocity samples without blocking heartbeat or stop processing."""
+            if self.rlt_settle_deadline is None:
+                driver.stop_servo()
+                self.rlt_settle_deadline = time.monotonic() + 2
+                self.rlt_still_samples = 0
+                self.policy_due = time.monotonic() + policy_period
+                return
+            if now >= self.rlt_settle_deadline:
+                raise RuntimeError("UR did not settle after RLT block")
+            self.policy_due = now + policy_period
+            stamp, _ = self._policy_feedback()
+            if stamp <= self.policy_previous_stamp:
+                raise RuntimeError("Stale UR feedback while settling RLT block")
+            self.policy_previous_stamp = stamp
+            receiver = driver._rtde_receive  # noqa: SLF001 - same RTDE stream as _policy_feedback
+            tcp = np.asarray(receiver.getActualTCPSpeed(), dtype=float)
+            joints = np.asarray(receiver.getActualQd(), dtype=float)
+            if any(v.shape != (6,) or not np.isfinite(v).all() for v in (tcp, joints)):
+                raise RuntimeError("Invalid UR velocity feedback while settling RLT block")
+            # Same thresholds as manual_chunk_ur10e.wait_for_arm_stop.
+            still = np.linalg.norm(tcp[:3]) < 0.002 and np.linalg.norm(tcp[3:]) < 0.02 and np.max(abs(joints)) < 0.02
+            self.rlt_still_samples = self.rlt_still_samples + 1 if still else 0
+            if self.rlt_still_samples < 3:
+                return
+            self.rlt_settle_deadline = None
+            self.policy_block = self.policy_horizon = None
+            self.rlt_completed_at = time.monotonic()
+            self.policy_idle_deadline = self.rlt_completed_at + 3
+            self._reply_policy(self.policy_sequence, kind="complete", offset=0, steps=self.policy_index)
+
         def _on_policy_command(self, msg):
             try:
                 command = json.loads(msg.data)
@@ -440,6 +514,14 @@ def main() -> None:
                 self.policy_stop = True
             elif kind == "heartbeat":
                 self.policy_heartbeat = now
+            elif kind == "execute_rlt" or (kind == "execute" and self.rlt_steps is not None):
+                try:
+                    if kind != "execute_rlt":
+                        raise ValueError("Cannot schedule a horizon in an RLT session")
+                    self._execute_rlt(command, now)
+                except (KeyError, TypeError, ValueError, RuntimeError, OverflowError) as exc:
+                    self.policy_stop = True
+                    self._reply_policy(self.policy_sequence + 1, kind="error", error=str(exc))
             elif kind == "execute":
                 seq = command.get("seq")
                 if self.policy_stop or self.policy_next is not None or seq != self.policy_sequence + 1:
@@ -515,6 +597,9 @@ def main() -> None:
             finally:
                 driver.servo = self.policy_original_servo
                 self.policy_session = None
+                self.rlt_steps = None
+                self.rlt_settle_deadline = None
+                self.rlt_completed_at = None
                 self.policy_block = None
                 self.policy_next = None
                 self.policy_prefetch = None
@@ -535,11 +620,17 @@ def main() -> None:
                     raise RuntimeError("Policy command heartbeat lost")
                 if now < self.policy_due:
                     return
+                if self.rlt_settle_deadline is not None:
+                    self._settle_rlt(now)
+                    return
                 if now - self.policy_due > policy_period:
                     raise RuntimeError("Policy backend missed a servo deadline")
                 if self.policy_index == len(self.policy_block) or (
                     self.policy_adaptive and self.policy_next is not None
                 ):
+                    if self.rlt_steps is not None:
+                        self._settle_rlt(now)
+                        return
                     self._reply_policy(self.policy_sequence, kind="complete", steps=self.policy_index)
                     if self.policy_final:
                         self.get_logger().info(

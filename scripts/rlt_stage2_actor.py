@@ -20,6 +20,7 @@ def rollout():
     from openpi.rlt.stage2.env_interface import BackendChunkEnv
     from openpi.rlt.stage2.env_interface import KeyboardRewardProvider
     from openpi.rlt.stage2.env_interface import collect_episode
+    from openpi.rlt.stage2.env_interface import rollout_steps
 
     p = argparse.ArgumentParser(description="Collect acknowledged chunks; requires the existing camera/ROS backend.")
     p.add_argument("--host", default="127.0.0.1")
@@ -34,12 +35,15 @@ def rollout():
     p.add_argument("--execute", action="store_true", required=True)
     args = p.parse_args(sys.argv[2:])
     client = WebsocketClientPolicy(args.host, args.port)
+    count = rollout_steps(client.get_server_metadata())
+    if not args.env_factory:
+        print(f"ROS rlt_chunk_v1 | H=50 C={count} | 块内 30 Hz / 块间停稳 | 每轮先完成后端初始化")
     keys = KeyboardRewardProvider()
     source = factory(args.intervention)() if args.intervention else keys.jog
     with ExitStack() as stack:
         build = factory(args.env_factory) if args.env_factory else BackendChunkEnv
         env = build(stack, args)
-        while input("Enter 开始本轮 / q 退出 > ").strip() != "q":
+        while input("确认已复位后按 Enter 开始本轮 / q 退出 > ").strip() != "q":
             with keys.listen():
                 print(collect_episode(client, env, keys, source, critical_only=args.critical_only), flush=True)
 

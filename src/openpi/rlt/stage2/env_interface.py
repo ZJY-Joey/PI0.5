@@ -105,6 +105,15 @@ class MockUR10eChunkEnv:
         self.stopped = True
 
 
+def rollout_steps(meta):
+    if not meta.get("training") or meta.get("rtc") is not False:
+        raise ValueError("need Stage 2 training server without RTC")
+    count = meta.get("execution_horizon")
+    if type(count) is not int or count not in (10, 20) or meta.get("action_horizon") != 50:
+        raise ValueError("Stage 2 requires a 50-step prediction and a fixed 10- or 20-step block")
+    return count
+
+
 def collect_episode(
     client,
     env: ChunkEnv,
@@ -116,9 +125,7 @@ def collect_episode(
 ):
     """Space switches at a chunk boundary. Esc interrupts execution; partial or discarded episodes never train."""
     meta = client.get_server_metadata()
-    if not meta.get("training") or meta["rtc"]:
-        raise ValueError("need Stage 2 training server without RTC")
-    count = meta["execution_horizon"]
+    count = rollout_steps(meta)
     human = False
     critical = not critical_only
     blocks = []
@@ -134,19 +141,12 @@ def collect_episode(
             if event == "discard":
                 return {"transitions": 0}
             if event in ("success", "failure"):
-                env.stop_servo()
                 if not blocks:
                     return {"transitions": 0}
-                return client.infer(
-                    {
-                        "episode": {
-                            "blocks": blocks,
-                            "identity": meta["identity"],
-                            "success": event == "success",
-                            "final": obs,
-                        }
-                    }
-                )
+                episode = {"blocks": blocks, "identity": meta["identity"], "success": event == "success", "final": obs}
+                # Freeze the label and final observation before releasing the session. Never hold it during training.
+                env.stop_servo()
+                return client.infer({"episode": episode})
             if event == "critical":
                 critical = True
                 blocks.clear()
@@ -168,6 +168,8 @@ def collect_episode(
 
             result = client.infer(dict(obs, record=True, vla_only=not critical or human))
             source = "warmup" if result["mode"] == "vla_only" else "online"
+            if np.shape(result["actions"]) != (50, 7) or not np.isfinite(result["actions"]).all():
+                raise ValueError("Expected a finite (50, 7) prediction")
             actions = result["actions"][:count]
             if human:
                 actions = np.asarray(intervention.actions(obs, count), dtype=np.float32)
@@ -175,9 +177,8 @@ def collect_episode(
             if actions.shape != (count, 7) or guard.reason(actions, obs["state"], actions):
                 raise ValueError("unsafe execution request")
             check_stop()
-            # A label or takeover during inference invalidates this unexecuted prediction.
+            # No block is active here. Re-observe in the same session before applying a pending key.
             if pending:
-                env.stop_servo()
                 continue
             executed, frames = env.execute(actions, check_stop)
             step += count
@@ -218,7 +219,7 @@ class KeyboardIntervention:
 
 
 class BackendChunkEnv:
-    """Stop-and-go via the existing ROS capture backend. Never issue a second block without completion."""
+    """One rlt_chunk_v1 session per episode. Only a settled, acknowledged block enters replay."""
 
     def __init__(self, stack, args):
         from teleoperation.capture.camera_service import CameraServiceClient
@@ -243,6 +244,7 @@ class BackendChunkEnv:
             raise ValueError("invalid tool TCP box")
         self.sequence = -1
         self.session = None
+        self.completed_at = None
         stack.callback(self.stop_servo)
 
     def verify_offset(self):
@@ -253,20 +255,30 @@ class BackendChunkEnv:
         from openpi.shared.ur10e_cameras import rgb224
         from openpi.shared.ur10e_pose import pose_on_home_branch
 
-        self.stop_servo()
-        self.session = ExitStack()
-        self.driver = self.robot.PolicyBackendClient(self.session)
-        if not self.driver.supports_final_block:
-            raise RuntimeError("capture backend requires policy_final_block support")
-        pair = self.camera.wait_next_pair(self.sequence, timeout_sec=1)
-        if pair.pair_sequence <= self.sequence:
-            raise RuntimeError("stale camera pair")
-        self.sequence = pair.pair_sequence
+        if self.session is None:
+            self.session = ExitStack()
+            self.driver = self.robot.PolicyBackendClient(self.session)
+            if not self.driver.supports_rlt_chunk:
+                self.stop_servo()
+                raise RuntimeError(
+                    "ROS backend lacks rlt_chunk_v1. Update and restart devel/rlt-online-rl before rollout."
+                )
+        # A camera pair cached during motion cannot be the endpoint of a completed block.
+        deadline = time.monotonic() + 1
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("No fresh post-block camera pair")
+            pair = self.camera.wait_next_pair(self.sequence, timeout_sec=remaining)
+            if pair.pair_sequence <= self.sequence:
+                raise RuntimeError("stale camera pair")
+            self.sequence = pair.pair_sequence
+            capture = min(pair.opst_frame.capture_monotonic_ns, pair.wrist_frame.capture_monotonic_ns) / 1e9
+            if self.completed_at is None or capture >= self.completed_at:
+                break
         self.state, stamp = self.driver.state()
         self.verify_offset()
-        self.capture = min(
-            stamp, pair.opst_frame.capture_monotonic_ns / 1e9, pair.wrist_frame.capture_monotonic_ns / 1e9
-        )
+        self.capture = min(stamp, capture)
         if not 0 <= time.monotonic() - self.capture <= 0.25:
             raise RuntimeError("stale observation")
         return {
@@ -282,20 +294,33 @@ class BackendChunkEnv:
         self.robot.validate_targets(targets, self.state[:6], self.workspace, 0.005, 0.05)
         if not 0 <= time.monotonic() - self.capture <= 0.25:
             raise RuntimeError("stale prediction")
-        self.driver.submit(targets, self.capture, self.capture, len(actions), 0, self.workspace, final=True)
+        session = self.driver.session
+        seq = self.driver.submit_rlt(targets, self.capture, len(actions), self.workspace)
+        expected = "started"
         while True:
             check_stop()
             event = self.driver.poll()
             if not event:
                 continue
-            if event["kind"] == "complete" and event["steps"] == len(actions):
-                self.stop_servo()
+            if (
+                event.get("session") != session
+                or type(event.get("seq")) is not int
+                or event["seq"] != seq
+                or event.get("kind") != expected
+                or type(event.get("offset")) is not int
+                or event["offset"] != 0
+                or type(event.get("steps")) is not int
+                or event["steps"] != len(actions)
+            ):
+                raise RuntimeError(f"Unconfirmed rlt_chunk_v1 execution: {event}")
+            if expected == "complete":
+                self.completed_at = time.monotonic()
                 return actions.copy(), [None] * (len(actions) - 1)
-            if event["kind"] != "started":
-                raise RuntimeError(f"unconfirmed execution: {event}")
+            expected = "complete"
 
     def stop_servo(self):
         if self.session:
             self.session.close()
             self.session = None
             self.driver = None
+            self.completed_at = None

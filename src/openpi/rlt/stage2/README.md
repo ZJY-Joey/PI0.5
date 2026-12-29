@@ -55,7 +55,7 @@ python scripts/rlt_stage2_viz_replay.py "$RUN_DIR/viz_telemetry.jsonl" --port 80
 - A 选 220 V2 第 6000 步，B 选 RECAP-220 第 100 步。设 `VLA_DIR` 为对应的模型目录、`RLT_DIR` 为同一路线的 Stage 1 导出包目录。启动会核验模型、统计量、分词器、编码器、split 的 SHA-256 和坍缩门禁。切换路线或修改配置请新建运行目录。
 - `DATA_220` 指向含 `blocked76.json`、`config.json`、`plan1222.json`、`plan.json` 和两天 LeRobot 数据的根目录。预填校验 124+96 条轨迹及 Stage 1 切分，整套示范按成功处理，含 Stage 1 表征训练的留出轨迹。请另用独立回合评估。
 - 设 `RUN_DIR` 为已挂载数据盘上的独占新目录，例如 `/media/zjy/RTL9210C/rlt_stage2_runs/A01`。命令拒绝根分区或余量低于 10 GiB 的目标。每个目录只运行一个写 journal 的服务和一个 Learner。
-- 真机前先确认现场急停、工具 TCP、工作区和相机反馈。必须已有相机服务和支持 `policy_final_block` 的 ROS 采集后端。以下第三步会启动真机客户端，按 Enter 后才开始本轮。未经现场验证请先只运行前两步和离线验收。
+- 真机前先确认现场急停、工具 TCP、工作区和相机反馈。**真机电脑也要同步到 `devel/rlt-online-rl` 并重启 UR ROS 后端**，确认使用本分支的 `examples/ur10e_capture/ur_capture/ros2_node.py` 与配套客户端。旧后端缺少 `rlt_chunk_v1` 时在握手后直接退出，不发送动作。以下第三步会启动真机客户端，未经现场验证请先只运行前两步和离线验收。
 
 ## 上机前第 0 步：10 帧块单步影子体检
 
@@ -92,7 +92,7 @@ python -m openpi.rlt.stage2.demo_prefill --rlt-dir "$RLT_DIR" --vla-dir "$VLA_DI
 python scripts/rlt_stage2_actor.py --rlt-dir "$RLT_DIR" --vla-dir "$VLA_DIR" --run-dir "$RUN_DIR" --demo-buffer "$RUN_DIR/demo_buffer.npz" --mode episode_barrier --port 8765
 ```
 
-3. 采集端确认目标 IP 和工作区后运行。将 `ROBOT_IP` 设为已核实的控制器地址，六个边界变量以米为单位，限定基座坐标系下的工具 TCP。
+3. 启动相机服务和更新后的后端。每轮先按原流程停止 GELLO 输入并完成初始化，确认处于 `waiting_for_leader` 再按 Enter。退出或超时回到 `idle` 后需重新初始化。将 `ROBOT_IP` 设为已核实的控制器地址，六个边界变量以米为单位，限定基座坐标系下的工具 TCP。
 
 ```bash
 python scripts/rlt_stage2_actor.py rollout --port 8765 --robot-ip "$ROBOT_IP" --workspace "$XMIN" "$XMAX" "$YMIN" "$YMAX" "$ZMIN" "$ZMAX" --execute
@@ -107,7 +107,8 @@ python scripts/rlt_stage2_actor.py rollout --port 8765 --robot-ip "$ROBOT_IP" --
 | d | 作废整轮，不入库 |
 | Esc / Ctrl+C | 中止，先让采集后端停机，再请求保存已确认的训练状态。未标注的半轮丢弃。软件停止不能替代硬件急停 |
 
-- 默认 C=10，H=50。改用 C=20 时预填、服务端和独立 Learner 均加 `--chunk-length 20`。采集端读取元数据。原推理客户端需指定匹配的 `--execute-steps` 和 Stage 1 固定 prompt。V2 的 `--rtc` 仅供推理，在线采集采用逐块停稳方式。
+- 默认 H=50，C=10。改用 C=20 时预填、服务端和独立 Learner 均加 `--chunk-length 20`。WebSocket 仍返回 `(50,7)`，在线采集用独立 `execute_rlt` 发送 `(C,7)`，整轮共用一次会话。**块内按 30 Hz 下发，块间停稳后再观测、推理，跨块有停顿**。停伺服后须在 2 秒内连续 3 个采样确认停稳，校验完成回执后才记入回放。块间 3 秒内未收到下一块将退出，心跳不会延长等待。末帧和标签确定后释放会话再训练。
+- 原直连和 RTC V1/V2 仍用 `execute` 传完整 `(50,7)`。原推理客户端需指定匹配的 `--execute-steps` 和 Stage 1 固定 prompt。Stage 2 的 `--rtc` 仅供 V2 推理，在线采集禁止混用 RTC 和预取队列。
 - 服务端在法兰物理坐标检查 5 mm、0.05 rad 和偏差 0.25，可另设法兰 `--workspace`。已校验的 VLA 才可回退，`--abort` 改为直接报错。采集端再按工具 TCP 检查，拒绝过期观测。默认采集最多 900 步，超时未打标则作废。起步探索噪声为 0，可显式设 `--exploration-std 0.03`。
 - 有预填时默认 10 个有效回合后解锁，可加 `--min-warmup-episodes 5`。不传 `--demo-buffer` 时至少 15 回合且 400 条有效转移。请覆盖成功和失败。解锁时补齐预热期间的更新，每新增一条在线转移更新 Critic 5 次，Actor 每两次更新一次。默认 Demo/Online 各半。完整参数及覆盖项见 `manifest.json`。
 - 默认后端只确认整块完成，保留真实的块边界观测。若需要稠密 stride 2，采集端通过 `--env-factory 模块:工厂` 提供 `factory(stack,args) -> ChunkEnv`，返回已执行动作和 C−1 个中间观测，缺帧填 None。服务端在回合结束时按需编码，跳过无真实端点的窗。GELLO 可用 `--intervention 模块:工厂` 实现 `factory() -> InterventionSource`，返回法兰物理 7D 动作。插件须保持现场硬护栏和停止逻辑。自动标签可接 `CallbackRewardProvider`。
