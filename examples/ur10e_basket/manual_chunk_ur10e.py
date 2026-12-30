@@ -1152,6 +1152,7 @@ class _TerminalSpaceStopper:
         self.takeover = False
         self.confirm = False
         self.flag = False
+        self.on_hard_press = None
 
     def __enter__(self):
         if sys.stdin.isatty():
@@ -1178,6 +1179,9 @@ class _TerminalSpaceStopper:
             ch = os.read(self._fd, 1)
             if not ch:
                 return False
+            # Deliver each edge, even when both keys were buffered before the same poll.
+            if ch.lower() == b"i" and self.on_hard_press is not None:
+                self.on_hard_press()
             if ch.lower() == b"h":
                 self.takeover = True
             if ch.lower() == b"f":
@@ -1481,6 +1485,13 @@ def run_robot(args):
             validate_server(metadata)
         if args.recap and (not metadata.get("model_sha256") or metadata.get("rtc_mode") != "v2"):
             raise RuntimeError("请用 slot 启动器的 --recap 选项重启模型服务")
+        if args.recap:
+            from ur_capture.recap_labels import RecordingSession
+
+            recording = RecordingSession.start(
+                metadata, session_id=os.environ.get("PI05_RECAP_SESSION_ID", ""),
+                name=args.session, weight=args.weight_name,
+            )
         rtc_mode = None
         rtc_max_delay = None
         max_steps_desc = (
@@ -1714,15 +1725,16 @@ def run_robot(args):
                 need_homing = False
                 if args.recap:
                     from ur_capture.recap_record import CaptureSignals, PairFeed, Trial
+                    print(recording.describe(metadata["model_sha256"]), flush=True)
                     case = input("本轮摆位编号（留空取消）：").strip()
                     if not case:
                         return
                     if input("确认摆位后按 Enter 录制并执行，其他输入取消："):
                         return
                     trial = Trial(args.recap, case, args.split, metadata, prompt, flange_to_tool,
-                                  to_model_pose, args.execute_steps, args.max_steps, auto_audit=True)
+                                  to_model_pose, args.execute_steps, args.max_steps, auto_audit=True, recording=recording)
                     feed = PairFeed(camera, trial)
-                    print("录制中：H 请求 GELLO 接管，F 标记首次问题，空格结束并判分。", flush=True)
+                    print("录制中：H 请求 GELLO 接管，F 标记首次问题，I 开始/结束硬摁区间 | 空格结束并判分。", flush=True)
                 print(f"当前 prompt：{prompt}\n开始推理和下发：按空格停止，按 Ctrl+C 退出。", flush=True)
                 reason = "interrupted"
                 error = None
@@ -1731,6 +1743,8 @@ def run_robot(args):
                         if feed:
                             feed.start()
                         with ExitStack() as round_stack, _TerminalSpaceStopper() as stopper:
+                            if trial is not None:
+                                stopper.on_hard_press = trial.toggle_hard_press
                             backend = PolicyBackendClient(round_stack, rtc=args.rtc, trial=trial)
 
                             def stopping():
@@ -1931,6 +1945,8 @@ def main():
 
     robot = commands.add_parser("robot", help="Live MuJoCo twin + ghost preview and Space-approved UR10e execution")
     robot.add_argument("--recap", type=Path, help="Root for reviewed and pending RECAP episodes")
+    robot.add_argument("--session", default="", help="本次 RECAP 测试的场次名称")
+    robot.add_argument("--weight-name", default="", help="当前测试权重的显示名称")
     robot.add_argument("--split", choices=("train","val"), default="train")
     robot.add_argument("--gello-port", help="USB GELLO leader device used only after explicit takeover")
     robot.add_argument("--robot-ip", default=DEFAULT_ROBOT_IP)
@@ -1986,6 +2002,8 @@ def main():
         run_twin(args)
         return
 
+    if (args.session or args.weight_name) and not args.recap:
+        parser.error("--session and --weight-name require --recap")
     if args.recap and not (args.direct and args.rtc and args.init_first and args.max_steps > 0):
         parser.error("--recap requires --direct --rtc --init-first and a finite step limit")
     if args.rtc and not args.direct:

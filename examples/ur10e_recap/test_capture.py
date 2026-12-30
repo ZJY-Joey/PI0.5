@@ -176,6 +176,13 @@ class Capture(unittest.TestCase):
             assert check()["recap"] == "off"
             assert check("--recap")["recap"] == str(data_root / "training_raw/recap")
             assert check("--recap", "--split", "val")["split"] == "val"
+            assert check("--recap")["weight_name"] == "v4/mix/4000"
+            tags = check("--recap", "--session", "复测 A", "--weight-name", "基线 4k")
+            assert tags["session"] == "复测 A"
+            assert tags["weight_name"] == "基线 4k"
+            assert tags["checkpoint"] == str(root / "mix/4000")
+            for bad in [("--session", "A"), ("--recap", "--session", "  "), ("--recap", "--weight-name", "a\nb")]:
+                assert subprocess.run([*cmd, *bad], env=env, check=False, capture_output=True).returncode
             env["PI05_RECAP_DIR"] = str(root / "env records")
             assert check("--recap")["recap"] == env["PI05_RECAP_DIR"]
             assert check("--recap", str(root / "custom records"))["recap"] == str(root / "custom records")
@@ -189,6 +196,62 @@ class Capture(unittest.TestCase):
             with patch("ur_capture.recap_record.CAPTURE_MOUNT", mount), self.assertRaisesRegex(RuntimeError, "未挂载"):
                 Trial(root, "case", "train", {"model_sha256": "a" * 64}, PROMPT, np.zeros(6), np.array, 20, 900)
             assert not mount.exists()
+
+    def test_recap_session_lifecycle(self):
+        # Store the pane arguments instead of starting a camera, controller or policy process.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for group in ("mix", "sim"):
+                build_parent(root / group / "4000", "v4_" + group)
+            stub = root / "tmux"
+            stub.write_text(
+                """#!/usr/bin/env bash
+set -eu
+case "$1" in
+    has-session) test -e "$STUB/live" ;;
+    new-session) touch "$STUB/live"; echo '%1' ;;
+    split-window) echo '%2' ;;
+    set-option) if [[ "$4" == @slot_recap_* ]]; then printf %s "$5" > "$STUB/$4"; fi ;;
+    show-option) cat "$STUB/$5" ;;
+    display-message) echo 'capture:0' ;;
+    list-panes) echo '%2|OpenPI RTC V2' ;;
+    respawn-pane) printf '%s\\n' "$@" > "$STUB/pane" ;;
+    select-pane) ;;
+    *) exit 2 ;;
+esac
+"""
+            )
+            stub.chmod(0o755)
+            (root / "ss").symlink_to("/bin/true")
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("PI05_", "TMUX"))}
+            env.update(STUB=tmp, PATH=f"{tmp}:{env['PATH']}", PI05_V4_ROOT=tmp)
+            cmd = ["bash", "examples/ur10e_slot/start_tmux.sh"]
+            start = [*cmd, "--name", "mix/4000", "--recap", str(root / "logs"), "--detach"]
+
+            def pane():
+                return dict(s.split("=", 1) for s in (root / "pane").read_text().splitlines() if s.startswith("PI05_"))
+
+            subprocess.run([*start, "--session", "组 A", "--weight-name", "测试基线"], env=env, check=True)
+            first = pane()
+            uid = first["PI05_RECAP_SESSION_ID"]
+            assert uid
+            assert first["PI05_RECAP_WEIGHT_NAME"] == "测试基线"
+            subprocess.run(start, env=env, check=True)
+            assert (root / "@slot_recap_session_id").read_text() == uid
+            assert subprocess.run([*start, "--session", "组 B"], env=env, check=False).returncode
+            subprocess.run(
+                [*cmd, "--switch-checkpoint", str(root / "sim/4000")],
+                env={**env, **first, "TMUX_PANE": "%3"},
+                check=True,
+            )
+            switched = pane()
+            assert switched["PI05_RECAP_SESSION_ID"] == uid
+            assert switched["PI05_RECAP_SESSION"] == "组 A"
+            assert switched["PI05_RECAP_WEIGHT_NAME"] == ""
+            assert switched["PI05_CHECKPOINT"] == str(root / "sim/4000")
+            (root / "live").unlink()
+            subprocess.run([*start, "--session", "组 A"], env=env, check=True)
+            assert pane()["PI05_RECAP_SESSION_ID"] != uid
 
     def test_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -224,6 +287,9 @@ class Capture(unittest.TestCase):
                 assert z["human"].sum() == 55
                 rows = json.loads((root / "cache/manifest.json").read_text())
                 row = next(r for r in rows if r["name"] == train.id)
+                assert row["test_session_id"] == train.meta["test_session_id"]
+                assert row["weight_name"] == train.meta["weight_name"]
+                assert row["model_sha256"] == meta["model_sha256"]
                 windows = value.advantages(row, z["human"], np.zeros(110), 900)
                 assert len(windows) == 12
                 assert sum(a is None for i, a in windows) == 6

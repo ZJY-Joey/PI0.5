@@ -54,6 +54,7 @@ button,select,input{font:inherit;color:inherit}button,select,input[type=text]{bo
 </div>
 <div class="panel" id="running" hidden><div class="keys"><button data-cmd="flag">标记问题 <kbd>F</kbd></button><button data-cmd="take" class="take">接管 <kbd>H</kbd></button></div>
 <button class="wide" id="pause" data-cmd="pause">暂停回放</button></div>
+<button id="press" class="wide" data-cmd="press" hidden>开始硬摁标记 · I</button>
 <div id="held" class="panel" hidden><div class="bar"><strong>匹配虚拟扳机</strong><span id="match" class="mono"></span></div><input type="range" id="trigger" min="0" max="1" value="0" step="1" aria-label="虚拟扳机开关"><button class="small" id="sync">匹配当前夹爪</button><button class="primary" id="arm">确认接管 <kbd>Enter</kbd></button></div>
 <div id="manual" class="panel" hidden>
 <div class="muted" id="delta">手动控制</div>
@@ -69,7 +70,8 @@ button,select,input{font:inherit;color:inherit}button,select,input[type=text]{bo
 <div id="grade" class="panel" hidden>
 <h3>本轮最终结果</h3><p id="summary" class="muted"></p>
 <div class="keys"><button id="yes">成功 <kbd>Y</kbd></button><button id="no">失败 <kbd>N</kbd></button></div>
-<select id="reason" aria-label="首次问题"><option value="">未标记问题</option><option>抓偏</option><option>空抓</option><option>掉落</option><option>碰沿</option><option>到槽倾倒</option><option>其他</option></select>
+<select id="reason" aria-label="回合标签"><option value="">未标记</option><option>空抓</option><option>干净</option><option>碰沿</option><option>硬摁</option><option>掉落</option><option>倾倒</option><option>超时</option><option>其他</option><option>抓偏</option><option>到槽倾倒</option></select>
+<p class="muted">硬摁一律记失败，碰沿按手动选择的结果判分。</p>
 <label id="approveLine" class="check"><input type="checkbox" id="approve">人工纠偏可作正例（演练标签）</label>
 <button class="primary wide" id="save" disabled>确认并归档</button></div>
 <div class="panel" id="saved" hidden><h3 id="result"></h3><p id="resultInfo" class="muted"></p></div>
@@ -84,7 +86,7 @@ button,select,input{font:inherit;color:inherit}button,select,input[type=text]{bo
 const $=id=>document.getElementById(id);
 let state,previous='',busy=false,answer=null,scrub=false,frameReq=0;
 const end=m=>['review','saved'].includes(m);
-const events={record_start:'开始录制',failure_mark:'标记问题',takeover_request:'请求接管',policy_stopped:'清空模型动作',correction_start:'开始接管',correction_end:'结束纠偏',controller_closed:'结束控制',end:'录制结束',sim_input:'输入'};
+const events={hard_press_start:'硬摁开始',hard_press_end:'硬摁结束',record_start:'开始录制',failure_mark:'标记问题',takeover_request:'请求接管',policy_stopped:'清空模型动作',correction_start:'开始接管',correction_end:'结束纠偏',controller_closed:'结束控制',end:'录制结束',sim_input:'输入'};
 const jogs={'x+':'X+','x-':'X−','y+':'Y+','y-':'Y−',up:'抬高',down:'下降',cw:'顺时针',ccw:'逆时针',open:'松爪',close:'闭爪',hold:'保持',guide:'专家演示'};
 function images(pair){['base','wrist'].forEach((id,i)=>$(id).src='data:image/jpeg;base64,'+pair[i])}
 function pick(v){answer=v;$('yes').className=v===true?'take':'';$('no').className=v===false?'take':'';$('save').disabled=v===null}
@@ -110,7 +112,11 @@ function render(s){
  $('auto').style.width=(s.tick-hand)/total*100+'%';$('human').style.left=$('auto').style.width;$('human').style.width=hand/total*100+'%';
  $('flag').hidden=s.flag===null;$('flag').style.left=(s.flag||0)/total*100+'%';
  $('counts').textContent='模型 '+(s.tick-hand)+' 帧　手动 '+(hand-s.expert)+' 帧　专家 '+s.expert+' 帧';
- $('marks').textContent=s.flag===null?'尚未标记':'问题帧 '+s.flag;
+ const spans=s.outcome?.hard_press_intervals||[];
+ $('press').hidden=!['auto','paused','manual','moving'].includes(m)||!s.tick;
+ $('press').textContent=s.press_open?'硬摁标记中 · 再按 I 结束':'开始硬摁标记 · I';
+ $('marks').textContent=(s.flag===null?'':'问题帧 '+s.flag+'　')+(s.press_open?'正在标记硬摁':spans.length?'硬摁 '+spans.map(v=>v.join('–')).join(' / ')+(s.outcome.hard_press_auto_closed?'（含自动收尾）':''):s.flag===null?'尚未标记':'');
+ $('reason').disabled=spans.length>0;
  for(const [id,v,unit] of [['xy',s.err,'mm'],['yaw',s.yaw,'°'],['height',s.z,'mm'],['grip',s.grip,'%']])$(id).innerHTML=v+'<span>'+unit+'</span>';
  $('ready').hidden=m!=='ready';$('running').hidden=!['auto','paused'].includes(m);
  $('pause').textContent=m==='paused'?'继续原模型回放':'暂停回放';$('held').hidden=m!=='held';
@@ -122,11 +128,11 @@ function render(s){
  $('next').hidden=!end(m);$('saved').hidden=m!=='saved';$('replay').hidden=!end(m)||!s.tick;
  if(end(m)){
   $('path').textContent=s.path;
-  if(change&&m==='review'){pick(null);$('reason').value=s.flag===null?'':'抓偏';$('approve').checked=false}
+  if(change&&m==='review'){pick(null);$('reason').value=spans.length?'硬摁':s.flag===null?'':'抓偏';$('approve').checked=false}
   $('approveLine').hidden=hand<50||s.expert>0;
   $('summary').textContent='物理判定为'+(s.success?'已稳定入槽':'未稳定入槽')+'。'+(s.hand===null?'':'接管后的成功归为辅助成功。');
   $('result').textContent=s.outcome.autonomous_success?'自主成功':s.outcome.assisted_success?'辅助成功':'未完成';
-  $('resultInfo').textContent='已保存 '+s.tick+' 帧。仿真数据已隔离。';
+  $('resultInfo').textContent=(s.outcome.review_label||'未标注')+' · 已保存 '+s.tick+' 帧。仿真数据已隔离。';
   if(!scrub){$('seek').max=Math.max(0,s.tick-1);$('seek').value=$('seek').max;$('replayInfo').textContent='拖动回看录制帧'}
  }
  const tips={
@@ -136,7 +142,7 @@ function render(s){
   held:['已停止模型，等待你确认','把虚拟扳机与夹爪匹配，再按 Enter。确认前机械臂保持静止。'],
   manual:['已接管，试着调整夹爪','方向键平移，Q / E 旋转，W / S 升降。按 G 让专家接着演示，按空格结束。'],
   moving:[s.phase,'当前动作结束后可继续微调。按空格可以随时结束。'],
-  review:['回看并判分','拖动滑块检查接管前后，选择结果与首次问题。仿真演练不会更新模型。'],
+  review:['回看并判分','拖动滑块检查接管前后，选择结果与回合标签。仿真演练不会更新模型。'],
   saved:['已完成一轮演练','按 R 重来，或切换左上方场景观察不同模型。']
  };
  $('tip').className='tip'+(s.note?' error':['held','paused'].includes(m)?' attn':'');
@@ -152,7 +158,18 @@ async function request(cmd,extra={}){
  if(!r.ok)throw Error('连接异常');let s=await r.json();if(id===seq)render(s);
  }catch(e){$('hint').textContent='本地服务连接中断';$('desc').textContent='请检查演练服务是否仍在运行。'}
 }
-async function act(cmd,extra={}){if(busy)return;busy=true;try{await request(cmd,extra)}finally{busy=false}}
+let pendingMarks=0;
+async function act(cmd,extra={}){
+ if(busy){if(cmd==='press')pendingMarks++;return}
+ busy=true;
+ try{
+  await request(cmd,extra);
+  while(pendingMarks>0){
+   pendingMarks--;
+   if(!$('press').hidden)await request('press');
+  }
+ }finally{busy=false}
+}
 async function poll(){if(!busy)await request();setTimeout(poll,!state||['moving','auto'].includes(state.mode)?55:550)}
 $('case').onchange=e=>act('case',{code:e.target.value});$('speed').onchange=e=>act('speed',{value:Number(e.target.value)});
 $('start').onclick=()=>act('start',{guided:$('guided').checked});
@@ -172,6 +189,7 @@ document.addEventListener('keydown',e=>{
  if(e.repeat&&m!=='manual')return;
  let b=({'enter':m==='ready'?'start':m==='held'?'arm':null,'r':'reset','y':'yes','n':'no'})[k];
  if(b){e.preventDefault();if(!$(b).closest('[hidden]')&&!$(b).disabled)$(b).click();return}
+ if(k==='i'&&!e.repeat&&!$('press').hidden){e.preventDefault();act('press');return}
  if(k==='f'&&!end(m)&&m!=='ready'){e.preventDefault();act('flag')}
  if(k==='h'&&['auto','paused'].includes(m)){e.preventDefault();act('take')}
  let j=({arrowleft:'x-',arrowright:'x+',arrowup:'y+',arrowdown:'y-',q:'ccw',e:'cw',w:'up',s:'down',o:'open',c:'close',g:'guide'})[k];

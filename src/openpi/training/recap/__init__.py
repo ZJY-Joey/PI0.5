@@ -11,6 +11,16 @@ DEFAULT_VALUE_LIMIT = 1_800  # 60 seconds of recorded actions at 30 Hz.
 PROMPT = "Insert the yellow block into the first slot of the tray."
 
 
+def timeout_end(row, start):
+    """Match the one complete action window containing the final timeout event."""
+    return (
+        start + HORIZON == row["length"]
+        and (row.get("terminal_reason") or row.get("terminal")) == "timeout"
+        and not row["success"]
+        and not row.get("assisted", False)
+    )
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)

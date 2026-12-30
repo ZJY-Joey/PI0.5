@@ -35,6 +35,10 @@ v5_checkpoint_root="${PI05_V5_ROOT:-$weights_root/黄块训练-v5}"
 capture_mount=/media/changan/RTL9210C
 default_record_dir="$capture_mount/pi_recording/training_raw/recap"
 record_dir="${PI05_RECAP_DIR:-}"
+labels="$repo/examples/ur10e_capture/ur_capture/recap_labels.py"
+session_name="${PI05_RECAP_SESSION:-}"
+test_session_id="${PI05_RECAP_SESSION_ID:-}"
+weight_name="${PI05_RECAP_WEIGHT_NAME:-}"
 leader="${PI05_GELLO_PORT:-}"
 split="${PI05_RECAP_SPLIT:-train}"
 check_only=0
@@ -80,11 +84,16 @@ resolve_defaults() {
             exit 2
         fi
     fi
+}
+
+share_environment() {
     shared=(
         "PI05_CHECKPOINT=$checkpoint" "PI05_POLICY_CONFIG=$policy_config"
         "PI05_RTC_VERSION=$rtc_version" "PI05_RTC_DENOISE_STEPS=${PI05_RTC_DENOISE_STEPS:-10}"
         "PI05_SLOT_TMUX_SESSION=$session" "ROBOT_IP=$robot_ip" "PI05_PROMPT=$prompt" "PI05_MAX_STEPS=$max_steps"
         "PI05_RECAP_DIR=$record_dir" "PI05_RECAP_SPLIT=$split" "PI05_GELLO_PORT=$leader"
+        "PI05_RECAP_SESSION=$session_name" "PI05_RECAP_SESSION_ID=$test_session_id"
+        "PI05_RECAP_WEIGHT_NAME=$weight_name"
         "PI05_AUDIT_PYTHON=${PI05_AUDIT_PYTHON:-}"
         "PI05_V4_ROOT=$v4_checkpoint_root" "PI05_V5_ROOT=$v5_checkpoint_root"
         "TELEOP_ROOT=${TELEOP_ROOT:-$HOME/code/teleopration-gello}"
@@ -93,9 +102,16 @@ resolve_defaults() {
     )
 }
 
+remember_recording() {
+    tmux set-option -t "$session" @slot_recap_session_id "$test_session_id"
+    tmux set-option -t "$session" @slot_recap_session_name "$session_name"
+    tmux set-option -t "$session" @slot_recap_weight_name "$weight_name"
+    tmux set-option -t "$session" @slot_recap_checkpoint "$checkpoint"
+}
+
 usage() {
     cat <<EOF
-用法：$script [--check] [--recap [DIR]] [--split train|val] [--gello-port DEVICE] [--name DIRNAME] [--checkpoint DIR] [--config NAME] [--prompt TEXT] [--rtc-version v2|v1] [--max-steps N] [--detach] | --quit
+用法：$script [--check] [--recap [DIR]] [--session NAME] [--weight-name NAME] [--split train|val] [--gello-port DEVICE] [--name DIRNAME] [--checkpoint DIR] [--config NAME] [--prompt TEXT] [--rtc-version v2|v1] [--max-steps N] [--detach] | --quit
 
 黄色方块插槽任务 OpenPI RTC 真机推理四窗格启动器（默认使用黄块训练-v3）：
   checkpoint:  $v3_checkpoint_root/$default_checkpoint_name（可用 --name 快速选择同目录权重）
@@ -107,12 +123,16 @@ usage() {
 --mujoco [--case M4|M8|S6] [--port 8768] [--output DIR] 纯仿真浏览器演练，必须放在首个参数
 --check 只验证权重和配置，不启动 tmux、相机或机器人
 --recap [DIR] 启用录制，默认保存到 $default_record_dir，可用 PI05_RECAP_DIR 覆盖。
+--session NAME 为本次 RECAP 测试命名。新会话自动分配唯一编号，切换权重或回位时保留。
+--weight-name NAME 为当前权重添加显示名。切换权重后恢复自动命名。
+i 标硬摁开始，再按 i 标结束，支持多段，录制和控制继续。已标硬摁的回合复核后记为失败。
 h 请求接管，GELLO 扳机匹配后按回车确认，空格结束，结束后复核标签。
 V4 根目录 $v4_checkpoint_root
 V5 根目录 $v5_checkpoint_root
 
 示例：
   $script --name sim/6000 --check
+  $script --name mix/4000 --recap --session "黄块第一轮" --weight-name "Mix 4k"
   $script --checkpoint /path/to/round2_filtered/500 --check  # 真机 RECAP 推理，正优势由服务端添加
   $script --name ft-mix6k/1500 --recap --split train
   $script --name v5/pi05_ur10e_yellow_v5_joint/round1-joint/1000 --recap
@@ -216,6 +236,8 @@ run_pane() {
             if [[ -n "$record_dir" ]]; then
                 printf 'RECAP 录制目录 %s（%s）\n' "$record_dir" "$split"
                 record_args=(--recap "$record_dir" --split "$split")
+                if [[ -n $session_name ]]; then record_args+=("--session=$session_name"); fi
+                if [[ -n $weight_name ]]; then record_args+=("--weight-name=$weight_name"); fi
                 if [[ -n $leader ]]; then record_args+=(--gello-port "$leader"); fi
             fi
             exec python examples/ur10e_basket/manual_chunk_ur10e.py robot --direct --rtc --init-first \
@@ -256,6 +278,8 @@ if [[ ${1:-} == --switch-checkpoint ]]; then
         exit 2
     fi
     checkpoint="$2"
+    # A manually supplied name belongs only to the previous checkpoint.
+    weight_name=""
     # Re-detect matching config and RTC version from the newly selected checkpoint's metadata.pt.
     policy_config=""
     rtc_version=""
@@ -271,6 +295,13 @@ if [[ ${1:-} == --switch-checkpoint ]]; then
         printf '未在当前 tmux 窗口（%s）找到模型窗格。\n' "$target_window" >&2
         exit 1
     fi
+    if [[ -n $record_dir ]]; then
+        test_session_id="$(tmux show-option -qv -t "$session" @slot_recap_session_id)"
+        session_name="$(tmux show-option -qv -t "$session" @slot_recap_session_name)"
+        [[ -n $test_session_id ]] || { echo '旧会话缺少测试场次编号，请正常退出后重新开始。' >&2; exit 1; }
+        remember_recording
+    fi
+    share_environment
     printf '正在切换权重并重载模型窗格（%s）：\n  checkpoint: %s\n  config:     %s\n  rtc:        %s\n' \
         "$model_pane" "$checkpoint" "$policy_config" "$rtc_version"
     tmux set-option -p -t "$model_pane" @slot_title "OpenPI RTC ${rtc_version^^}"
@@ -337,11 +368,16 @@ while (( $# > 0 )); do
                 shift
             fi
             ;;
-        --split|--gello-port)
+        --split|--gello-port|--session|--weight-name)
             [[ -n ${2:-} && $2 != --* ]] || { usage >&2; exit 2; }
+            if [[ $1 == --session || $1 == --weight-name ]]; then
+                [[ $2 =~ [^[:space:]] && $2 != *[[:cntrl:]]* ]] || { echo '场次和权重名需为非空单行文本。' >&2; exit 2; }
+            fi
             case "$1" in
                 --split) split="$2" ;;
                 --gello-port) leader="$2" ;;
+                --session) session_name="$2" ;;
+                --weight-name) weight_name="$2" ;;
             esac
             override_requested=1
             shift 2
@@ -416,9 +452,16 @@ while (( $# > 0 )); do
     esac
 done
 
+if [[ -z "$record_dir" && ( -n "$session_name" || -n "$weight_name" ) ]]; then
+    echo '请配合 --recap 使用 --session 和 --weight-name。' >&2
+    exit 2
+fi
 resolve_defaults
 if (( check_only )); then
     printf 'checkpoint=%s\nconfig=%s\nrtc=%s\nrecap=%s\nsplit=%s\n' "$checkpoint" "$policy_config" "$rtc_version" "${record_dir:-off}" "$split"
+    if [[ -n $record_dir ]]; then
+        printf 'session=%s\nweight_name=%s\n' "${session_name:-自动生成}" "${weight_name:-$(python3 "$labels" "$checkpoint" "$policy_config")}"
+    fi
     if [[ $policy_config == pi05_ur10e_yellow_real_recap ]]; then
         printf 'default_advantage=positive\nrtc_denoise_steps=%s\n' "${PI05_RTC_DENOISE_STEPS:-10}"
     fi
@@ -443,9 +486,15 @@ if ! tmux has-session -t "=$session" 2>/dev/null; then
         exit 1
     fi
 
+    if [[ -n "$record_dir" ]]; then
+        test_session_id="$(python3 "$labels")"
+        session_name="${session_name:-$test_session_id}"
+    fi
+    share_environment
     camera=$(tmux new-session -d -s "$session" -n slot -c "$repo" -P -F '#{pane_id}')
     tmux set-option -t "$session" @slot_recap_dir "$record_dir"
     tmux set-option -t "$session" @slot_recap_split "$split"
+    if [[ -n $record_dir ]]; then remember_recording; fi
     tmux set-option -w -t "$camera" remain-on-exit on
     tmux set-option -w -t "$camera" pane-border-status top
     tmux set-option -w -t "$camera" pane-border-format '#{@slot_title}'
@@ -467,6 +516,27 @@ else
         echo "已有会话的录制目录或划分不同。请先正常结束旧会话，避免误录。" >&2
         exit 1
     fi
+    if [[ -n $(tmux show-option -qv -t "$session" @slot_recap_dir) ]]; then
+        # Reattaching, including recovery of a dead pane, must never relabel a live session.
+        active_name="$(tmux show-option -qv -t "$session" @slot_recap_session_name)"
+        active_weight="$(tmux show-option -qv -t "$session" @slot_recap_weight_name)"
+        if [[ ( -n $session_name && $session_name != "$active_name" ) || ( -n $weight_name && $weight_name != "$active_weight" ) ]]; then
+            echo "已有录制场次 $active_name，不能修改场次或权重名。请先正常退出旧会话。" >&2
+            exit 1
+        fi
+        session_name="$active_name"
+        weight_name="$active_weight"
+        test_session_id="$(tmux show-option -qv -t "$session" @slot_recap_session_id)"
+        if [[ -n $test_session_id ]]; then
+            record_dir="$(tmux show-option -qv -t "$session" @slot_recap_dir)"
+            split="$(tmux show-option -qv -t "$session" @slot_recap_split)"
+            checkpoint="$(tmux show-option -qv -t "$session" @slot_recap_checkpoint)"
+            policy_config=""
+            resolve_defaults
+            printf '复用场次 %s (%s)，当前权重 %s\n' "$session_name" "$test_session_id" "$checkpoint"
+        fi
+    fi
+    share_environment
     if (( override_requested )); then
         printf '警告：tmux 会话 %s 已存在，将直接复用原会话。若需切换权重，可在回位窗格按空格→s，或先运行 %s --quit 再重新启动。\n' "$session" "$script" >&2
     fi

@@ -179,7 +179,12 @@ class RecoveryTests(unittest.TestCase):
         assert abs(float(rows[0]["target_x_m"]) - 0.3) < 1e-5
         assert (copy / "chunks.jsonl").stat().st_size > 0
         assert (copy / "events.jsonl").stat().st_size > 0
-        assert not read_json(copy / "meta.json")["train_allowed"]
+        restored = read_json(copy / "meta.json")
+        assert not restored["train_allowed"]
+        original = read_json(folder / "meta.json")
+        for key in ("test_session_id", "session_name", "weight_name", "checkpoint_name"):
+            assert restored[key] == original[key]
+            assert restored[key]
         assert not read_json(copy / "outcome.json")["valid_for_comparison"]
         assert not (folder / "outcome.json").exists()
         report = audit.incremental(self.root)

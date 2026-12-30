@@ -1,4 +1,4 @@
-"""Validate a V4 parent or exercise one V5 training batch without starting a policy update."""
+"""Validate a V5 DAgger parent or exercise one training batch without starting a policy update."""
 
 import argparse
 import dataclasses
@@ -15,17 +15,24 @@ from openpi.training.recap import require
 
 
 def check_parent(parent):
-    _, path = policy.parent_stats(parent)
+    _, src = policy.parent_stats(parent)
     with safetensors.safe_open(parent / "model.safetensors", framework="pt") as ckpt:
         keys = set(ckpt.keys())
         modules = [k.removesuffix(".up.weight") for k in keys if k.endswith(".up.weight")]
-        require(len(modules) == 235, "unexpected V4 LoRA adapter count")
+        require(len(modules) == 235, "unexpected V5 DAgger LoRA adapter count")
         for name in modules:
+            require(name + ".down.weight" in keys, f"missing LoRA down projection in {name}")
             up = ckpt.get_slice(name + ".up.weight").get_shape()
             down = ckpt.get_slice(name + ".down.weight").get_shape()
-            require(up[1] == down[0] == 16, f"unexpected LoRA rank in {name}")
-        require(ckpt.get_slice("action_out_proj.weight").get_shape() == [32, 1024], "unexpected expert shape")
-    print(f"V4 header: {len(modules)} LoRA projections, rank 16, stats {path}")
+            require(len(up) == len(down) == 2 and up[1] == down[0] == 16, f"unexpected LoRA rank in {name}")
+        require(
+            "action_out_proj.weight" in keys and ckpt.get_slice("action_out_proj.weight").get_shape() == [32, 1024],
+            "unexpected expert shape",
+        )
+    print(
+        f"V5 DAgger parent step {src['end_step']}: {len(modules)} LoRA projections, rank 16, "
+        f"stats {parent / policy.DAGGER_STATS}"
+    )
 
 
 def check_batch(cfg):

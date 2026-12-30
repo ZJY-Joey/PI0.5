@@ -16,6 +16,17 @@ from openpi.training.recap.real import timeout_end
 LABEL_RULE = "reviewed_segments_v3_motion"
 
 
+def press_intervals(record, count):
+    """Inclusive control-frame intervals. Old episodes carry no interval annotations."""
+    spans = record.get("hard_press_intervals", [])
+    require(isinstance(spans, list), "invalid hard press intervals")
+    for pair in spans:
+        require(isinstance(pair, list) and len(pair) == 2, "invalid hard press interval")
+        lo, hi = pair
+        require(type(lo) is int and type(hi) is int and 0 <= lo <= hi < count, "invalid hard press frames")
+    return spans
+
+
 def review_signals(folder: Path, outcome, times, human):
     """A frame id is a camera counter, never an applied-command index."""
     trial = folder.name
@@ -29,6 +40,9 @@ def review_signals(folder: Path, outcome, times, human):
             if event["event_type"] == "failure_mark":
                 marks.append(int(event["timestamp_ns"]))
             safety.append(event["event_type"])
+    spans = press_intervals(outcome, len(times))
+    if spans:
+        require(not outcome.get("autonomous_success") and not outcome.get("assisted_success"), "hard press scored success")
     frame_id = outcome.get("first_failure_frame")
     if not marks and frame_id is not None:
         with (folder / "frames.csv").open(encoding="utf-8-sig") as f:
@@ -50,6 +64,7 @@ def review_signals(folder: Path, outcome, times, human):
         "events_sha256": sha256(path) if path.is_file() else None,
         "first_failure_code": outcome.get("first_failure_code"),
         "failure_at": cutoff,
+        **({"hard_press_intervals": spans} if spans else {}),
         "protective_stop": stop,
         "takeovers": (np.flatnonzero(human[1:] & ~human[:-1]) + 1).tolist(),
     }
@@ -60,6 +75,7 @@ def verify_review(row, human):
     require(isinstance(meta, dict), "missing review metadata; run prepare again")
     transitions = (np.flatnonzero(human[1:] & ~human[:-1]) + 1).tolist()
     require(meta["takeovers"] == transitions, "takeover indices differ from recorded control")
+    press_intervals(meta, len(human))
     t = meta["failure_at"]
     require(t is None or (type(t) is int and 0 <= t <= len(human)), "invalid failure index")
     require(type(meta["protective_stop"]) is bool, "invalid stop flag")
@@ -70,6 +86,8 @@ def exclusion(row, start, manual, *, manual_drops=None):
     review = row["review"]
     if review["protective_stop"]:
         return "protective_stop"
+    if any(start <= hi and start + HORIZON > lo for lo, hi in review.get("hard_press_intervals", [])):
+        return "hard_press"
     if manual:
         if not row["corrections_approved"]:
             return "not_approved"
