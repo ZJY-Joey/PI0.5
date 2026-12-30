@@ -1,6 +1,8 @@
 # 黄块 V5 · 真机 RECAP 与 MuJoCo 专家纠偏
 
-本轮纯真机 V2 full76 从 [SigLIP 价值训练与策略微调](REAL.md) 进入。下文保留 V5 混训流程。
+同视角 V2 的 220 条示范配置见 [RECAP-5](../../experiments/ur10e_yellow_block/recap5/README.md) 与 [RECAP-6A 硬摁区间屏蔽](../../experiments/ur10e_yellow_block/recap6a/README.md)。现场硬摁开始和结束时各按一次 `i`，详见[录制流程](../ur10e_slot/RECAP.md)。
+
+早期纯真机 V2 full76 从 [SigLIP 价值训练与策略微调](REAL.md) 进入。下文保留 V5 混训流程。
 
 [真机四窗格启动、GELLO 接管与数据标注](../ur10e_slot/RECAP.md)
 
