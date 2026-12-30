@@ -16,6 +16,8 @@ def new_session_id():
 def checkpoint_name(path, config):
     """Derive the name from the serving path, even after an in-session checkpoint switch."""
     path = Path(path)
+    if config == "pi05_ur10e_yellow_cbr_full76_4000":
+        return "cbr/4000"
     if config.startswith("pi05_ur10e_yellow_v3_"):
         return path.name
     name = "/".join(path.parts[-2:])

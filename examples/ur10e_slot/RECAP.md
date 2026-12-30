@@ -1,4 +1,4 @@
-# 黄块 V4 / V5 真机推理与 RECAP 录制
+# 黄块 CBR / V4 / V5 真机推理与 RECAP 录制
 
 本分支把四窗格启动器、推理客户端、ROS 2 后端和标注工具放在一起。真机侧请使用同一份 `devel/recap` 工作树。单独复制 `start_tmux.sh` 会缺少配套接口。本页命令均在该分支根目录执行。
 
@@ -32,6 +32,7 @@ MUJOCO_GL=egl PYOPENGL_PLATFORM=egl OPENBLAS_NUM_THREADS=1 python examples/ur10e
 
 ```bash
 slot=./examples/ur10e_slot/start_tmux.sh
+"$slot" --name cbr/4000 --recap --check
 "$slot" --name mix/4000 --recap --check
 "$slot" --name mix/4000 --recap --session "晚间复测 A" --weight-name "Mix 4k" --check
 "$slot" --name sim/6000 --check
@@ -41,6 +42,7 @@ slot=./examples/ur10e_slot/start_tmux.sh
 
 `--check` 只核对路径、文件存在性、训练配置和归一化结构。不会加载模型、启动 tmux、访问 ROS 或连接机器人。缺少实际权重的示例将返回错误。
 
+- `cbr/4000` 选择旧黄块 full76 的 `best_action_expert.safetensors`。默认从 `~/code/ur10e_pi05_rtc` 导入模型实现，从 `黄块权重v1/ur10e_yellow_block_vlm_lora_rtc_full76_4090d_v1` 读取增量、归一化和配置。可分别用 `PI05_CBR_ROOT`、`PI05_CBR_DIR` 指定这两个目录。基础权重路径来自 `config.json` 的 `base_weights`。模型窗格在进程内合并 LoRA，预热后开放本地 WebSocket。无需启动独立 CBR 服务或控制程序。
 - `PI05_V4_ROOT` 指向含 `sim/`、`mix/`、`ft-sim4k/` 等目录的父目录。默认找 `/media/changan/RTL9210C/pi0.5微调权重/黄块训练-v4/新环境重训`，找不到时尝试本地 Extreme SSD 的同一目录。
 - `PI05_V5_ROOT` 指向 V5 的 checkpoint-base-dir，即各配置名目录的父目录。也可直接传 `--checkpoint "/完整路径/步数目录"`。保留原来 V3 的 `--name ppu06-sim-5000` 等名称。
 - 自动识别 V4 的 sim、mix、ft、ft_mix 和 V5 的 base、sim、recap、joint。保留 `metadata.pt`、`model.safetensors` 和 `assets`，V5 还要有 `sources.json`。V5-RECAP、Joint 在服务端默认使用正优势条件，指令里无需手动追加。V4 的 ft 与 ft_mix 使用各自对应的 sim / mix 归一化。
@@ -52,12 +54,23 @@ slot=./examples/ur10e_slot/start_tmux.sh
 以下命令会启动真机服务。应在现场按既有规程完成检查，先用离线测试和受控联调核实设备、通信、停机和记录，再投入数据采集。软件按键不能替代现场急停。
 
 ```bash
+# 旧黄块 CBR 4000 步，启用 RECAP。只推理时去掉 --recap。
+"$slot" --name cbr/4000 --recap
+
 # 只推理
 "$slot" --name sim/6000
 
 # 或新建一场 RECAP 测试。场次名和权重别名都可省略。
 "$slot" --name mix/4000 --recap --session "晚间复测 A" --weight-name "Mix 4k"
 ```
+
+### CBR 的控制与记录频率
+
+使用 `--name cbr/4000 --recap` 时，默认以 30 Hz 控制和录制，使用原 CBR 的 `AsyncRTCActionQueue`。每次预测 50 步，计划执行 15 步。按 30 Hz 计算，15 步对应 500 ms。首次提前 4 步请求下一块，之后根据最近 16 次推理期间实际执行的步数估算提前量。结果到达后跳过已执行的动作，从下一个控制周期接续，无需固定等满 500 ms。
+
+需要复测 60 Hz 时，在启动新会话时加 `--cbr-hz 60`。该模式在 30 Hz 轨迹的相邻目标间插入位置和旋转中点，夹爪在中点保持上一状态。首段计划执行 12 个控制周期，随后每秒约发起 7 次推理，根据最近 16 次往返延迟提前 9 或 10 个控制周期请求预测，传入 5 帧前缀。每两个控制周期记录一次控制器回读。
+
+两种模式都通过 OpenPI 模型窗格推理，由同一个 ROS 后端下发。自动执行使用伺服增益 250，换块时平滑前两个控制点。人工接管会清空未执行动作，恢复原增益，使用 30 Hz 录制。CBR 的 `--max-steps` 按 30 Hz 计数，默认 1800 帧约 60 秒。每轮 `meta.json` 记录控制频率和模型摘要。在 `chunks.jsonl` 中查看 `backend_latency_ms` 了解推理往返耗时，用相邻 `control_tick` 的差除以控制频率计算实际换块间隔。
 
 ### 标记测试场次和权重
 
@@ -70,16 +83,18 @@ slot=./examples/ur10e_slot/start_tmux.sh
 
 需要自定义时，`--recap DIR` 直接指定录制目录，优先于环境变量 `PI05_RECAP_DIR`。设置该变量也会开启录制。只推理时请取消该变量并省略 `--recap`。
 
-录制开启时使用 RTC v2、默认黄块第一格任务和 900 步预算。可用 `--max-steps` 调整预算，用 `--gello-port` 指定非默认 USB 设备。先确认回位，填入摆位编号，确认后才执行本轮。用相同编号复测同一个摆位。验证摆位要另选，使用 `--split val`，与 train 采用同一个录制根目录。改变录制模式或数据划分时正常退出会话后重启。
+录制开启时使用 RTC v2、默认黄块第一格任务。`cbr/4000` 默认 1800 帧（60 秒），其他权重默认 900 帧（30 秒）。可用 `--max-steps` 调整预算，用 `--gello-port` 指定非默认 USB 设备。先确认回位，填入摆位编号，确认后才执行本轮。用相同编号复测同一个摆位。验证摆位要另选，使用 `--split val`，与 train 采用同一个录制根目录。改变录制模式或数据划分时正常退出会话后重启。
 
 | 按键 | 行为 |
 |---|---|
-| F | 记录首次问题的相机帧和时间，不改变控制权 |
+| H | 录制中按一次，标记首次问题并请求暂停策略。已有标记时保留原帧。后端清空动作和 RTC 预取，确认暂停后才打开主手 |
+| F | 仅标记首次问题并显示帧号，模型继续执行。需要接管时可直接按 H |
 | I | 硬摁开始时轻按一次，结束时再按一次。支持小写 i，可重复标记多段，模型继续执行 |
-| H | 仅限录制中。请求后端暂停策略，清空当前动作块、下一块和 RTC 预取。确认暂停后才打开主手 |
 | Enter | 保持主手静止。夹爪闭合时扣住扳机，打开时松开，按 Enter 确认。夹爪指令和扳机都以 10% 为开关分界，达到即算闭合。接管时保持原指令，扳机切换状态才下发全开或全闭 |
 | 空格 | 结束本轮。可以直接保留自主失败，无需接管。人工接管后也以空格结束 |
-| R / S / Q | 在本轮结束和标注后，分别执行回位确认、切换权重、退出会话。切换支持同目录步数、`sim/6000`、`mix/4000`、`ft-mix6k/1500`、`v5/配置名/实验名/步数` 和完整路径 |
+| R / S / Q | 在本轮结束和标注后，分别执行回位确认、切换权重、退出会话。切换支持同目录步数、`cbr/4000`、`sim/6000`、`mix/4000`、`ft-mix6k/1500`、`v5/配置名/实验名/步数` 和完整路径 |
+
+黄块 RECAP 人工接管时，如果没有现场配置的 `MAX_TCP_X`，新版后端和客户端会在接管前提示人工 X 范围。仅在确认 UR 安全配置和现场工作区允许后按 Enter，此次人工操作不再套用模型的默认 X ≤ −500 mm。UR 位姿和关节检查、显式工作区、最低高度和关节限速仍然生效。旧客户端、旧后端、普通采集和自主推理继续使用原上限。
 
 **现场标硬摁**　轻按两次 I，分别记录起点和终点，按键之间不限制时长。不要长按。接管暂停或结束录制时未闭合的区间会自动收尾。F、H 的首次问题标记独立保留。确认结果后，只要有硬摁区间就按硬摁失败归档，不再重复询问标签。碰沿仍按 y/n 判分。
 
@@ -135,7 +150,7 @@ python -m openpi.training.recap.prepare "$RECORDINGS" "$RECAP_REAL"
 
 ```bash
 export PYTHONPATH="$PWD/examples/ur10e_capture:$PWD/src:$PWD/packages/openpi-client/src:$PWD:${PYTHONPATH:-}"
-python -m unittest -v examples.ur10e_recap.test_capture examples.ur10e_recap.test_excel examples.ur10e_recap.test_backend examples.ur10e_recap.test_pipeline examples.ur10e_recap.test_recovery
+python -m unittest -v examples.ur10e_recap.test_capture examples.ur10e_recap.test_excel examples.ur10e_recap.test_backend examples.ur10e_recap.test_servo_rtc examples.ur10e_recap.test_pipeline examples.ur10e_recap.test_recovery
 ```
 
 尚需在实际工作站验证 GELLO 串口、控制器回读时延、视频编码负载和 30 Hz 连续性。实际控制信号与模型输出存在延迟，优先核对录像、回读和接管标记是否一致。

@@ -22,6 +22,13 @@ MAX_TARGET_STEP="${MAX_TARGET_STEP:-0.03}"
 MAX_TARGET_SPEED="${MAX_TARGET_SPEED:-0.0}"
 MAX_ANGULAR_STEP="${MAX_ANGULAR_STEP:-0.08}"
 MAX_ANGULAR_SPEED="${MAX_ANGULAR_SPEED:-0.0}"
+# A site-configured X boundary takes precedence in every mode. The slot
+# operator can use the controller's envelope only for confirmed RECAP handoffs.
+export PI05_RECAP_CONTROLLER_X=0
+if [[ -n ${PI05_SLOT_TMUX_SESSION:-} && -n ${PI05_RECAP_DIR:-} && -z ${MAX_TCP_X:-} ]]; then
+  export PI05_RECAP_CONTROLLER_X=1
+  echo "黄块 RECAP 人工接管经确认后按 UR 安全配置及任务工作区检查 X，模型仍受固定 X 上限约束。"
+fi
 MAX_TCP_X="${MAX_TCP_X:--0.5}"
 MAX_DOWNWARD_DELTA="${ROBOT_MAX_DOWNWARD_DELTA_M:-0.32}"
 SPEED="${SPEED:-0.02}"
@@ -31,8 +38,9 @@ MAX_ACCELERATION="${MAX_ACCELERATION:-0.5}"
 TRAINING_TELEMETRY_TOPIC="${TRAINING_TELEMETRY_TOPIC:-Training_Telemetry}"
 TRAINING_TELEMETRY_RATE="${TRAINING_TELEMETRY_RATE:-30}"
 
-if [[ $# -ne 0 ]]; then
-  echo "用法：$0" >&2
+# Inference launchers must not interrupt an existing controller session.
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--no-stop" ) ]]; then
+  echo "用法：$0 [--no-stop]" >&2
   echo "机械臂初始化按键已统一移至 scripts/collect.sh。" >&2
   exit 2
 fi
@@ -62,6 +70,10 @@ if [[ ${#initial_joint_values[@]} -ne 6 ]]; then
 fi
 
 echo "UR10e safety: speed=${SPEED}m/s, max_speed=${MAX_SPEED}m/s, acceleration=${ACCELERATION}m/s^2, max_acceleration=${MAX_ACCELERATION}m/s^2, max_position=${MAX_POSITION_DELTA}m, max_angle=${MAX_ANGULAR_DELTA}rad, max_step=${MAX_TARGET_STEP}m, max_target_speed=${MAX_TARGET_SPEED}m/s, max_angular_step=${MAX_ANGULAR_STEP}rad, max_angular_speed=${MAX_ANGULAR_SPEED}rad/s, max_tcp_x=${MAX_TCP_X}m, vision_pro_max_downward_delta=${MAX_DOWNWARD_DELTA}m"
+
+if [[ $# -eq 0 ]]; then
+  "${PYTHON_BIN}" -m ur_capture.stop_dashboard "${ROBOT_IP}"
+fi
 
 "${PYTHON_BIN}" -m teleop_ur10e_rtde.preflight \
   --robot-ip "${ROBOT_IP}" \

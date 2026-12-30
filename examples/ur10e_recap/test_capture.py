@@ -21,6 +21,7 @@ from ur_capture.recap_record import PairFeed
 from ur_capture.recap_record import Trial
 from ur_capture.recap_record import validate_server
 
+from examples.ur10e_basket import manual_chunk_ur10e as rollout
 from examples.ur10e_basket.manual_chunk_ur10e import run_openpi_stage1
 from openpi.training.recap import PROMPT
 from openpi.training.recap import prepare
@@ -321,6 +322,27 @@ esac
         driver.send_gello_delta.assert_called_once()
         assert control.mode == "human"
 
+    def test_manual_x_needs_backend_offer_and_first_confirmed_sample(self):
+        for offer, confirm in ((False, True), (True, False), (True, True)):
+            driver, control = controller()
+            control.offer_controller_x = offer
+            control.hold(None)
+            assert control.emit.call_args.kwargs["offer_controller_x"] == offer
+            control.held_since -= 1
+            first = {
+                "hand_seq": 0, "ticks": [100] * 6 + [2305], "sample_ns": time.monotonic_ns() - 50_000_000,
+                "confirmed": True, "confirm_controller_x": confirm,
+            }
+            control.human(first, 1, np.zeros(6))
+            driver.send_gello_delta.assert_not_called()
+            time.sleep(0.01)
+            assert control.confirm()
+            control.human(
+                {"hand_seq": 1, "ticks": [103] * 6 + [2305], "sample_ns": time.monotonic_ns(),
+                 "confirm_controller_x": not confirm}, 2, np.zeros(6),
+            )
+            assert driver.send_gello_delta.call_args.kwargs["recap_controller_x"] is (offer and confirm)
+
     def test_reject_trigger_and_stale(self):
         for sample, trigger, confirmed in ((0.001, 1652, True), (0.5, 2305, True), (0.001, 2305, False)):
             driver, control = controller()
@@ -372,6 +394,29 @@ esac
         assert result == "manual"
         backend.submit.assert_called_once()
         backend.stop.assert_called_once()
+
+    def test_takeover_key_marks_first_problem(self):
+        for key in (b"h", b"H", b"f", b"F", b" "):
+            keys = rollout._TerminalSpaceStopper()
+            read_fd, write_fd = os.pipe()
+            with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
+                keys._fd = reader.fileno()
+                writer.write(key)
+                assert keys.space_pressed() == (key == b" ")
+                assert keys.flag == (key != b" ")
+                assert keys.takeover == (key.lower() == b"h")
+                assert not keys.confirm
+
+    def test_handoff_keeps_earlier_problem_frame(self):
+        trial = MagicMock(first_failure=None)
+        feed = MagicMock()
+        feed.latest_pair.side_effect = [SimpleNamespace(pair_sequence=42), SimpleNamespace(pair_sequence=65)]
+        with patch("builtins.print") as notify:
+            rollout._mark_first_failure(trial, feed)
+            rollout._mark_first_failure(trial, feed)
+        assert trial.first_failure == 42
+        trial.event.assert_called_once_with("failure_mark", evidence_frame=42)
+        notify.assert_called_once()
 
     def test_handshake(self):
         backend = MagicMock()

@@ -4,6 +4,8 @@
 
 ## 启动
 
+**启动前确认没有其他任务在使用这台 UR。** 新建 `./capture-tmux.sh` 会话或单独运行 `./start_ur10e_backend.sh` 时，后端会向配置的 `ROBOT_IP:29999` 发送一次 `stop`，确认 `Program running: false` 后才执行原有自检。连接失败、状态异常或等待超时会中止启动。重新连接已有 tmux 会话、重开 `collect.sh` 和录制下一条都不会触发停机。推理启动器使用 `--no-stop` 保留原有自检流程。
+
 让 GELLO 先放在桌上，确认它已接入 USB 并上电。四个终端都激活 `fast` 并进入本目录。首次迁移时先退出旧 collect，并在旧 UR 后端终端按 Ctrl+C。
 
 | 顺序 | 命令 | 等待提示 |

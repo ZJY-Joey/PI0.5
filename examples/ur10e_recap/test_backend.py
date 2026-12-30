@@ -19,6 +19,7 @@ import numpy as np
 @dataclass
 class Servo:
     dt: float
+    gain: float = 1000.0
 
 
 class Node:

@@ -114,7 +114,7 @@ class GelloDriver(BaseDriver):
         self.gello_commanded_joints = joints.tolist()
         self.gello_remaining_delta.fill(0)
 
-    def send_gello_delta(self, delta, dt, *, settling=False, workspace=None):
+    def send_gello_delta(self, delta, dt, *, settling=False, workspace=None, recap_controller_x=False):
         """Advance the RTDE setpoint once while bounding its lead over measured joints."""
         current = np.asarray(self._rtde_receive.getActualQ(), dtype=float)
         delta = np.asarray(delta, dtype=float)
@@ -173,7 +173,17 @@ class GelloDriver(BaseDriver):
         floor = self.downward_guard_status()["minimum_allowed_tcp_z_m"]
         if floor is not None and pose[2] < floor:
             raise RuntimeError("GELLO target below configured TCP floor")
-        if not self._is_target_within_safety_limits(pose.tolist()):
+        # Only the confirmed RECAP operator uses the controller's X envelope.
+        # Do not mutate the shared driver limit, even temporarily.
+        if recap_controller_x:
+            if recap_controller_x is not True or self.max_tcp_x_m != -0.5:
+                raise RuntimeError("RECAP cannot override a configured TCP X boundary")
+            if settling or not self.gello_speed_limit_enabled or not self.check_safety_limits:
+                raise RuntimeError("RECAP manual control requires normal speed and safety checks")
+            check_pose = getattr(self._rtde_control, "isPoseWithinSafetyLimits", None)
+            if not callable(check_pose) or not check_pose(pose.tolist()):
+                raise RuntimeError("UR did not approve GELLO TCP pose")
+        elif not self._is_target_within_safety_limits(pose.tolist()):
             raise RuntimeError(self.last_safety_rejection_reason)
         if not self._rtde_control.isJointsWithinSafetyLimits(joints):
             raise RuntimeError("UR rejected GELLO joint target")

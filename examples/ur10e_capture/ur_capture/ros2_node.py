@@ -31,6 +31,7 @@ from ur_capture.gello_capture import trigger_fraction
 from ur_capture.policy_timing import aligned_offset
 from ur_capture.recording_gate import RecordingGate
 from ur_capture.recap_control import RecapControl
+from ur_capture import servo_rtc
 
 
 def _require_ros2():
@@ -137,6 +138,7 @@ def main() -> None:
             self.capture_init_state = "idle"
             self.capture_init_error = ""
             self.policy_session = None
+            self.timed = None
             self.recap = None
             self.policy_block = None
             self.policy_next = None
@@ -320,6 +322,7 @@ def main() -> None:
                 self.recap = RecapControl(
                     driver, lambda kind, **fields: self._reply_policy(self.policy_sequence, kind=kind, **fields),
                     gello_joint_gains, signs, args.stale_after, args.gripper_min_interval,
+                    offer_controller_x=(os.environ.get("PI05_RECAP_CONTROLLER_X") == "1" and args.max_tcp_x == -0.5),
                 )
                 result.message = json.dumps({**json.loads(result.message), "recap": 1})
             return result
@@ -360,6 +363,8 @@ def main() -> None:
                 "rtc_prefix": True,
                 "rtc_scheduled_handoff": True,
                 "rtc_adaptive_handoff": True,
+                "rtc_servo_60hz": True,
+                "cbr_queue": True,
                 "policy_final_block": True,
             })
             return response
@@ -468,7 +473,9 @@ def main() -> None:
                         if self.policy_block is None:
                             raise RuntimeError("no active block for takeover")
                         self.policy_block = self.policy_next = self.policy_prefetch = None
+                        self.timed = None
                         self.recap.hold(self.policy_workspace)
+                        driver.servo = replace(self.policy_original_servo, dt=policy_period)
                     else:
                         if self.policy_max_steps is None or self.policy_executed >= self.policy_max_steps:
                             raise RuntimeError("manual step budget exhausted")
@@ -523,6 +530,22 @@ def main() -> None:
                             self.policy_max_steps = max_steps
                         elif handoff_delay is None or not self.policy_adaptive or max_steps != self.policy_max_steps:
                             raise ValueError("Adaptive handoff must match the active policy session")
+                    control_hz = command.get("control_hz", 30)
+                    native = command.get("cbr_queue", False)
+                    if type(native) is not bool:
+                        raise ValueError("Invalid CBR mode")
+                    if native or control_hz == servo_rtc.CONTROL_HZ:
+                        scheduler = servo_rtc.CbrRTC if native else servo_rtc.ServoRTC
+                        expected_steps = 15 if native else servo_rtc.FIRST_TICKS // 2
+                        expected_lead = (handoff_delay or 4) if native else servo_rtc.PREFIX
+                        if (not adaptive or final or steps != expected_steps or lead != expected_lead
+                                or control_hz != scheduler.hz
+                                or not 0 <= now - anchor <= now - capture < args.stale_after):
+                            raise ValueError("Invalid or stale CBR RTC command")
+                        self._submit_timed(seq, actions, capture, anchor, handoff_delay, workspace, now, scheduler)
+                        return
+                    if control_hz != 30 or self.timed is not None:
+                        raise ValueError("Invalid or changed policy control frequency")
                     is_adaptive_handoff = adaptive and self.policy_block is not None
                     # An adaptive result is aligned by executed ticks and expires with the action horizon.
                     max_age = len(actions) * policy_period if is_adaptive_handoff else args.stale_after
@@ -538,9 +561,83 @@ def main() -> None:
                         self.policy_heartbeat = now
                     else:
                         self.policy_next = plan
-                except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+                except (KeyError, TypeError, ValueError, RuntimeError, TimeoutError, ImportError) as exc:
                     self._reply_policy(seq, kind="error", error=str(exc))
                     self.policy_stop = True
+
+        def _submit_timed(self, seq, actions, capture, anchor, delay, workspace, now, scheduler):
+            if workspace is not None and (
+                np.any(actions[:, :3] < workspace[:, 0]) or np.any(actions[:, :3] > workspace[:, 1])
+            ):
+                raise ValueError("Policy waypoint exceeds the requested workspace")
+            if self.policy_block is None:
+                if seq != 1 or delay is not None:
+                    raise ValueError("Invalid initial CBR plan")
+                start = np.r_[driver.commanded_tcp_pose(), 1 - 2 * self.policy_grip / 255]
+                if scheduler is servo_rtc.CbrRTC:
+                    # Reject a bad start before the original queue applies its velocity clamp.
+                    self._checked_step(actions[0], start[:6], policy_period)
+                    self.timed = scheduler(start, actions, capture, self.policy_max_steps, stale_after=args.stale_after)
+                else:
+                    self.timed = scheduler(start, actions, capture, self.policy_max_steps)
+                self.policy_adaptive = True
+                self.policy_workspace = workspace
+                self.policy_due = self.policy_heartbeat = now
+                driver.servo = replace(
+                    self.policy_original_servo, dt=1 / scheduler.hz, gain=servo_rtc.SERVO_GAIN
+                )
+            else:
+                if not isinstance(self.timed, scheduler) or not np.array_equal(workspace, self.policy_workspace):
+                    raise ValueError("Changed RTC settings during execution")
+                self.timed.accept(seq, actions, capture, anchor, now)
+            self.policy_prefetch = None
+            self.policy_sequence = seq
+            self.policy_block = actions
+
+        def _tick_timed(self, now):
+            plan = self.timed
+            if plan.finished:
+                if self.recap is not None and self.recap.pending is not None:
+                    raise RuntimeError("Final waypoint unconfirmed")
+                self._reply_policy(self.policy_sequence, kind="complete", steps=self.policy_executed)
+                self._end_policy()
+                return
+            chunk = plan.active
+            if now - chunk.capture >= 50 * policy_period:
+                raise RuntimeError("Policy action horizon expired")
+            stamp, actual = self._policy_feedback()
+            if stamp <= self.policy_previous_stamp:
+                raise RuntimeError("Stale UR feedback")
+            self.policy_previous_stamp = stamp
+            capture = time.monotonic()
+            prefix = plan.request(capture)
+            if prefix is not None:
+                grip = driver.read_gripper_actual_position()["open_positive"]
+                self.policy_prefetch = (capture, len(prefix), plan.tick)
+                self._reply_policy(
+                    self.policy_sequence, kind="prefetch", state=[*actual, grip], capture=capture,
+                    previous_actions=prefix.tolist(), inference_delay=len(prefix),
+                )
+            # RECAP records 30 Hz with either servo clock.
+            sample = plan.hz == 30 or plan.tick % 2 == 1
+            action, index = plan.next_target()
+            dispatch, observation = self._dispatch_waypoint(action, actual, 1 / plan.hz, sample)
+            if plan.tick == chunk.start:
+                self._reply_policy(
+                    chunk.seq, kind="started", offset=chunk.offset, control_tick=plan.tick,
+                    lead_ticks=chunk.lead, elapsed_ticks=chunk.elapsed,
+                    servo_gain=driver.servo.gain, blend_ticks=len(servo_rtc.BLEND_WEIGHTS),
+                    delay_overrun_ticks=max(0, chunk.elapsed - chunk.lead),
+                    backend_latency_ms=round(chunk.latency_ms, 2),
+                    capture_to_dispatch_ms=round((dispatch - chunk.capture) * 1000, 2),
+                )
+            if sample:
+                if self.recap is not None:
+                    self.recap.dispatched(observation, dispatch, chunk.seq, index, stamp)
+                self.policy_executed += 1
+            plan.advance()
+            # Anchor to the monotonic clock to avoid accumulating ROS polling overhead.
+            self.policy_due += 1 / plan.hz
 
         def _end_policy(self):
             try:
@@ -549,6 +646,7 @@ def main() -> None:
                     self.recap.emit("closed", count=self.recap.count, dropped=int(self.recap.pending is not None))
             finally:
                 self.recap = None
+                self.timed = None
                 driver.servo = self.policy_original_servo
                 self.policy_session = None
                 self.policy_block = None
@@ -556,6 +654,68 @@ def main() -> None:
                 self.policy_prefetch = None
                 self.policy_final = False
                 self.capture_init_state = "idle"
+
+        @staticmethod
+        def _checked_step(action, command, period):
+            delta = action[:3] - command[:3]
+            rotation = Rotation.from_rotvec(action[3:6]) * Rotation.from_rotvec(command[3:6]).inv()
+            # Use the backend's motion envelope, rejecting rather than clipping absolute targets.
+            xyz_limit = min(args.max_target_step, args.max_position_delta) if args.max_target_step > 0 else args.max_position_delta
+            rot_limit = min(args.max_angular_step, args.max_angular_delta) if args.max_angular_step > 0 else args.max_angular_delta
+            if period < policy_period:
+                xyz_limit = min(xyz_limit * period / policy_period, 0.0075)
+                rot_limit = min(rot_limit * period / policy_period, math.radians(2.25))
+            if args.max_target_speed > 0:
+                xyz_limit = min(xyz_limit, args.max_target_speed * period)
+            if args.max_angular_speed > 0:
+                rot_limit = min(rot_limit, args.max_angular_speed * period)
+            step_err = float(np.linalg.norm(delta))
+            rot_err = float(rotation.magnitude())
+            if step_err > xyz_limit or rot_err > rot_limit:
+                raise RuntimeError(
+                    f"Policy waypoint exceeds the backend's per-step motion envelope "
+                    f"(step={step_err * 1000:.1f} mm > {xyz_limit * 1000:.1f} mm or "
+                    f"rot={rot_err:.3f} rad > {rot_limit:.3f} rad)"
+                )
+            return delta, rotation
+
+        def _dispatch_waypoint(self, action, actual, period, sample):
+            workspace = self.policy_workspace
+            if workspace is not None and (np.any(actual[:3] < workspace[:, 0])
+                                          or np.any(actual[:3] > workspace[:, 1])):
+                raise RuntimeError("Actual TCP is outside the requested workspace")
+            delta, rotation = self._checked_step(action, driver.commanded_tcp_pose(), period)
+            tracking_err = float(np.linalg.norm(action[:3] - actual[:3]))
+            if tracking_err > policy_max_tracking_error_m:
+                raise RuntimeError(
+                    f"UR TCP tracking error exceeds the backend's tracking envelope "
+                    f"({tracking_err * 1000:.1f} mm > {policy_max_tracking_error_m * 1000:.1f} mm; "
+                    f"target={np.round(action[:3], 4).tolist()}, actual={np.round(actual[:3], 4).tolist()})"
+                )
+            observation = None
+            if self.recap is not None:
+                if self.recap.pending is not None:
+                    raise RuntimeError("preceding waypoint unconfirmed")
+                if sample:
+                    observation = self.recap.observe(actual)
+            dispatch = time.monotonic()
+            if dispatch - self.policy_due > period:
+                raise RuntimeError("Policy backend missed a servo deadline")
+            if not driver.send_relative_pose(delta, rotation.as_quat()[[3, 0, 1, 2]]):
+                raise RuntimeError(driver.last_safety_rejection_reason or "UR rejected policy waypoint")
+            target = driver.commanded_tcp_pose()
+            error = Rotation.from_rotvec(action[3:6]) * Rotation.from_rotvec(target[3:6]).inv()
+            if np.linalg.norm(action[:3] - target[:3]) > 1e-6 or error.magnitude() > 1e-6:
+                raise RuntimeError("Backend limited the requested policy waypoint")
+            closure = float(np.clip((1 - action[6]) / 2, 0, 1))
+            device = round(closure * 255)
+            grip_due = abs(device - self.policy_grip) >= 3
+            if isinstance(self.timed, servo_rtc.CbrRTC):
+                grip_due = self.timed.grip_due(closure, dispatch)
+            if grip_due:
+                driver.send_gripper(closure)
+                self.policy_grip = device
+            return dispatch, observation
 
         def tick_policy(self):
             now = time.monotonic()
@@ -587,6 +747,11 @@ def main() -> None:
                 if now - self.policy_heartbeat > args.stale_after:
                     raise RuntimeError("Policy command heartbeat lost")
                 if now < self.policy_due:
+                    return
+                if self.timed is not None:
+                    if now - self.policy_due > 1 / self.timed.hz:
+                        raise RuntimeError(f"Policy backend missed a {self.timed.hz} Hz servo deadline")
+                    self._tick_timed(now)
                     return
                 if now - self.policy_due > policy_period:
                     raise RuntimeError("Policy backend missed a servo deadline")
@@ -629,53 +794,7 @@ def main() -> None:
                         previous_actions=previous.tolist(), inference_delay=delay,
                     )
                 action = self.policy_block[self.policy_index]
-                workspace = self.policy_workspace
-                if workspace is not None and (np.any(actual[:3] < workspace[:, 0])
-                                              or np.any(actual[:3] > workspace[:, 1])):
-                    raise RuntimeError("Actual TCP is outside the requested workspace")
-                command = driver.commanded_tcp_pose()
-                delta = action[:3] - command[:3]
-                rotation = Rotation.from_rotvec(action[3:6]) * Rotation.from_rotvec(command[3:6]).inv()
-                # Use the backend's motion envelope, rejecting rather than clipping absolute targets.
-                xyz_limit = min(args.max_target_step, args.max_position_delta) if args.max_target_step > 0 else args.max_position_delta
-                rot_limit = min(args.max_angular_step, args.max_angular_delta) if args.max_angular_step > 0 else args.max_angular_delta
-                if args.max_target_speed > 0:
-                    xyz_limit = min(xyz_limit, args.max_target_speed * policy_period)
-                if args.max_angular_speed > 0:
-                    rot_limit = min(rot_limit, args.max_angular_speed * policy_period)
-                step_err = float(np.linalg.norm(delta))
-                rot_err = float(rotation.magnitude())
-                if step_err > xyz_limit or rot_err > rot_limit:
-                    raise RuntimeError(
-                        f"Policy waypoint exceeds the backend's per-step motion envelope "
-                        f"(step={step_err * 1000:.1f} mm > {xyz_limit * 1000:.1f} mm or "
-                        f"rot={rot_err:.3f} rad > {rot_limit:.3f} rad)"
-                    )
-                tracking_err = float(np.linalg.norm(action[:3] - actual[:3]))
-                if tracking_err > policy_max_tracking_error_m:
-                    raise RuntimeError(
-                        f"UR TCP tracking error exceeds the backend's tracking envelope "
-                        f"({tracking_err * 1000:.1f} mm > {policy_max_tracking_error_m * 1000:.1f} mm; "
-                        f"target={np.round(action[:3], 4).tolist()}, actual={np.round(actual[:3], 4).tolist()})"
-                    )
-                if self.recap is not None:
-                    if self.recap.pending is not None:
-                        raise RuntimeError("preceding waypoint unconfirmed")
-                    observation = self.recap.observe(actual)
-                dispatch = time.monotonic()
-                if dispatch - self.policy_due > policy_period:
-                    raise RuntimeError("Policy backend missed a servo deadline")
-                if not driver.send_relative_pose(delta, rotation.as_quat()[[3, 0, 1, 2]]):
-                    raise RuntimeError(driver.last_safety_rejection_reason or "UR rejected policy waypoint")
-                target = driver.commanded_tcp_pose()
-                error = Rotation.from_rotvec(action[3:6]) * Rotation.from_rotvec(target[3:6]).inv()
-                if np.linalg.norm(action[:3] - target[:3]) > 1e-6 or error.magnitude() > 1e-6:
-                    raise RuntimeError("Backend limited the requested policy waypoint")
-                closure = float(np.clip((1 - action[6]) / 2, 0, 1))
-                device = round(closure * 255)
-                if abs(device - self.policy_grip) >= 3:
-                    driver.send_gripper(closure)
-                    self.policy_grip = device
+                dispatch, observation = self._dispatch_waypoint(action, actual, policy_period, True)
                 if self.policy_start_event is not None:
                     self._reply_policy(
                         self.policy_sequence, kind="started", offset=self.policy_offset, steps=self.policy_target_steps,
@@ -910,6 +1029,10 @@ def main() -> None:
         else:
             node.get_logger().info(f"UR10e RTDE backend subscribed to {args.topic}")
         if args.capture_init_service:
+            node.get_logger().info(
+                f"CBR 30 Hz / 15 steps or {servo_rtc.CONTROL_HZ} Hz: gain={servo_rtc.SERVO_GAIN:g}, "
+                f"blend_ticks={len(servo_rtc.BLEND_WEIGHTS)}"
+            )
             node.get_logger().info(f"Capture initialization service ready: {args.capture_init_service}")
 
         if not driver.gello_speed_limit_enabled:
@@ -959,7 +1082,10 @@ def main() -> None:
                         node.get_logger().warn(f"Action application feedback unavailable: {exc}")
                         last_telemetry_warning_time = time.monotonic()
 
-            rclpy.spin_once(node, timeout_sec=0.002 if node.policy_session is not None else args.dt)
+            timeout = 0.002 if node.policy_session is not None else args.dt
+            if node.timed is not None:
+                timeout = max(0.0, min(timeout, node.policy_due - time.monotonic()))
+            rclpy.spin_once(node, timeout_sec=timeout)
             if node.policy_session is not None:
                 node.tick_policy()
                 continue

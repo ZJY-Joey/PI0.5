@@ -92,6 +92,15 @@ def validate_server(server):
         or server.get("rtc_mode") != os.environ["PI05_RTC_VERSION"]
     ):
         raise RuntimeError("当前模型服务与选择的权重或 RTC 不一致，请检查模型窗格")
+    expected = os.environ.get("PI05_SLOT_CONTROL_HZ")
+    if expected and server["training_config"] != "pi05_ur10e_yellow_cbr_full76_4000":
+        if server.get("policy_control_hz", 30) != int(expected):
+            raise RuntimeError("OpenPI 控制频率与选择的频率不一致")
+        if expected == "60" and (
+            server.get("native_action_hz") != 30 or server.get("prefix_frames") != 5
+            or server.get("lead_ticks") != [9, 10] or server.get("execution_horizon") != 6
+        ):
+            raise RuntimeError("OpenPI 60 Hz 前缀或控制周期配置不一致")
 
 
 class PairFeed:
@@ -244,6 +253,23 @@ class Trial:
             "start_ns": self.clock(),
             **{k: server[k] for k in ("model_sha256", "norm_stats_sha256", "training_config")},
         }
+        if server.get("rtc_queue") == "AsyncRTCActionQueue":
+            self.meta.update(
+                policy_control_hz=30, recording_hz=30, rtc_queue=server["rtc_queue"],
+                execution_horizon=server["execution_horizon"], checkpoint_file=server["checkpoint_file"],
+                base_weights_sha256=server["base_weights_sha256"],
+            )
+        elif server.get("policy_control_hz") == 60:
+            self.meta.update(
+                policy_control_hz=60, recording_hz=30, inference_hz=server["inference_hz"],
+                first_control_ticks=server["first_control_ticks"], checkpoint_file=server["checkpoint_file"],
+            )
+            for key in ("base_weights_sha256", "native_action_hz", "lead_ticks", "prefix_frames"):
+                if key in server:
+                    self.meta[key] = server[key]
+        for key in ("gripper_feedback_adapter", "measured_hold_pos"):
+            if key in server:
+                self.meta[key] = server[key]
         if origin == "real":
             self.meta.update(asdict(recording or RecordingSession.start(server)))
         write_json(self.folder / "meta.json", self.meta)
@@ -393,6 +419,12 @@ class Trial:
                 c = self.chunks[ci]
                 if c["chunk_id"] == ack["seq"] and c["status"] == "submitted":
                     c.update(status=kind, actual_delay_frames=ack.get("offset"))
+                    if "control_tick" in ack:
+                        fields = (
+                            "control_tick", "lead_ticks", "elapsed_ticks", "delay_overrun_ticks",
+                            "backend_latency_ms", "servo_gain", "blend_ticks",
+                        )
+                        c.update({k: ack[k] for k in fields if k in ack})
                     if self.journal:
                         self.journal.put("chunk", [ci, c.copy()])
                     break

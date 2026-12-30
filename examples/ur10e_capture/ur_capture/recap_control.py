@@ -14,8 +14,10 @@ from ur_capture.gello_capture import trigger_closure
 class RecapControl:
     """Keep controller readback separate from requested waypoints. Never restore an old plan."""
 
-    def __init__(self, driver, emit, gains, signs, stale_after, grip_interval):
+    def __init__(self, driver, emit, gains, signs, stale_after, grip_interval, *, offer_controller_x=False):
         self.driver = driver
+        self.offer_controller_x = offer_controller_x
+        self.controller_x = False
         self.emit = emit
         self.gains = gains
         self.signs = signs
@@ -97,6 +99,7 @@ class RecapControl:
             grip=grip,
             dropped=self.dropped,
             trigger_threshold=TRIGGER_CLOSE_THRESHOLD,
+            offer_controller_x=self.offer_controller_x,
         )
 
     def human(self, message, stamp, pose):
@@ -127,6 +130,8 @@ class RecapControl:
             if message.get("confirmed") is not True or closed != self.grip_closed or np.any(delta):
                 raise RuntimeError("confirm takeover with matched trigger")
             self.driver.rebase_gello()
+            # An older client never displays the notice and keeps the original boundary.
+            self.controller_x = self.offer_controller_x and message.get("confirm_controller_x") is True
             self.last_grip_time = now
             self.mode = "human"
             self.emit("manual_ready")
@@ -135,7 +140,9 @@ class RecapControl:
         if sent - sampled >= self.stale:
             raise RuntimeError("expired manual sample")
         if seq and np.any(delta):
-            self.driver.send_gello_delta(delta, sampled - self.last_hand_time, workspace=self.workspace)
+            self.driver.send_gello_delta(
+                delta, sampled - self.last_hand_time, workspace=self.workspace, recap_controller_x=self.controller_x
+            )
         if seq and closed != self.grip_closed and now - self.last_grip_time >= self.grip_interval:
             self.driver.send_gripper(float(closed), gello=True)
             self.grip_closed = closed

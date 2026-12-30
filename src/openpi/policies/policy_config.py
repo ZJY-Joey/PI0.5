@@ -8,6 +8,7 @@ import jax.numpy as jnp
 
 import openpi.models.model as _model
 import openpi.policies.policy as _policy
+from openpi.policies import recap5
 import openpi.shared.download as download
 from openpi.training import checkpoints as _checkpoints
 from openpi.training import config as _config
@@ -28,6 +29,7 @@ def create_trained_policy(
     rtc_mode: _policy.RtcMode | None = None,
     rtc_denoise_steps: int | None = None,
     rtc_prefix_attention_schedule: _policy.RtcPrefixAttentionSchedule = "exp",
+    cfg_scale: float | None = None,
 ) -> _policy.Policy:
     """Create a policy from a trained checkpoint.
 
@@ -53,6 +55,9 @@ def create_trained_policy(
     """
     repack_transforms = repack_transforms or transforms.Group()
     checkpoint_dir = download.maybe_download(str(checkpoint_dir))
+    scale = recap5.resolve_scale(checkpoint_dir, train_config.name, rtc_mode, cfg_scale)
+    if scale is not None and norm_stats is not None:
+        raise ValueError("RECAP-5 needs its bundled normalization")
 
     if (
         train_config.name == real_recap.CONFIG
@@ -95,6 +100,8 @@ def create_trained_policy(
     logging.info("Loading model...")
     if is_pytorch:
         model = train_config.model.load_pytorch(train_config, weight_path)
+        if scale is not None:
+            recap5.verify_loaded(model, checkpoint_dir)
         if train_config.pytorch_vlm_lora is None:
             model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
     else:
@@ -116,7 +123,7 @@ def create_trained_policy(
         except ImportError:
             pytorch_device = "cpu"
 
-    return _policy.Policy(
+    policy = _policy.Policy(
         model,
         transforms=[
             *repack_transforms.inputs,
@@ -139,3 +146,4 @@ def create_trained_policy(
         rtc_prefix_attention_schedule=rtc_prefix_attention_schedule,
         pytorch_device=pytorch_device if is_pytorch else None,
     )
+    return recap5.guided_policy(policy, scale)

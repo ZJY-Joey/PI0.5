@@ -28,6 +28,13 @@ def takeover(backend, keys, stopping, port, verify_offset):
             raise RuntimeError("未收到后端暂停确认，拒绝人工输入")
     else:
         return
+    controller_x = reply.get("offer_controller_x") is True
+    if controller_x:
+        print(
+            "人工接管将不再使用固定 X ≤ -500 mm 限制。请确认 UR 安全平面及现场工作区允许本次移动。"
+            "未确认请按空格结束。",
+            flush=True,
+        )
     closed = is_gripper_closed(reply["grip"] / 255)
     instruction = "夹爪闭合，请扣住扳机" if closed else "夹爪打开，请松开扳机"
     print(f"模型已暂停。{instruction}。保持 GELLO 静止，按 Enter 接管，空格结束。", flush=True)
@@ -56,5 +63,8 @@ def takeover(backend, keys, stopping, port, verify_offset):
                     print(f"{instruction}后再按 Enter。", flush=True)
                     continue
             verify_offset()
-            backend.send_control("manual", hand_seq=seq, ticks=ticks, sample_ns=stamp, confirmed=seq == 0)
+            backend.send_control(
+                "manual", hand_seq=seq, ticks=ticks, sample_ns=stamp,
+                confirmed=seq == 0, confirm_controller_x=controller_x and seq == 0,
+            )
             seq += 1
