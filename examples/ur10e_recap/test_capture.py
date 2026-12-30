@@ -21,6 +21,7 @@ from ur_capture.recap_record import PairFeed
 from ur_capture.recap_record import Trial
 from ur_capture.recap_record import validate_server
 
+from examples.ur10e_basket import manual_chunk_ur10e as rollout
 from examples.ur10e_basket.manual_chunk_ur10e import run_openpi_stage1
 from openpi.training.recap import PROMPT
 from openpi.training.recap import prepare
@@ -176,6 +177,13 @@ class Capture(unittest.TestCase):
             assert check()["recap"] == "off"
             assert check("--recap")["recap"] == str(data_root / "training_raw/recap")
             assert check("--recap", "--split", "val")["split"] == "val"
+            assert check("--recap")["weight_name"] == "v4/mix/4000"
+            tags = check("--recap", "--session", "复测 A", "--weight-name", "基线 4k")
+            assert tags["session"] == "复测 A"
+            assert tags["weight_name"] == "基线 4k"
+            assert tags["checkpoint"] == str(root / "mix/4000")
+            for bad in [("--session", "A"), ("--recap", "--session", "  "), ("--recap", "--weight-name", "a\nb")]:
+                assert subprocess.run([*cmd, *bad], env=env, check=False, capture_output=True).returncode
             env["PI05_RECAP_DIR"] = str(root / "env records")
             assert check("--recap")["recap"] == env["PI05_RECAP_DIR"]
             assert check("--recap", str(root / "custom records"))["recap"] == str(root / "custom records")
@@ -189,6 +197,62 @@ class Capture(unittest.TestCase):
             with patch("ur_capture.recap_record.CAPTURE_MOUNT", mount), self.assertRaisesRegex(RuntimeError, "未挂载"):
                 Trial(root, "case", "train", {"model_sha256": "a" * 64}, PROMPT, np.zeros(6), np.array, 20, 900)
             assert not mount.exists()
+
+    def test_recap_session_lifecycle(self):
+        # Store the pane arguments instead of starting a camera, controller or policy process.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for group in ("mix", "sim"):
+                build_parent(root / group / "4000", "v4_" + group)
+            stub = root / "tmux"
+            stub.write_text(
+                """#!/usr/bin/env bash
+set -eu
+case "$1" in
+    has-session) test -e "$STUB/live" ;;
+    new-session) touch "$STUB/live"; echo '%1' ;;
+    split-window) echo '%2' ;;
+    set-option) if [[ "$4" == @slot_recap_* ]]; then printf %s "$5" > "$STUB/$4"; fi ;;
+    show-option) cat "$STUB/$5" ;;
+    display-message) echo 'capture:0' ;;
+    list-panes) echo '%2|OpenPI RTC V2' ;;
+    respawn-pane) printf '%s\\n' "$@" > "$STUB/pane" ;;
+    select-pane) ;;
+    *) exit 2 ;;
+esac
+"""
+            )
+            stub.chmod(0o755)
+            (root / "ss").symlink_to("/bin/true")
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("PI05_", "TMUX"))}
+            env.update(STUB=tmp, PATH=f"{tmp}:{env['PATH']}", PI05_V4_ROOT=tmp)
+            cmd = ["bash", "examples/ur10e_slot/start_tmux.sh"]
+            start = [*cmd, "--name", "mix/4000", "--recap", str(root / "logs"), "--detach"]
+
+            def pane():
+                return dict(s.split("=", 1) for s in (root / "pane").read_text().splitlines() if s.startswith("PI05_"))
+
+            subprocess.run([*start, "--session", "组 A", "--weight-name", "测试基线"], env=env, check=True)
+            first = pane()
+            uid = first["PI05_RECAP_SESSION_ID"]
+            assert uid
+            assert first["PI05_RECAP_WEIGHT_NAME"] == "测试基线"
+            subprocess.run(start, env=env, check=True)
+            assert (root / "@slot_recap_session_id").read_text() == uid
+            assert subprocess.run([*start, "--session", "组 B"], env=env, check=False).returncode
+            subprocess.run(
+                [*cmd, "--switch-checkpoint", str(root / "sim/4000")],
+                env={**env, **first, "TMUX_PANE": "%3"},
+                check=True,
+            )
+            switched = pane()
+            assert switched["PI05_RECAP_SESSION_ID"] == uid
+            assert switched["PI05_RECAP_SESSION"] == "组 A"
+            assert switched["PI05_RECAP_WEIGHT_NAME"] == ""
+            assert switched["PI05_CHECKPOINT"] == str(root / "sim/4000")
+            (root / "live").unlink()
+            subprocess.run([*start, "--session", "组 A"], env=env, check=True)
+            assert pane()["PI05_RECAP_SESSION_ID"] != uid
 
     def test_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -224,6 +288,9 @@ class Capture(unittest.TestCase):
                 assert z["human"].sum() == 55
                 rows = json.loads((root / "cache/manifest.json").read_text())
                 row = next(r for r in rows if r["name"] == train.id)
+                assert row["test_session_id"] == train.meta["test_session_id"]
+                assert row["weight_name"] == train.meta["weight_name"]
+                assert row["model_sha256"] == meta["model_sha256"]
                 windows = value.advantages(row, z["human"], np.zeros(110), 900)
                 assert len(windows) == 12
                 assert sum(a is None for i, a in windows) == 6
@@ -254,6 +321,27 @@ class Capture(unittest.TestCase):
         )
         driver.send_gello_delta.assert_called_once()
         assert control.mode == "human"
+
+    def test_manual_x_needs_backend_offer_and_first_confirmed_sample(self):
+        for offer, confirm in ((False, True), (True, False), (True, True)):
+            driver, control = controller()
+            control.offer_controller_x = offer
+            control.hold(None)
+            assert control.emit.call_args.kwargs["offer_controller_x"] == offer
+            control.held_since -= 1
+            first = {
+                "hand_seq": 0, "ticks": [100] * 6 + [2305], "sample_ns": time.monotonic_ns() - 50_000_000,
+                "confirmed": True, "confirm_controller_x": confirm,
+            }
+            control.human(first, 1, np.zeros(6))
+            driver.send_gello_delta.assert_not_called()
+            time.sleep(0.01)
+            assert control.confirm()
+            control.human(
+                {"hand_seq": 1, "ticks": [103] * 6 + [2305], "sample_ns": time.monotonic_ns(),
+                 "confirm_controller_x": not confirm}, 2, np.zeros(6),
+            )
+            assert driver.send_gello_delta.call_args.kwargs["recap_controller_x"] is (offer and confirm)
 
     def test_reject_trigger_and_stale(self):
         for sample, trigger, confirmed in ((0.001, 1652, True), (0.5, 2305, True), (0.001, 2305, False)):
@@ -306,6 +394,29 @@ class Capture(unittest.TestCase):
         assert result == "manual"
         backend.submit.assert_called_once()
         backend.stop.assert_called_once()
+
+    def test_takeover_key_marks_first_problem(self):
+        for key in (b"h", b"H", b"f", b"F", b" "):
+            keys = rollout._TerminalSpaceStopper()
+            read_fd, write_fd = os.pipe()
+            with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
+                keys._fd = reader.fileno()
+                writer.write(key)
+                assert keys.space_pressed() == (key == b" ")
+                assert keys.flag == (key != b" ")
+                assert keys.takeover == (key.lower() == b"h")
+                assert not keys.confirm
+
+    def test_handoff_keeps_earlier_problem_frame(self):
+        trial = MagicMock(first_failure=None)
+        feed = MagicMock()
+        feed.latest_pair.side_effect = [SimpleNamespace(pair_sequence=42), SimpleNamespace(pair_sequence=65)]
+        with patch("builtins.print") as notify:
+            rollout._mark_first_failure(trial, feed)
+            rollout._mark_first_failure(trial, feed)
+        assert trial.first_failure == 42
+        trial.event.assert_called_once_with("failure_mark", evidence_frame=42)
+        notify.assert_called_once()
 
     def test_handshake(self):
         backend = MagicMock()

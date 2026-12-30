@@ -1,7 +1,9 @@
 """Camera and acknowledged controller traces. No robot imports, commands or speculative labels."""
 
 import argparse
+from bisect import bisect_right
 import csv
+from dataclasses import asdict
 from datetime import datetime
 from datetime import timezone  # Python 3.10 / ROS Humble
 import fcntl
@@ -23,8 +25,10 @@ import numpy as np
 if __package__:
     from . import recap_excel
     from . import recap_storage as storage
+    from .recap_labels import RecordingSession
 else:  # Standalone offline review via python recap_record.py <pending trial>.
     import recap_excel
+    from recap_labels import RecordingSession
     import recap_storage as storage
 
 CAPTURE_MOUNT = Path("/media/changan/RTL9210C")
@@ -32,6 +36,20 @@ TEMPLATE = Path(__file__).resolve().parents[2] / "ur10e_recap/record_template.js
 
 
 write_json = storage.write_json
+
+REVIEW_LABELS = ("空抓", "干净", "碰沿", "硬摁", "掉落", "倾倒", "超时", "其他")
+REVIEW_MENU = " / ".join(f"{i} {label}" for i, label in enumerate(REVIEW_LABELS, 1))
+
+
+def review_label(text):
+    """Normalize existing field spellings and numbered choices. Keep other operator text intact."""
+    label = (text or "").strip()
+    for i, value in enumerate(REVIEW_LABELS, 1):
+        if label == str(i):
+            return value
+    if label in {"硬按", "硬摁进去", "硬按进去", "硬是按进去的", "硬是摁进去的", "硬按进去的", "硬摁进去的"}:
+        return "硬摁"
+    return label
 
 
 def schedule_audit(root):
@@ -192,6 +210,7 @@ class Trial:
         clock=time.monotonic_ns,
         origin="real",
         auto_audit=False,
+        recording=None,
     ):
         if not case.strip() or split not in ("train", "val") or len(server.get("model_sha256", "")) != 64:
             raise ValueError("需要摆位编号、数据划分和模型摘要")
@@ -225,6 +244,20 @@ class Trial:
             "start_ns": self.clock(),
             **{k: server[k] for k in ("model_sha256", "norm_stats_sha256", "training_config")},
         }
+        if server.get("rtc_queue") == "AsyncRTCActionQueue":
+            self.meta.update(
+                policy_control_hz=30, recording_hz=30, rtc_queue=server["rtc_queue"],
+                execution_horizon=server["execution_horizon"], checkpoint_file=server["checkpoint_file"],
+                base_weights_sha256=server["base_weights_sha256"],
+            )
+        elif server.get("policy_control_hz") == 60:
+            self.meta.update(
+                policy_control_hz=60, recording_hz=30, inference_hz=server["inference_hz"],
+                first_control_ticks=server["first_control_ticks"], checkpoint_file=server["checkpoint_file"],
+                base_weights_sha256=server["base_weights_sha256"],
+            )
+        if origin == "real":
+            self.meta.update(asdict(recording or RecordingSession.start(server)))
         write_json(self.folder / "meta.json", self.meta)
         self.transform = transform
         self.traces = []
@@ -236,6 +269,7 @@ class Trial:
         self.live_frame = None
         self.held = False
         self.first_failure = None
+        self.hard_press_open = False
         self.end_ns = None
         self.video_started = False
         self.journal = None
@@ -269,6 +303,61 @@ class Trial:
 
         if self.journal:
             self.journal.put("event", self.events[-1])
+
+    def toggle_hard_press(self):
+        """Only record an edge. Control acknowledgements can arrive later than the key."""
+        if self.hard_press_open:
+            self._end_hard_press("key")
+            return
+        if self.held and not any(e["event_type"] == "correction_start" for e in self.events):
+            print("接管暂停中，恢复控制后再按 I 标记硬摁。", flush=True)
+            return
+        self.event("hard_press_start", source="human" if self.held else "model")
+        self.hard_press_open = True
+        print(f"\n硬摁开始 · 相机帧 {self.live_frame} · 再按 I 结束这段", flush=True)
+
+    def _end_hard_press(self, reason):
+        if self.hard_press_open:
+            self.event("hard_press_end", end_reason=reason)
+            self.hard_press_open = False
+            how = "结束" if reason == "key" else "自动收尾"
+            print(f"\n硬摁{how} · 相机帧 {self.live_frame}", flush=True)
+
+    def _press_intervals(self):
+        """Resolve recorded key times against confirmed applied.csv rows, also on journal recovery."""
+        times = [r["timestamp_ns"] for r in self.traces]
+        first_human = next((i for i, row in enumerate(self.traces) if row["source"] == "human"), len(times))
+        spans = []
+        begin = None
+        automatic = False
+        for item in self.events:
+            kind = item["event_type"]
+            if kind not in ("hard_press_start", "hard_press_end"):
+                continue
+            frame = bisect_right(times, item["timestamp_ns"]) - 1
+            # In the simulator the clock already points to the next tick while paused.
+            if self.meta.get("data_origin") == "mujoco" and item.get("evidence_frame") is not None:
+                frame = min(len(times) - 1, item["evidence_frame"])
+            # The first manual command can share a timestamp with the hold acknowledgement.
+            if item.get("end_reason") == "takeover":
+                frame = first_human - 1
+            elif item.get("end_reason") == "trial_end":
+                frame = len(times) - 1
+            elif kind == "hard_press_start" and item.get("source") == "human":
+                frame = max(first_human, frame)
+            item["control_frame"] = frame if 0 <= frame < len(times) else None
+            if kind == "hard_press_start":
+                begin = max(0, frame)
+            elif begin is not None:
+                if frame >= begin:
+                    spans.append([begin, frame])
+                    automatic |= item.get("end_reason") != "key"
+                begin = None
+        if begin is not None and begin < len(times):
+            # A torn journal can lack its final edge. Recovery remains diagnostic only.
+            spans.append([begin, len(times) - 1])
+            automatic = True
+        return spans, automatic
 
     def log_chunk(self, chunk):
         if self.journal:
@@ -316,12 +405,19 @@ class Trial:
                 c = self.chunks[ci]
                 if c["chunk_id"] == ack["seq"] and c["status"] == "submitted":
                     c.update(status=kind, actual_delay_frames=ack.get("offset"))
+                    if "control_tick" in ack:
+                        fields = (
+                            "control_tick", "lead_ticks", "elapsed_ticks", "delay_overrun_ticks",
+                            "backend_latency_ms", "servo_gain", "blend_ticks",
+                        )
+                        c.update({k: ack[k] for k in fields if k in ack})
                     if self.journal:
                         self.journal.put("chunk", [ci, c.copy()])
                     break
             else:
                 self.fault = "unmatched controller plan"
         elif kind == "held":
+            self._end_hard_press("takeover")
             self.held = True
             self.event(
                 "policy_stopped", old_source="model", new_source="hold", queue_action="flush", dropped=ack["dropped"]
@@ -338,6 +434,7 @@ class Trial:
             error = error or "incomplete controller trace"
         if self.traces and self.traces[-1]["source"] == "human":
             self.event("correction_end", old_source="human", new_source="stop")
+        self._end_hard_press("trial_end")
         self.event("end", reason=reason)
         try:
             if self.journal:
@@ -363,6 +460,7 @@ class Trial:
         self.refresh_report()
 
     def write_tables(self, reason, error):
+        spans, automatic = self._press_intervals()
         for name, rows in (("applied.csv", []), ("telemetry.csv", [])):
             for i, r in enumerate(self.traces):
                 t = r["timestamp_ns"]
@@ -424,6 +522,8 @@ class Trial:
             "control_error": error,
             "valid_for_comparison": False,
             "first_failure_frame": self.first_failure,
+            "hard_press_intervals": spans,
+            "hard_press_auto_closed": automatic,
         }
         write_json(self.folder / "outcome.json", self.outcome)
 
@@ -443,11 +543,18 @@ class Trial:
         assisted = result["interventions"] > 0
         if result["control_error"] or type(success) is not bool or (approve and not assisted):
             raise ValueError("invalid review")
+        label = "硬摁" if result.get("hard_press_intervals") else review_label(failure)
+        # Keep the operator's observation even when a forced insertion ended inside the slot.
+        reported_success = success
+        if label == "硬摁":
+            success = False
         result.update(
+            reported_success=reported_success,
+            review_label=label or None,
             autonomous_success=success and not assisted,
             assisted_success=success and assisted,
             corrections_approved=bool(assisted and approve),
-            first_failure_code=failure or None,
+            first_failure_code=None if label == "干净" else label or None,
             valid_for_comparison=True,
             reviewer=reviewer or self.meta["operator_id"],
         )
@@ -470,10 +577,18 @@ class Trial:
         if self.outcome["control_error"]:
             print("本轮只用于诊断", self.outcome["control_error"])
             return
+        spans = self.outcome.get("hard_press_intervals", [])
+        if spans:
+            suffix = "（含自动收尾）" if self.outcome.get("hard_press_auto_closed") else ""
+            print(f"硬摁区间{suffix} {spans}，控制帧从 0 起，含首尾。确认后本轮记为硬摁失败。")
         outcome = input("本轮最终结果 [y 成功 / n 失败 / 其他 待复核] ").strip().lower()
         if outcome not in ("y", "n"):
             return
-        failure = input("首次问题 [空抓/掉落/碰沿/倾倒/其他，正常留空] ").strip()
+        if spans:
+            failure = "硬摁"
+        else:
+            print("硬摁一律记失败，碰沿按刚才的 y/n 判分。可输入编号、标签或自定义文字，回车跳过标签。")
+            failure = input(f"回合标签 [{REVIEW_MENU}] ").strip()
         approve = False
         if self.outcome["interventions"] and self.outcome["human_steps"] < 50:
             print("本次人工段不足 50 帧，保留原始记录，不生成纠偏训练窗口。")
@@ -481,7 +596,14 @@ class Trial:
             print("人工段若有明显犹豫、反复试探或对不准，直接回车。会保留回合结果，不用这段动作训练。")
             approve = input("已复核整段人工纠偏，可作正例？[y/N] ").strip().lower() == "y"
         self.review(outcome == "y", approve=approve, failure=failure)
-        print("已归档", self.folder)
+        label = self.outcome["review_label"] or "未标注"
+        if self.outcome["autonomous_success"]:
+            verdict = "自主成功"
+        elif self.outcome["assisted_success"]:
+            verdict = "辅助成功"
+        else:
+            verdict = "失败"
+        print(f"已归档　{label} · {verdict}　{self.folder}")
 
     @classmethod
     def pending(cls, path):

@@ -62,6 +62,9 @@ class Args:
     # Overlap decay profile for V1 inference-time guided RTC ("exp" or "linear").
     rtc_prefix_attention_schedule: _policy.RtcPrefixAttentionSchedule = "exp"
 
+    # Optional override for positive-conditioned RECAP-5.
+    cfg_scale: float | None = None
+
     # Specifies how to load the policy. If not provided, the default policy for the environment will be used.
     policy: Checkpoint | Default = dataclasses.field(default_factory=Default)
 
@@ -125,8 +128,11 @@ def create_policy(args: Args) -> _policy.Policy:
                 rtc_mode=rtc_mode,
                 rtc_denoise_steps=rtc_denoise_steps,
                 rtc_prefix_attention_schedule=args.rtc_prefix_attention_schedule,
+                cfg_scale=args.cfg_scale,
             )
         case Default():
+            if args.cfg_scale is not None:
+                raise ValueError("--cfg-scale requires a RECAP-5 checkpoint")
             if args.rtc:
                 raise ValueError("--rtc requires an explicit PyTorch pi0.5 checkpoint")
             return create_default_policy(args.env, default_prompt=args.default_prompt)

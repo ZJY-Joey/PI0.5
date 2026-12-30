@@ -248,6 +248,8 @@ class Exercise:
         elif cmd == "pause" and mode in ("auto", "paused"):
             self.mode = "paused" if mode == "auto" else "auto"
             self.phase = "已暂停" if self.mode == "paused" else "模型动作回放"
+        elif cmd == "press" and mode in ("auto", "paused", "manual", "moving") and self.tick:
+            self.log.toggle_hard_press()
         elif cmd == "flag" and mode in ("auto", "paused", "held", "manual", "moving"):
             if self.log.first_failure is None:
                 self.log.first_failure = max(0, self.tick - 1)
@@ -314,6 +316,7 @@ class Exercise:
             "err": round(float(np.linalg.norm(delta)), 2),
             "z": round(float(self.obs[2][2]) * 1000, 1),
             "flag": None if not log else log.first_failure,
+            "press_open": bool(log and log.hard_press_open),
             "success": bool(self.success()),
             "lift": checks.first_lift_s is not None,
             "touch": bool(self.stats.get("both_pads_touching")),
@@ -325,7 +328,8 @@ class Exercise:
             else [
                 {
                     "type": v["event_type"],
-                    "frame": round((v["timestamp_ns"] - 1e9) * FPS / 1e9),
+                    "frame": v["evidence_frame"] if v["event_type"].startswith("hard_press_")
+                    else round((v["timestamp_ns"] - 1e9) * FPS / 1e9),
                     "detail": v.get("input"),
                 }
                 for v in log.events[-10:]

@@ -18,11 +18,17 @@ import xml.etree.ElementTree as ET
 from zipfile import ZIP_DEFLATED
 from zipfile import ZipFile
 
+if __package__:
+    from .recap_labels import checkpoint_name
+else:
+    from recap_labels import checkpoint_name
+
 TEMPLATE = Path(__file__).with_name("recap_template.xlsx")
 REPORTS = {"real": "RECAP实验记录.xlsx", "mujoco": "MuJoCo演练记录.xlsx"}
 NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 PACKAGE = "http://schemas.openxmlformats.org/package/2006/relationships"
+COLUMNS = (*ascii_uppercase, "AA", "AB", "AC", "AD")
 
 
 def flag(value):
@@ -32,7 +38,7 @@ def flag(value):
 
 
 def read_trial(folder, origin):
-    """One row in the template's A:Y order. Only reviewed, consistent labels enter the denominators."""
+    """Keep the original A:Y order. Append the test and controller identities separately."""
     meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
     if meta.get("data_origin", "real") != origin:
         return None
@@ -52,7 +58,8 @@ def read_trial(folder, origin):
     if origin == "real" and (outcome.get("simulation_only") or meta.get("train_allowed") is False):
         return None
     path = meta["checkpoint_path"]
-    model = "/".join(Path(path).parts[-2:])
+    actual = meta.get("checkpoint_name") or checkpoint_name(path, meta.get("training_config") or "")
+    model = meta.get("weight_name") or actual
     start = None
     if re.match(r"^\d{8}_\d{6}", trial):
         # The recorder embeds workstation local time. start_ns itself is a monotonic clock.
@@ -79,9 +86,12 @@ def read_trial(folder, origin):
     valid = status == "已复核"
     approved = valid and takeover and outcome.get("corrections_approved") is True
     candidate = origin == "real" and split == "train" and approved and human >= 50
-    failure = (outcome.get("first_failure_code") or "").strip()
+    failure = (outcome.get("review_label") or outcome.get("first_failure_code") or "").strip()
     if valid and not autonomous and not failure:
         failure = "未标注"
+    spans = " / ".join(f"{lo}–{hi}" for lo, hi in outcome.get("hard_press_intervals", []))
+    if spans and outcome.get("hard_press_auto_closed"):
+        spans += "（含自动收尾）"
     return [
         start,
         model,
@@ -108,6 +118,11 @@ def read_trial(folder, origin):
         meta.get("training_config"),
         digest,
         path,
+        meta.get("session_name") or meta.get("test_session_id") or "历史未标记",
+        meta.get("test_session_id"),
+        actual,
+        meta.get("session_id"),
+        spans or None,
     ]
 
 
@@ -133,7 +148,7 @@ def collect(root, origin):
                 continue
             if row is not None:
                 records[folder.name] = row  # A review moves the same ID. Prefer the archived copy.
-    rows = [dict(zip(ascii_uppercase[:25], records[key], strict=True)) for key in sorted(records, reverse=True)]
+    rows = [dict(zip(COLUMNS, records[key], strict=True)) for key in sorted(records, reverse=True)]
     # Two runs may share the same checkpoint path, or even the same short name and step.
     aliases = defaultdict(set)
     for row in rows:
@@ -156,10 +171,12 @@ def summaries(records):
     def column(key):
         return f"'每次实验记录'!${key}$2:${key}${last}"
 
-    def group(rows, key, ref):
+    def group(rows, key, ref, *, session_ref=None):
         # Free-text reasons can contain Excel wildcard/operator characters. Match them literally.
         def count(*, total=None, **criteria):
             tests = [f"--({column(key)}={ref})"]
+            if session_ref:
+                tests.append(f"--({column('AA')}={session_ref})")
             tests.extend(f'--({column(k)}="{v}")' for k, v in criteria.items())
             if total:
                 tests.append(column(total))
@@ -169,37 +186,50 @@ def summaries(records):
         return count
 
     by_model = defaultdict(list)
+    model_names = defaultdict(set)
+    by_session = defaultdict(list)
     by_failure = defaultdict(list)
     for row in records:
         by_model[row["X"]].append(row)
+        model_names[row["AB"]].add(row["X"])
+        if row["AA"]:
+            by_session[row["AA"], row["X"]].append(row)
         if row["E"] == "已复核" and row["I"]:
             by_failure[row["I"].lower()].append(row)
 
     def rate(num, den, a, b, i):
         return Formula(f'IF({b}{i}=0,"",{a}{i}/{b}{i})', num.cached / den.cached if den.cached else None)
 
-    models = []
-    for i, (digest, rows) in enumerate(sorted(by_model.items(), key=lambda item: item[1][0]["B"]), 5):
-        count = group(rows, "X", f"$K{i}")
+    def metrics(count, i, columns):
+        valid_col, auto_col, taken_col, assisted_col = columns
         valid = count(E="已复核")
         auto = count(E="已复核", F="是")
         taken = count(E="已复核", G="是")
         assisted = count(E="已复核", H="是")
-        models.append(
-            [
-                rows[0]["B"],
-                valid,
-                auto,
-                rate(auto, valid, "C", "B", i),
-                taken,
-                rate(taken, valid, "E", "B", i),
-                assisted,
-                rate(assisted, taken, "G", "E", i),
-                count(E="待复核"),
-                count(E="异常"),
-                digest,
-            ]
-        )
+        return [
+            valid,
+            auto,
+            rate(auto, valid, auto_col, valid_col, i),
+            taken,
+            rate(taken, valid, taken_col, valid_col, i),
+            assisted,
+            rate(assisted, taken, assisted_col, taken_col, i),
+            count(E="待复核"),
+            count(E="异常"),
+        ]
+
+    models = []
+    for i, (digest, rows) in enumerate(sorted(by_model.items(), key=lambda item: item[1][0]["AB"]), 5):
+        count = group(rows, "X", f"$K{i}")
+        name = rows[0]["AB"]
+        if len(model_names[name]) > 1:
+            name += f" ({digest[:8]})"
+        models.append([name, *metrics(count, i, "BCEG"), digest])
+
+    sessions = []
+    for i, ((session_id, digest), rows) in enumerate(by_session.items(), 5):
+        count = group(rows, "X", f"$M{i}", session_ref=f"$L{i}")
+        sessions.append([rows[0]["Z"], rows[0]["B"], *metrics(count, i, "CDFH"), session_id, digest])
 
     stock = []
     for i, split in enumerate(("train", "val"), 5):
@@ -243,7 +273,7 @@ def summaries(records):
                 count(E="已复核", K="是"),
             ]
         )
-    return models, stock, failures
+    return models, stock, failures, sessions
 
 
 def set_cell(cell, value):
@@ -277,21 +307,107 @@ def fill_rows(sheet, start, rows):
     for i, values in enumerate(rows, start):
         row = deepcopy(styles[(i - start) % 2])
         row.set("r", str(i))
-        for col, cell in zip(ascii_uppercase, row, strict=False):
+        for col, cell in zip(COLUMNS, row, strict=False):
             cell.set("r", f"{col}{i}")
         for cell, value in zip(row, values, strict=False):
             set_cell(cell, value)
         data.append(row)
 
 
+def insert_text_column(sheet, index, width, header_row, title):
+    """Extend an empty report template, retaining header and alternating text styles."""
+    cols = sheet.find(NS + "cols")
+    col = deepcopy(cols[0])
+    col.set("width", str(width))
+    cols.insert(index, col)
+    for n, node in enumerate(cols, 1):
+        node.attrib.update(min=str(n), max=str(n))
+    for row in sheet.find(NS + "sheetData"):
+        number = int(row.get("r"))
+        cell = deepcopy(row[1] if header_row == 1 else row[0])
+        set_cell(cell, title if number == header_row else None)
+        row.insert(index, cell)
+        for letter, item in zip(COLUMNS, row, strict=False):
+            item.set("r", f"{letter}{number}")
+
+
+def session_sheet(parts, comparison, rows):
+    """Reuse the comparison sheet styles, keeping the original three sheet IDs stable."""
+    sheet = deepcopy(comparison)
+    insert_text_column(sheet, 1, 36, 4, "测试权重名")
+    insert_text_column(sheet, 11, 32, 4, "测试场次 ID")
+    sheet.find(NS + "cols")[0].set("width", "32")
+    for addr, title in (
+        ("A2", "测试场次统计"),
+        ("A3", "每行对应一个场次和一份权重。仅已复核回合计入成功率，旧记录缺少场次时只计入模型总表。"),
+        ("A4", "测试场次"),
+    ):
+        set_cell(sheet.find(f".//{NS}c[@r='{addr}']"), title)
+    fill_rows(sheet, 5, rows)
+    if rows:
+        sheet.insert(
+            list(sheet).index(sheet.find(NS + "sheetData")) + 1,
+            ET.Element(NS + "autoFilter", ref=f"A4:M{4 + len(rows)}"),
+        )
+    book = ET.fromstring(parts["xl/workbook.xml"])
+    rels = ET.fromstring(parts["xl/_rels/workbook.xml.rels"])
+    types = ET.fromstring(parts["[Content_Types].xml"])
+    ET.SubElement(
+        book.find(NS + "sheets"),
+        NS + "sheet",
+        {"name": "测试场次统计", "sheetId": "4", f"{{{REL}}}id": "rRecapSessions"},
+    )
+    ET.SubElement(
+        rels,
+        f"{{{PACKAGE}}}Relationship",
+        Id="rRecapSessions",
+        Type=REL + "/worksheet",
+        Target="/xl/worksheets/sheet4.xml",
+    )
+    ET.SubElement(
+        types,
+        "{http://schemas.openxmlformats.org/package/2006/content-types}Override",
+        PartName="/xl/worksheets/sheet4.xml",
+        ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml",
+    )
+    # OPC readers expect the package namespace to be the default in these two parts.
+    for part in (rels, types):
+        namespace = part.tag[1:].split("}")[0]
+        part.set("xmlns", namespace)
+        for element in part.iter():
+            element.tag = element.tag.removeprefix(f"{{{namespace}}}")
+    for name, xml in (
+        ("xl/workbook.xml", book),
+        ("xl/_rels/workbook.xml.rels", rels),
+        ("[Content_Types].xml", types),
+        ("xl/worksheets/sheet4.xml", sheet),
+    ):
+        parts[name] = ET.tostring(xml, encoding="utf-8", xml_declaration=True)
+
+
 def write_workbook(file, records, origin):
     """Fill the bundled layout, using relative links so an entire collection can be moved."""
-    models, stock, failures = summaries(records)
+    models, stock, failures, sessions = summaries(records)
     with ZipFile(TEMPLATE) as template:
         parts = {name: template.read(name) for name in template.namelist()}
     names = [f"xl/worksheets/sheet{i}.xml" for i in range(1, 4)]
     detail, comparison, inventory = sheets = [ET.fromstring(parts[name]) for name in names]
-    fill_rows(detail, 2, [record.values() for record in records])
+    set_cell(detail.find(f".//{NS}c[@r='I1']"), "回合标签")
+    set_cell(inventory.find(f".//{NS}c[@r='A10']"), "回合标签")
+    set_cell(
+        inventory.find(f".//{NS}c[@r='A9']"),
+        "新回合硬摁按失败统计，碰沿按人工判分。历史回合沿用原判分和首次问题。",
+    )
+    if origin == "real":
+        set_cell(detail.find(f".//{NS}c[@r='B1']"), "测试权重名")
+        for i, (width, title) in enumerate(
+            [(32, "测试场次"), (32, "测试场次 ID"), (38, "实际权重名"), (40, "控制会话 ID")], 25
+        ):
+            insert_text_column(detail, i, width, 1, title)
+        session_sheet(parts, comparison, sessions)
+    insert_text_column(detail, 29 if origin == "real" else 25, 36, 1, "硬摁区间（控制帧，含首尾）")
+    columns = COLUMNS if origin == "real" else (*COLUMNS[:25], "AD")
+    fill_rows(detail, 2, [[record[col] for col in columns] for record in records])
     fill_rows(comparison, 5, models)
     fill_rows(inventory, 11, failures)
     for i, values in enumerate(stock, 5):
@@ -315,7 +431,8 @@ def write_workbook(file, records, origin):
     pane.attrib.update(xSplit="2", topLeftCell="C2", activePane="bottomRight")
     conditional = detail.find(NS + "conditionalFormatting")
     conditional.set("sqref", f"E2:E{last}")
-    detail.insert(list(detail).index(conditional), ET.Element(NS + "autoFilter", ref=f"A1:Y{last}"))
+    end = "AD" if origin == "real" else "Z"
+    detail.insert(list(detail).index(conditional), ET.Element(NS + "autoFilter", ref=f"A1:{end}{last}"))
     if records:
         links = ET.Element(NS + "hyperlinks")
         detail.insert(list(detail).index(conditional) + 1, links)

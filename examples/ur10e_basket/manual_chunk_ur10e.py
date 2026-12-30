@@ -989,13 +989,15 @@ def offset_pose(values, flange_to_tool, *, inverse=False):
 class PolicyBackendClient:
     """Send action prefixes to the running capture backend over ROS 2."""
 
-    def __init__(self, stack, *, rtc=False, trial=None):
+    def __init__(self, stack, *, rtc=False, trial=None, control_hz=30, cbr_queue=False):
         import rclpy
         from rclpy.signals import SignalHandlerOptions
         from std_msgs.msg import String
         from std_srvs.srv import Trigger
 
         self.trial = trial
+        self.control_hz = control_hz
+        self.cbr_queue = cbr_queue
         self.ros = rclpy
         self.message_type = String
         self.request_type = Trigger
@@ -1032,6 +1034,10 @@ class PolicyBackendClient:
         self.supports_final_block = bool(handshake.get("policy_final_block", False))
         self.supports_adaptive_handoff = bool(handshake.get("rtc_adaptive_handoff", False))
         stack.callback(self.stop)
+        if self.cbr_queue and handshake.get("cbr_queue") is not True:
+            raise RuntimeError("CBR 30 Hz 需要重启左下后端，使用原版动作队列")
+        if self.control_hz == 60 and handshake.get("rtc_servo_60hz") is not True:
+            raise RuntimeError("60 Hz RTC requires the updated UR backend. Restart the backend pane.")
         if self.trial and handshake.get("recap") != 1:
             raise RuntimeError("RECAP requires this branch's capture backend")
         if rtc and (handshake.get("rtc_prefix") is not True or handshake.get("rtc_scheduled_handoff") is not True):
@@ -1088,6 +1094,8 @@ class PolicyBackendClient:
         extra = {"final": True} if final else {}
         self._send(
             "execute",
+            control_hz=self.control_hz,
+            cbr_queue=self.cbr_queue,
             actions=actions.tolist(),
             capture=capture,
             anchor=anchor,
@@ -1107,7 +1115,7 @@ class PolicyBackendClient:
         if now >= self.heartbeat_due:
             self._send("heartbeat")
             self.heartbeat_due = now + 0.05
-        self.ros.spin_once(self.node, timeout_sec=0.005)
+        self.ros.spin_once(self.node, timeout_sec=0.001 if self.control_hz == 60 else 0.005)
         if self.events:
             return self.events.popleft()
         return None
@@ -1143,7 +1151,7 @@ def list_sibling_checkpoints(checkpoint_path):
 
 
 class _TerminalSpaceStopper:
-    """Detect single-key Space presses in cbreak mode without blocking Ctrl+C."""
+    """Poll rollout controls in cbreak mode without blocking Ctrl+C."""
 
     def __init__(self):
         self._fd = None
@@ -1152,6 +1160,7 @@ class _TerminalSpaceStopper:
         self.takeover = False
         self.confirm = False
         self.flag = False
+        self.on_hard_press = None
 
     def __enter__(self):
         if sys.stdin.isatty():
@@ -1178,15 +1187,28 @@ class _TerminalSpaceStopper:
             ch = os.read(self._fd, 1)
             if not ch:
                 return False
-            if ch.lower() == b"h":
-                self.takeover = True
-            if ch.lower() == b"f":
+            # Deliver each edge, even when both keys were buffered before the same poll.
+            if ch.lower() == b"i" and self.on_hard_press is not None:
+                self.on_hard_press()
+            key = ch.lower()
+            if key in (b"f", b"h"):
                 self.flag = True
+            if key == b"h":
+                self.takeover = True
             if ch in (b"\r", b"\n"):
                 self.confirm = True
             if ch == b" ":
                 self._stopped = True
                 return True
+
+
+def _mark_first_failure(trial, feed):
+    """Preserve a prior F mark when the operator later requests a handoff."""
+    if trial.first_failure is not None:
+        return
+    trial.first_failure = int(feed.latest_pair().pair_sequence)
+    trial.event("failure_mark", evidence_frame=trial.first_failure)
+    print(f"\n已标记首次问题  相机帧 {trial.first_failure}", flush=True)
 
 
 def _read_single_key(valid_keys):
@@ -1221,6 +1243,9 @@ def _prompt_checkpoint_switch(current_checkpoint):
         return None
     parent, candidates = list_sibling_checkpoints(current_checkpoint)
     current_name = Path(current_checkpoint).name
+    cbr = os.environ.get("PI05_CBR_DIR") if os.environ.get("PI05_SLOT_TMUX_SESSION") else None
+    if cbr and (Path(cbr) / "best_action_expert.safetensors").is_file():
+        candidates.append("cbr/4000")
     if not candidates:
         print(f"目录 {parent} 下未找到包含 model.safetensors 的权重子目录。", flush=True)
         return None
@@ -1237,6 +1262,8 @@ def _prompt_checkpoint_switch(current_checkpoint):
             return None
         target = parent / choice
         if os.environ.get("PI05_SLOT_TMUX_SESSION"):
+            if choice == "cbr/4000" and cbr and (Path(cbr) / "best_action_expert.safetensors").is_file():
+                return Path(cbr)
             if choice.startswith(("sim/", "mix/", "ft-mix", "ft-sim")):
                 target = Path(os.environ["PI05_V4_ROOT"]) / choice
             elif choice.startswith("v5/"):
@@ -1259,7 +1286,8 @@ def run_openpi_stage1(
     *, rtc_prefix=None, rtc_mode="v2", rtc_max_delay=None, max_steps=None, rtc_no_prefix=False,
     stop_requested=None, takeover=None,
 ):
-    """Overlap inference with the current block, leaving the 30 Hz handoff to the UR backend."""
+    """Overlap inference with the current block. The backend owns the servo clock."""
+    timed = getattr(backend, "control_hz", 30) == 60
     adaptive = rtc_prefix is not None and rtc_mode == "v2"
     if adaptive and not backend.supports_adaptive_handoff:
         raise RuntimeError("RTC V2 adaptive handoff requires the updated UR backend.")
@@ -1316,6 +1344,12 @@ def run_openpi_stage1(
             is_final = False
         if is_final:
             lead = 0
+        elif getattr(backend, "cbr_queue", False) is True:
+            # The CBR queue selects the lead. Echo the actual prefix size on replies.
+            lead = handoff_delay or 4
+        elif timed:
+            # The backend converts its 9/10 control ticks to five model samples.
+            lead = 5
         elif adaptive:
             lead = compute_rtc_lead(latencies, min_lead=rtc_min_lead, max_lead=rtc_max_lead)
             if lead != last_reported_lead:
@@ -1479,8 +1513,34 @@ def run_robot(args):
         if os.environ.get("PI05_SLOT_TMUX_SESSION"):
             from ur_capture.recap_record import validate_server
             validate_server(metadata)
+        control_hz = metadata.get("policy_control_hz", 30)
+        if control_hz not in (30, 60):
+            raise RuntimeError("Unsupported policy control frequency")
+        cbr_queue = metadata.get("rtc_queue") == "AsyncRTCActionQueue"
+        if metadata.get("training_config") == "pi05_ur10e_yellow_cbr_full76_4000":
+            if control_hz != int(os.environ.get("PI05_CBR_HZ", 30)) or cbr_queue != (control_hz == 30):
+                raise RuntimeError("CBR 模型服务和所选模式不一致，请重启模型窗格")
+        if cbr_queue:
+            if (not direct or not args.rtc or args.rtc_no_prefix or metadata.get("rtc_mode") != "v2"
+                    or control_hz != 30 or metadata.get("execution_horizon") != 15
+                    or metadata.get("rtc_training_max_delay", 0) < 15):
+                raise RuntimeError("CBR requires 30 Hz trained RTC and the original 15-step horizon")
+            args.execute_steps = metadata["execution_horizon"]
+        if control_hz == 60:
+            if (not direct or not args.rtc or args.rtc_no_prefix or metadata.get("rtc_mode") != "v2"
+                    or metadata.get("rtc_training_max_delay", 0) < 5
+                    or metadata.get("inference_hz") != 7 or metadata.get("first_control_ticks") != 12):
+                raise RuntimeError("60 Hz requires direct trained RTC with prefix conditioning")
+            args.execute_steps = 6  # Native 30 Hz frames in the first 12-tick window.
         if args.recap and (not metadata.get("model_sha256") or metadata.get("rtc_mode") != "v2"):
             raise RuntimeError("请用 slot 启动器的 --recap 选项重启模型服务")
+        if args.recap:
+            from ur_capture.recap_labels import RecordingSession
+
+            recording = RecordingSession.start(
+                metadata, session_id=os.environ.get("PI05_RECAP_SESSION_ID", ""),
+                name=args.session, weight=args.weight_name,
+            )
         rtc_mode = None
         rtc_max_delay = None
         max_steps_desc = (
@@ -1500,9 +1560,15 @@ def run_robot(args):
                 if rtc_max_lead < 1:
                     raise ValueError("RTC V2 needs unused steps in the predicted horizon for the handoff")
                 rtc_min_lead = min(STAGE1_RTC_MIN_LEAD, rtc_max_lead)
-                print(
-                    f"Policy RTC V2 (trained, auto-lead), horizon={STAGE1_HORIZON}, "
+                schedule = (
+                    "control=60 Hz, inference=7 Hz, first=12 ticks, lead=auto[9..10] ticks, "
+                    if control_hz == 60 else
                     f"execute_steps={args.execute_steps}, lead=auto[{rtc_min_lead}..{rtc_max_lead}] "
+                )
+                if cbr_queue:
+                    schedule = "CBR AsyncRTCActionQueue, control=30 Hz, execution_horizon=15, lead=adaptive, "
+                print(
+                    f"Policy RTC V2 (trained, auto-lead), horizon={STAGE1_HORIZON}, {schedule}"
                     f"max_delay={rtc_max_delay}, prefix_enabled={not args.rtc_no_prefix}, "
                     f"denoise_steps={metadata.get('rtc_denoise_steps')}, max_steps={max_steps_desc}",
                     flush=True,
@@ -1644,8 +1710,8 @@ def run_robot(args):
             if time.monotonic() - capture > 0.25:
                 raise RuntimeError("Camera pair and robot state are too far apart")
             return {
-                "image": rgb224(external),
-                "wrist_image": rgb224(wrist),
+                "image": external if cbr_queue else rgb224(external),
+                "wrist_image": wrist if cbr_queue else rgb224(wrist),
                 "state": pose_on_home_branch(state),
                 "prompt": prompt,
             }, capture
@@ -1714,15 +1780,16 @@ def run_robot(args):
                 need_homing = False
                 if args.recap:
                     from ur_capture.recap_record import CaptureSignals, PairFeed, Trial
+                    print(recording.describe(metadata["model_sha256"]), flush=True)
                     case = input("本轮摆位编号（留空取消）：").strip()
                     if not case:
                         return
                     if input("确认摆位后按 Enter 录制并执行，其他输入取消："):
                         return
                     trial = Trial(args.recap, case, args.split, metadata, prompt, flange_to_tool,
-                                  to_model_pose, args.execute_steps, args.max_steps, auto_audit=True)
+                                  to_model_pose, args.execute_steps, args.max_steps, auto_audit=True, recording=recording)
                     feed = PairFeed(camera, trial)
-                    print("录制中：H 请求 GELLO 接管，F 标记首次问题，空格结束并判分。", flush=True)
+                    print("录制中  H 标记并请求 GELLO 接管 | F 仅标记 | I 开始/结束硬摁区间 | 空格结束并判分", flush=True)
                 print(f"当前 prompt：{prompt}\n开始推理和下发：按空格停止，按 Ctrl+C 退出。", flush=True)
                 reason = "interrupted"
                 error = None
@@ -1731,9 +1798,13 @@ def run_robot(args):
                         if feed:
                             feed.start()
                         with ExitStack() as round_stack, _TerminalSpaceStopper() as stopper:
-                            backend = PolicyBackendClient(round_stack, rtc=args.rtc, trial=trial)
+                            if trial is not None:
+                                stopper.on_hard_press = trial.toggle_hard_press
+                            backend = PolicyBackendClient(
+                                round_stack, rtc=args.rtc, trial=trial, control_hz=control_hz, cbr_queue=cbr_queue
+                            )
 
-                            def stopping():
+                            def stopping(trial=trial, feed=feed):
                                 if signals:
                                     signals.check()
                                 stopped = stopper.space_pressed()
@@ -1741,9 +1812,9 @@ def run_robot(args):
                                     feed.check()
                                     if trial.fault:
                                         raise RuntimeError(trial.fault)
-                                    if stopper.flag and trial.first_failure is None:
-                                        trial.first_failure = int(feed.latest_pair().pair_sequence)
-                                        trial.event("failure_mark", evidence_frame=trial.first_failure)
+                                    if stopper.flag:
+                                        stopper.flag = False
+                                        _mark_first_failure(trial, feed)
                                 return stopped
 
                             def take_control():
@@ -1931,6 +2002,8 @@ def main():
 
     robot = commands.add_parser("robot", help="Live MuJoCo twin + ghost preview and Space-approved UR10e execution")
     robot.add_argument("--recap", type=Path, help="Root for reviewed and pending RECAP episodes")
+    robot.add_argument("--session", default="", help="本次 RECAP 测试的场次名称")
+    robot.add_argument("--weight-name", default="", help="当前测试权重的显示名称")
     robot.add_argument("--split", choices=("train","val"), default="train")
     robot.add_argument("--gello-port", help="USB GELLO leader device used only after explicit takeover")
     robot.add_argument("--robot-ip", default=DEFAULT_ROBOT_IP)
@@ -1986,6 +2059,8 @@ def main():
         run_twin(args)
         return
 
+    if (args.session or args.weight_name) and not args.recap:
+        parser.error("--session and --weight-name require --recap")
     if args.recap and not (args.direct and args.rtc and args.init_first and args.max_steps > 0):
         parser.error("--recap requires --direct --rtc --init-first and a finite step limit")
     if args.rtc and not args.direct:

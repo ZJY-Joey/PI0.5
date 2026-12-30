@@ -22,6 +22,13 @@ MAX_TARGET_STEP="${MAX_TARGET_STEP:-0.03}"
 MAX_TARGET_SPEED="${MAX_TARGET_SPEED:-0.0}"
 MAX_ANGULAR_STEP="${MAX_ANGULAR_STEP:-0.08}"
 MAX_ANGULAR_SPEED="${MAX_ANGULAR_SPEED:-0.0}"
+# A site-configured X boundary takes precedence in every mode. The slot
+# operator can use the controller's envelope only for confirmed RECAP handoffs.
+export PI05_RECAP_CONTROLLER_X=0
+if [[ -n ${PI05_SLOT_TMUX_SESSION:-} && -n ${PI05_RECAP_DIR:-} && -z ${MAX_TCP_X:-} ]]; then
+  export PI05_RECAP_CONTROLLER_X=1
+  echo "黄块 RECAP 人工接管经确认后按 UR 安全配置及任务工作区检查 X，模型仍受固定 X 上限约束。"
+fi
 MAX_TCP_X="${MAX_TCP_X:--0.5}"
 MAX_DOWNWARD_DELTA="${ROBOT_MAX_DOWNWARD_DELTA_M:-0.32}"
 SPEED="${SPEED:-0.02}"

@@ -152,6 +152,11 @@ def convert(folder, cache, max_lag_ms):
         "case": meta["case_id"],
         "model_id": meta["model_id"],
         "model_sha256": meta["model_sha256"],
+        **{
+            key: meta[key]
+            for key in ("test_session_id", "session_name", "weight_name", "checkpoint_name")
+            if meta.get(key)
+        },
         "success": success,
         "assisted": assisted,
         "interventions": interventions,

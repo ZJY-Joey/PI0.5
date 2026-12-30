@@ -1207,6 +1207,20 @@ _CONFIGS = [
 ]
 
 _YELLOW_V2_BASE = next(c for c in _CONFIGS if c.name == "pi05_ur10e_yellow_block_slot1_rtc_52_12_12_vlm_lora_from_base")
+_CONFIGS.append(
+    dataclasses.replace(
+        _YELLOW_V2_BASE,
+        name="pi05_ur10e_yellow_block_slot1_rtc_full76_vlm_lora_from_base",
+        data=dataclasses.replace(
+            _YELLOW_BLOCK_DATA,
+            assets=AssetsConfig(asset_id="ur10e_yellow_block_slot_20261210_rtc_full76/train"),
+        ),
+        batch_size=16,
+        num_train_steps=5_000,
+        max_train_steps=5_000,
+        pytorch_save_steps=(3_000, 4_000, 5_000),
+    )
+)
 _YELLOW_V3_STEPS = 11_000
 for _variant in ("sim", "mix"):
     _CONFIGS.append(

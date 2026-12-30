@@ -2,6 +2,7 @@
   "purpose": "仅定义一次真实回合要归档的字段，空值待填。时钟统一为单调纳秒。人工现场表与这个目录共用 trial_id。",
   "meta.json": {
     "trial_id": null, "case_id": null, "session_id": null, "operator_id": null,
+    "test_session_id": null, "session_name": null, "weight_name": null, "checkpoint_name": null,
     "split": null, "start_type": null, "model_id": null, "checkpoint_path": null,
     "model_sha256": null, "norm_stats_sha256": null, "training_config": null,
     "client_revision": null, "server_revision": null, "camera_calibration": null,
@@ -20,6 +21,8 @@
     "end_ns": null, "terminal_reason": null, "first_grasp_ns": null, "first_lift_ns": null,
     "first_drop_ns": null, "first_near_slot_ns": null, "fully_seated_ns": null, "release_ns": null,
     "stable_duration_s": null, "first_failure_code": null, "first_failure_frame": null, "failure_evidence": null,
+    "reported_success": null, "review_label": null,
+    "hard_press_intervals": [], "hard_press_auto_closed": false,
     "interventions": null, "corrections_approved": false, "autonomous_success": null, "assisted_success": null, "time_to_success_s": null,
     "sensor_to_action_p50_ms": null, "sensor_to_action_p95_ms": null, "control_error": null,
     "valid_for_comparison": null, "reviewer": null, "review_notes": null
